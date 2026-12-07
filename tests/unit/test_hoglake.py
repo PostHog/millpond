@@ -35,7 +35,7 @@ from pyhoglake import (
     UnsupportedTypeError,
     ValidationError,
 )
-from pyhoglake.auth import BearerToken, ClientCredentials
+from pyhoglake.auth import BearerToken
 from pyhoglake.models import SortField, SortSpec
 
 from millpond import hoglake
@@ -233,6 +233,22 @@ def _wire_dynamic_alter(table, state: _FakeInfo):
 # `_published` helper reads.
 _PREPARED_GROUPS: list[list[tuple[tuple[str | None, ...] | None, pa.Table]]] = []
 _WRITTEN: list[pa.Table] = []
+
+
+@pytest.fixture(autouse=True)
+def _mock_namespace_handles(monkeypatch):
+    """Route the sink's request-free namespace handle through the mocked
+    `catalog.namespace`, which is what every stack below wires.
+
+    The sink builds `pyhoglake.Namespace(catalog, name)` directly, so the
+    table GET is its first request (`_namespace_handle`): an append-only
+    table token may not list namespaces, which `Catalog.namespace()`
+    does. A real `Namespace` over a MagicMock catalog cannot resolve a
+    table, so here the handle is the mock's, and a test that makes
+    `catalog.namespace` raise NotFoundError still models a missing
+    namespace. `TestAppendOnlyTableToken` runs the real handle against a
+    real client over an emulated route allowlist."""
+    monkeypatch.setattr(hoglake, "_namespace_handle", lambda catalog, name: catalog.namespace(name))
 
 
 @pytest.fixture(autouse=True)
@@ -1924,11 +1940,15 @@ class TestDdlAttribution:
 
     def test_concurrent_namespace_creation_still_resolves_the_winner(self):
         s, client, catalog, ns, table = _sink()
-        catalog.namespace.side_effect = [NotFoundError("no ns", status_code=404), ns]
+        # Three resolutions: the table GET through the request-free handle
+        # (404, the namespace is missing), the listing on the way to
+        # creating it (404), and the re-resolve after another pod won the
+        # create (found).
+        catalog.namespace.side_effect = [NotFoundError("no ns", status_code=404)] * 2 + [ns]
         catalog.create_namespace.side_effect = AlreadyExistsError("exists", status_code=409)
         assert s.write(_batch()) == 1
         assert _attribution(catalog.create_namespace.call_args)[0] == _AUTHOR
-        assert catalog.namespace.call_count == 2
+        assert catalog.namespace.call_count == 3
 
     def test_spec_declaration_names_both_knobs(self):
         s, ns, table = self._create_flow(_cfg(**self._LAYOUT))
@@ -7027,7 +7047,7 @@ class TestCatalogAuth:
             sink._peek_client  # noqa: B018 — force the second client if it is lazy
         auths = {id(call.kwargs["auth"]) for call in mock_client.call_args_list}
         auth = mock_client.call_args_list[0].kwargs["auth"]
-        assert isinstance(auth, ClientCredentials)
+        assert isinstance(auth, hoglake.ClientCredentialsAuth)
         assert auth._token_url == "http://issuer.local/oauth/token"
         assert auth._credentials == ("hlc_abc", "s3cret")
         assert auth._audience == "hoglake"
@@ -7120,3 +7140,552 @@ class TestCatalogAuth:
         path.write_text("   \n")
         with pytest.raises(hoglake.HoglakeSinkError, match="is empty"):
             hoglake.TokenFile(str(path))._read()
+
+
+# ---------------------------------------------------------------------------
+# Append-only table tokens (hoglake docs/auth.md, "Append-only table tokens")
+# ---------------------------------------------------------------------------
+
+_APPEND_TABLE_UUID = "5f0c3a52-7d4e-4c1e-9a43-2b1f0c9d8e77"
+
+
+class _TabCallerHoglake:
+    """A hoglake server, emulated at the HTTP layer, as an append-only
+    table token (`cat: {"millpond": ["append"]}`, `tab: {"millpond":
+    [<uuid>]}`) sees it under `enforce`.
+
+    The route allowlist is hoglake's `AuthPolicy.TAB_ROUTES`: the catalog
+    reads, the table GET and its reads, and `POST …/commit` /
+    `…/commit/prepared`. Every other route answers 403 `forbidden`
+    worded as `insufficientScope` words it, before any handler runs. A
+    commit is checked as the contract's step 1 and 3 check it: no
+    `deletes`, an `expected_table_uuid` on every append naming the
+    granted table, and every path under `<data_path>/data/<ns>/<table>/`.
+
+    `allow_all=True` is a server in `warn`/`off` with no token sent: every
+    route answers, nothing is checked but what a commit needs."""
+
+    DATA_PATH = "s3://bucket/lake/"
+
+    def __init__(self, *, columns, allow_all: bool = False, token: str | None = "append-token") -> None:
+        self.columns = [dict(c) for c in columns]
+        self.allow_all = allow_all
+        self.token = token
+        self.requests: list[httpx.Request] = []
+        self.refused: list[tuple[str, str]] = []
+        self.commits: list[dict] = []
+        self.snapshot = 41
+
+    # -- operator side ---------------------------------------------------
+
+    def operator_adds_column(self, name: str, type_: str) -> None:
+        """What an operator's ALTER does, with a credential that may."""
+        self.columns.append(
+            {"name": name, "type": type_, "field_id": 100 + len(self.columns), "ordinal": len(self.columns) + 1}
+        )
+        self.snapshot += 1
+
+    # -- the wire ---------------------------------------------------------
+
+    def _table(self) -> dict:
+        return {
+            "name": "events",
+            "namespace": "analytics",
+            "table_uuid": _APPEND_TABLE_UUID,
+            "columns": self.columns,
+            "record_count": None,
+            "file_count": None,
+            "file_size_bytes": None,
+            "snapshot_id": self.snapshot,
+            "read_snapshot_id": self.snapshot,
+        }
+
+    def _forbidden(self, request: httpx.Request, route: str) -> httpx.Response:
+        self.refused.append((request.method, route))
+        return httpx.Response(
+            403,
+            json={
+                "error": "forbidden",
+                "detail": f"this credential does not hold 'write' on 'millpond' (route {route})",
+            },
+        )
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if self.token is not None and request.headers.get("authorization") != f"Bearer {self.token}":
+            return httpx.Response(401, json={"error": "missing_token", "detail": "a bearer token is required"})
+        path = request.url.path
+        base = "/v1/catalogs/millpond"
+        table = f"{base}/namespaces/analytics/tables/events"
+        method = request.method
+        if method == "GET" and path == base:
+            return httpx.Response(
+                200,
+                json={
+                    "name": "millpond",
+                    "data_path": self.DATA_PATH,
+                    "head_snapshot_id": self.snapshot,
+                    "schema_version": 1,
+                },
+            )
+        if method == "GET" and path == table:
+            return httpx.Response(200, json=self._table())
+        if method == "GET" and path.startswith(f"{base}/namespaces/") and "/tables/" in path:
+            # Any other table, as hoglake words it for a `tab` caller: a
+            # resolved table outside the grant is a missing table.
+            return httpx.Response(404, json={"error": "not_found", "detail": "table not found"})
+        if method == "POST" and path == f"{base}/commit/prepared":
+            return self._commit(request)
+        if not self.allow_all:
+            # The emulated allowlist's own route names, for the refusal.
+            route = path.replace(base, "/v1/catalogs/{catalog}")
+            return self._forbidden(request, route)
+        if method == "GET" and path == f"{base}/namespaces":
+            return httpx.Response(200, json=["analytics"])
+        if method == "GET" and path == f"{base}/options":
+            return httpx.Response(200, json={"snapshot_retention_seconds": 3600})
+        if method == "POST" and path == f"{table}/alter":
+            import json as _json
+
+            for op in _json.loads(request.content)["ops"]:
+                if op["op"] == "add_column":
+                    self.operator_adds_column(op["column"]["name"], op["column"]["type"])
+            body = self._table()
+            return httpx.Response(200, json=body)
+        return httpx.Response(404, json={"error": "not_found", "detail": path})
+
+    def _commit(self, request: httpx.Request) -> httpx.Response:
+        import json as _json
+
+        body = _json.loads(request.content)
+        self.commits.append(body)
+        if not self.allow_all:
+            # Step 1, the body: no deletes; every append names a granted table.
+            if body.get("deletes"):
+                return self._forbidden(request, "/v1/catalogs/{catalog}/commit/prepared (deletes)")
+            prefix = f"{self.DATA_PATH}data/analytics/events/"
+            for entry in body["appends"]:
+                if entry.get("expected_table_uuid") != _APPEND_TABLE_UUID:
+                    return httpx.Response(404, json={"error": "not_found", "detail": "table not found"})
+                for f in entry["files"]:
+                    # Step 3's positive path ownership.
+                    if not f["path"].startswith(prefix):
+                        return httpx.Response(422, json={"error": "validation", "detail": f"path {f['path']}"})
+        self.snapshot += 1
+        return httpx.Response(200, json={"snapshot_id": self.snapshot, "schema_version": 1})
+
+
+_TAB_COLUMNS = [
+    {"name": "uuid", "type": "string", "field_id": 1, "ordinal": 1},
+    {"name": "event", "type": "string", "field_id": 2, "ordinal": 2},
+    {"name": "team_id", "type": "long", "field_id": 3, "ordinal": 3},
+    {"name": "_inserted_at", "type": "timestamptz", "field_id": 4, "ordinal": 4},
+]
+
+
+@pytest.fixture
+def tab_server(monkeypatch):
+    """A sink built on REAL pyhoglake clients whose transport is a
+    `_TabCallerHoglake`, with object storage stubbed at pyhoglake's upload
+    seam (the uploads are recorded, their bytes kept for reading back)."""
+    import pyhoglake.client as pyhoglake_client
+    from pyhoglake import HoglakeClient as RealHoglakeClient
+
+    # The real handle, not the autouse fixture's mock redirect: this is the
+    # code path an append-only token takes.
+    monkeypatch.setattr(hoglake, "_namespace_handle", lambda catalog, name: pyhoglake_client.Namespace(catalog, name))
+    uploads: list = []
+    monkeypatch.setattr(pyhoglake_client, "perform_upload", lambda fs, put, upload: uploads.append(upload))
+    monkeypatch.setattr(hoglake.HoglakeSink, "_probe_object_store", lambda self, catalog: None)
+
+    def build(server: _TabCallerHoglake, cfg):
+        def client(base_url, *, s3=None, timeout=30.0, auth=None):
+            real = RealHoglakeClient(base_url, s3=s3, timeout=timeout, auth=auth)
+            real._http.close()
+            real._http = httpx.Client(
+                base_url=real.base_url + "/v1",
+                timeout=timeout,
+                auth=auth,
+                transport=httpx.MockTransport(lambda request: server.handle(request)),
+            )
+            return real
+
+        with patch("millpond.hoglake.HoglakeClient", side_effect=client):
+            return hoglake.HoglakeSink(cfg)
+
+    build.uploads = uploads
+    return build
+
+
+def _tab_batch() -> pa.Table:
+    return pa.table({"uuid": ["u1", "u2"], "event": ["$pageview", "$pageview"], "team_id": [1, 2]})
+
+
+_OFFSETS = (("events_json", 0, 10, 11),)
+
+
+class TestAppendOnlyTableToken:
+    """millpond under an append-only table token: it reaches only the
+    routes the token may use, sends what the commit check requires, and
+    holds a batch whose new column it may not add instead of publishing
+    it without the column (the stream-writer credential checklist's
+    "schema-drift test with an append-only token, and the plan that keeps
+    new columns' values")."""
+
+    def test_a_flush_uses_only_the_routes_a_tab_caller_may(self, tab_server):
+        server = _TabCallerHoglake(columns=_TAB_COLUMNS)
+        sink = tab_server(server, _cfg(hoglake_auth_token="append-token", hoglake_auth_source="token"))
+        # The first conversion's peek, then a flush: neither may need a
+        # listing. `Catalog.namespace()` lists namespaces, which is 403.
+        assert sink.json_text_columns() == frozenset()
+        assert sink.write(_tab_batch(), kafka_offsets=_OFFSETS) == 2
+        assert ("GET", "/v1/catalogs/{catalog}/namespaces") not in server.refused
+        assert len(server.commits) == 1
+        # The one route still refused is pyhoglake's retention read, which
+        # it answers with an assumed retention (a contract gap: options is
+        # not in the `tab` allowlist).
+        assert {route for _method, route in server.refused} <= {"/v1/catalogs/{catalog}/options"}
+
+    def test_the_commit_carries_what_the_append_check_requires(self, tab_server):
+        server = _TabCallerHoglake(columns=_TAB_COLUMNS)
+        sink = tab_server(server, _cfg(hoglake_auth_token="append-token", hoglake_auth_source="token"))
+        sink.write(_tab_batch(), kafka_offsets=_OFFSETS)
+        (body,) = server.commits
+        assert not body.get("deletes")
+        assert [entry["expected_table_uuid"] for entry in body["appends"]] == [_APPEND_TABLE_UUID]
+        assert body["author"] == "millpond/events/0"
+        paths = [f["path"] for entry in body["appends"] for f in entry["files"]]
+        assert paths and all(p.startswith("s3://bucket/lake/data/analytics/events/") for p in paths)
+        assert paths == [u.uri for u in tab_server.uploads]
+        assert all(r.headers["authorization"] == "Bearer append-token" for r in server.requests)
+
+    def test_a_replayed_commit_registers_the_same_paths_and_no_new_ones(self, tab_server):
+        # A lost answer is resent byte-identically (the receipt replays it);
+        # a retry never mints a second set of paths for the same flush.
+        server = _TabCallerHoglake(columns=_TAB_COLUMNS)
+        sink = tab_server(server, _cfg(hoglake_auth_token="append-token", hoglake_auth_source="token"))
+        original = server.handle
+        lost = {"once": True}
+
+        def lose_first_answer(request):
+            response = original(request)
+            if request.url.path.endswith("/commit/prepared") and lost.pop("once", False):
+                raise httpx.ReadTimeout("answer lost", request=request)
+            return response
+
+        server.handle = lose_first_answer
+        with pytest.raises(httpx.ReadTimeout):
+            sink.write(_tab_batch(), kafka_offsets=_OFFSETS)
+        sink.reset_caches()
+        sink.write(_tab_batch(), kafka_offsets=_OFFSETS)
+        first, second = server.commits
+        assert first == second
+        assert len(tab_server.uploads) == len(first["appends"][0]["files"])
+
+    def test_a_new_column_holds_the_flush_instead_of_dropping_it(self, tab_server, caplog):
+        server = _TabCallerHoglake(columns=_TAB_COLUMNS)
+        sink = tab_server(server, _cfg(hoglake_auth_token="append-token", hoglake_auth_source="token"))
+        batch = _tab_batch().append_column("plan", pa.array(["scale", "free"]))
+        with (
+            caplog.at_level(logging.ERROR, logger="millpond.hoglake"),
+            pytest.raises(hoglake.SchemaChangeRefusedError) as held,
+        ):
+            sink.write(batch, kafka_offsets=_OFFSETS)
+        # A hold, not a retry and not a crash: main.py keeps the batch.
+        assert isinstance(held.value, hoglake.FlushHeld)
+        assert held.value.columns == ("plan",)
+        assert "millpond.analytics.events" in str(held.value) and "add column plan (string)" in str(held.value)
+        assert held.value.errors_total_type == "hoglake_schema_change_refused"
+        assert not hoglake.is_retryable(held.value)
+        assert "Apply the change with a write/operator credential" in caplog.text
+        # Nothing was published, and nothing was uploaded to be orphaned.
+        assert server.commits == []
+        assert tab_server.uploads == []
+        assert ("POST", "/v1/catalogs/{catalog}/namespaces/analytics/tables/events/alter") in server.refused
+
+    def test_once_an_operator_adds_the_column_the_held_batch_lands_whole(self, tab_server):
+        server = _TabCallerHoglake(columns=_TAB_COLUMNS)
+        sink = tab_server(server, _cfg(hoglake_auth_token="append-token", hoglake_auth_source="token"))
+        batch = _tab_batch().append_column("plan", pa.array(["scale", "free"]))
+        with pytest.raises(hoglake.SchemaChangeRefusedError):
+            sink.write(batch, kafka_offsets=_OFFSETS)
+        # Still missing: held again, as often as it is attempted.
+        sink.reset_caches()
+        with pytest.raises(hoglake.SchemaChangeRefusedError):
+            sink.write(batch, kafka_offsets=_OFFSETS)
+        server.operator_adds_column("plan", "string")
+        sink.reset_caches()  # what main.py does before every held attempt
+        alters_before = sum(1 for _m, r in server.refused if r.endswith("/alter"))
+        assert sink.write(batch, kafka_offsets=_OFFSETS) == 2
+        assert sum(1 for _m, r in server.refused if r.endswith("/alter")) == alters_before
+        (upload,) = tab_server.uploads
+        written = pq.read_table(pa.BufferReader(upload.body))
+        assert written.column("plan").to_pylist() == ["scale", "free"]
+
+    def test_a_refused_promotion_holds_too(self, tab_server):
+        # A narrower live column would take the batch's values through a
+        # narrowing cast; the hold keeps them until it is widened.
+        columns = [dict(c) for c in _TAB_COLUMNS] + [{"name": "score", "type": "float", "field_id": 5, "ordinal": 5}]
+        server = _TabCallerHoglake(columns=columns)
+        sink = tab_server(server, _cfg(hoglake_auth_token="append-token", hoglake_auth_source="token"))
+        batch = _tab_batch().append_column("score", pa.array([0.1, 0.2], type=pa.float64()))
+        with pytest.raises(hoglake.SchemaChangeRefusedError, match="promote column score from float to double"):
+            sink.write(batch, kafka_offsets=_OFFSETS)
+        assert server.commits == []
+
+    def test_a_table_the_token_does_not_cover_is_a_clear_stop(self, tab_server):
+        # A `tab` grant is a uuid: the same name after a recreate, or any
+        # other table, answers 404, and creating it is refused.
+        server = _TabCallerHoglake(columns=_TAB_COLUMNS)
+        sink = tab_server(
+            server, _cfg(hoglake_auth_token="append-token", hoglake_auth_source="token", hoglake_table="other")
+        )
+        with pytest.raises(hoglake.HoglakeSinkError, match="may not create it") as stop:
+            sink.write(_tab_batch(), kafka_offsets=_OFFSETS)
+        assert not hoglake.is_retryable(stop.value)
+        assert server.commits == []
+
+    def test_without_auth_no_authorization_header_is_sent_and_evolution_still_alters(self, tab_server):
+        # Auth not configured: today's behaviour, unchanged. No header on
+        # any request, and a server that lets the ALTER through gets one.
+        server = _TabCallerHoglake(columns=_TAB_COLUMNS, allow_all=True, token=None)
+        sink = tab_server(server, _cfg())
+        batch = _tab_batch().append_column("plan", pa.array(["scale", "free"]))
+        assert sink.write(batch, kafka_offsets=_OFFSETS) == 2
+        assert all("authorization" not in r.headers for r in server.requests)
+        assert any(r.url.path.endswith("/alter") for r in server.requests)
+        assert server.refused == []
+
+
+class TestSchemaChangeRefusedOnTheMockStack:
+    """The same rule on the mocked stack the rest of this file uses: a 403
+    on any evolution ALTER is a hold; other refusals keep their old
+    meaning."""
+
+    @staticmethod
+    def _forbidden() -> HoglakeError:
+        return HoglakeError(
+            "forbidden",
+            status_code=403,
+            detail="this credential does not hold 'write' on 'millpond' (route /alter)",
+        )
+
+    def test_batched_add_403_holds_without_the_per_column_fallback(self):
+        s, client, catalog, ns, table = _sink()
+        table.alter.side_effect = self._forbidden()
+        with pytest.raises(hoglake.SchemaChangeRefusedError) as held:
+            s.write(_batch(plan=["a"], tier=["b"]))
+        assert set(held.value.columns) == {"plan", "tier"}
+        assert table.alter.call_count == 1  # no per-column retries of the same refusal
+        table.prepare_append_tables.assert_not_called()
+
+    def test_single_add_403_holds(self):
+        s, client, catalog, ns, table = _sink()
+        table.alter.side_effect = self._forbidden()
+        with pytest.raises(hoglake.SchemaChangeRefusedError):
+            s.write(_batch(uuid=["a"], plan=["x"]))
+        table.prepare_append_tables.assert_not_called()
+
+    def test_a_401_on_the_alter_fails_the_flush_rather_than_dropping(self):
+        s, client, catalog, ns, table = _sink()
+        table.alter.side_effect = HoglakeError("invalid_token", status_code=401)
+        with pytest.raises(HoglakeError) as failed:
+            s.write(_batch(uuid=["a"], plan=["x"]))
+        assert failed.value.status_code == 401
+        table.prepare_append_tables.assert_not_called()
+
+    @patch("millpond.hoglake.metrics")
+    def test_other_refusals_still_degrade_as_before(self, mock_metrics):
+        # A 422 is about the column itself (e.g. a name the server will not
+        # take): the old per-column degradation is unchanged.
+        s, client, catalog, ns, table = _sink()
+        table.alter.side_effect = ValidationError("validation", status_code=422, detail="bad column")
+        assert s.write(_batch(uuid=["a"], plan=["x"])) == 1
+        assert "plan" not in _published().schema.names
+
+    def test_a_403_declaring_the_layout_names_the_remedy(self):
+        cfg = _cfg(hoglake_partition_by=(("team_id", "identity", None),))
+        s, client, catalog, ns, table = _sink(cfg)
+        table.alter.side_effect = self._forbidden()
+        with pytest.raises(hoglake.HoglakeSinkError, match="may not declare it"):
+            s.write(_batch())
+
+
+class TestClientCredentialsAuth:
+    """The client-credentials grant against the issuer's token endpoint:
+    15-minute tokens refreshed before they expire, one retry on a 401,
+    and `slow_down` / Retry-After waited out rather than raised."""
+
+    class _Clock:
+        def __init__(self) -> None:
+            self.now = 1000.0
+            self.slept: list[float] = []
+
+        def __call__(self) -> float:
+            return self.now
+
+        def sleep(self, seconds: float) -> None:
+            self.slept.append(seconds)
+            self.now += seconds
+
+    class _Issuer:
+        """Stands in for the `httpx` module/client `post` the mint calls."""
+
+        def __init__(self, clock, answers) -> None:
+            self.clock = clock
+            self.answers = list(answers)
+            self.calls: list[dict] = []
+
+        def post(self, url, *, auth, data, headers, timeout):
+            self.calls.append({"url": url, "auth": auth, "data": data})
+            answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+            if isinstance(answer, Exception):
+                raise answer
+            latency, response = answer if isinstance(answer, tuple) else (0.0, answer)
+            self.clock.now += latency
+            return response
+
+    @staticmethod
+    def _token(value: str = "tok-1", expires_in: int = 900) -> httpx.Response:
+        return httpx.Response(200, json={"access_token": value, "token_type": "Bearer", "expires_in": expires_in})
+
+    @staticmethod
+    def _slow_down(retry_after: str | None = "3", status: int = 429) -> httpx.Response:
+        headers = {"Retry-After": retry_after} if retry_after is not None else {}
+        return httpx.Response(
+            status, json={"error": "slow_down", "error_description": "too many token requests"}, headers=headers
+        )
+
+    def _auth(self, answers):
+        clock = self._Clock()
+        issuer = self._Issuer(clock, answers)
+        auth = hoglake.ClientCredentialsAuth(
+            "http://issuer.local/oauth/token", "client_abc", "s3cret", http=issuer, clock=clock, sleep=clock.sleep
+        )
+        return auth, issuer, clock
+
+    @staticmethod
+    def _send(auth, status: int = 200) -> list[str]:
+        """Drive one request through the flow, answering every send with
+        `status`; the Authorization header of each send, in order (read
+        as sent: the flow re-sends the same request object)."""
+        request = httpx.Request("POST", "http://localhost:28080/v1/catalogs/posthog/commit/prepared")
+        flow = auth.auth_flow(request)
+        sent = next(flow)
+        headers = [sent.headers["Authorization"]]
+        try:
+            while True:
+                sent = flow.send(httpx.Response(status, request=sent))
+                headers.append(sent.headers["Authorization"])
+        except StopIteration:
+            return headers
+
+    def test_the_grant_is_client_credentials_for_the_hoglake_audience(self):
+        auth, issuer, _clock = self._auth([self._token()])
+        self._send(auth)
+        (call,) = issuer.calls
+        assert call["data"] == {"grant_type": "client_credentials", "audience": "hoglake"}
+        assert call["auth"] == ("client_abc", "s3cret")
+
+    def test_one_token_is_reused_until_shortly_before_it_expires(self):
+        auth, issuer, clock = self._auth([self._token("tok-1"), self._token("tok-2")])
+        assert self._send(auth)[0] == "Bearer tok-1"
+        clock.now += 839  # 900 s token, refreshed 60 s early
+        assert self._send(auth)[0] == "Bearer tok-1"
+        assert len(issuer.calls) == 1
+        clock.now += 1
+        assert self._send(auth)[0] == "Bearer tok-2"
+        assert len(issuer.calls) == 2
+
+    def test_the_lifetime_is_counted_from_when_the_mint_was_sent(self):
+        # A 20 s answer must not stretch the token past its `exp`.
+        auth, issuer, clock = self._auth([(20.0, self._token("tok-1")), self._token("tok-2")])
+        self._send(auth)
+        clock.now += 820  # 840 s after the mint was SENT
+        assert self._send(auth)[0] == "Bearer tok-2"
+
+    def test_a_short_lived_token_refreshes_at_four_fifths(self):
+        # A credential near its `expires_at` gets a shorter token.
+        auth, issuer, clock = self._auth([self._token("tok-1", expires_in=100), self._token("tok-2")])
+        self._send(auth)
+        clock.now += 80
+        assert self._send(auth)[0] == "Bearer tok-2"
+
+    def test_a_401_remints_once_and_retries_once(self):
+        auth, issuer, _clock = self._auth([self._token("tok-1"), self._token("tok-2")])
+        assert self._send(auth, status=401) == ["Bearer tok-1", "Bearer tok-2"]
+        assert len(issuer.calls) == 2
+
+    def test_slow_down_is_waited_out_for_its_retry_after(self):
+        auth, issuer, clock = self._auth([self._slow_down("3"), self._token("tok-1")])
+        assert self._send(auth)[0] == "Bearer tok-1"
+        (slept,) = clock.slept
+        assert 3.0 <= slept <= 3.0 * (1 + hoglake._MINT_JITTER)
+
+    def test_slow_down_as_rfc8628_spells_it_is_waited_out_too(self):
+        auth, issuer, clock = self._auth([self._slow_down("2", status=400), self._token()])
+        self._send(auth)
+        assert len(clock.slept) == 1 and clock.slept[0] >= 2.0
+
+    def test_an_unavailable_issuer_is_waited_out(self):
+        unavailable = httpx.Response(503, json={"error": "temporarily_unavailable"}, headers={"Retry-After": "5"})
+        auth, issuer, clock = self._auth([unavailable, self._token()])
+        self._send(auth)
+        assert clock.slept[0] >= 5.0
+
+    def test_without_retry_after_the_wait_doubles(self):
+        auth, issuer, clock = self._auth([self._slow_down(None), self._slow_down(None), self._token()])
+        self._send(auth)
+        assert [round(s) for s in clock.slept] in ([1, 2], [1, 3], [2, 2], [2, 3])  # 1, 2 plus upward jitter
+        assert 1.0 <= clock.slept[0] <= 1.25 and 2.0 <= clock.slept[1] <= 2.5
+
+    def test_the_waits_are_bounded_and_the_refusal_then_raised_as_retryable(self):
+        auth, issuer, clock = self._auth([self._slow_down("30")])
+        with pytest.raises(HoglakeError) as refused:
+            self._send(auth)
+        assert refused.value.status_code == 429
+        assert sum(clock.slept) <= hoglake._MINT_BUDGET_S
+        assert len(issuer.calls) <= hoglake._MINT_ATTEMPTS
+        # The write loop's ladder takes over from here.
+        assert hoglake.is_retryable(refused.value)
+
+    def test_a_hostile_retry_after_is_capped(self):
+        auth, issuer, clock = self._auth([self._slow_down("86400"), self._token()])
+        self._send(auth)
+        assert clock.slept[0] <= hoglake._MINT_WAIT_MAX_S * (1 + hoglake._MINT_JITTER)
+
+    def test_invalid_client_is_raised_at_once_and_is_permanent(self):
+        refused = httpx.Response(
+            401, json={"error": "invalid_client", "error_description": "client authentication failed"}
+        )
+        auth, issuer, clock = self._auth([refused])
+        with pytest.raises(HoglakeError, match="invalid_client") as error:
+            self._send(auth)
+        assert clock.slept == []
+        assert len(issuer.calls) == 1
+        assert not hoglake.is_retryable(error.value)
+
+    def test_an_unreachable_issuer_is_retried_then_raised_without_a_status(self):
+        down = httpx.ConnectError("refused")
+        auth, issuer, clock = self._auth([down, self._token()])
+        self._send(auth)
+        assert len(clock.slept) == 1
+
+    def test_an_answer_without_a_usable_token_is_refused(self):
+        auth, issuer, clock = self._auth([httpx.Response(200, json={"access_token": "", "expires_in": 900})])
+        with pytest.raises(HoglakeError, match="no usable token"):
+            self._send(auth)
+
+    def test_make_catalog_auth_builds_it_from_the_trio(self):
+        auth = hoglake.make_catalog_auth(
+            _cfg(
+                hoglake_auth_token_url="http://issuer.local/oauth/token",
+                hoglake_auth_client_id="client_abc",
+                hoglake_auth_client_secret="s3cret",
+            )
+        )
+        assert isinstance(auth, hoglake.ClientCredentialsAuth)
+        assert auth._audience == "hoglake"
+
+    def test_no_credential_means_no_auth_object_at_all(self):
+        assert hoglake.make_catalog_auth(_cfg()) is None
