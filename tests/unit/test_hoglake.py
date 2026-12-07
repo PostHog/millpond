@@ -7175,6 +7175,11 @@ class _TabCallerHoglake:
         self.refused: list[tuple[str, str]] = []
         self.commits: list[dict] = []
         self.snapshot = 41
+        # The incarnation the table GETs answer with (a recreate changes it).
+        self.table_uuid = _APPEND_TABLE_UUID
+        # When set, the ALTER route answers this status (a transient 5xx)
+        # before any authorization check, as a gateway in front would.
+        self.alter_status: int | None = None
 
     # -- operator side ---------------------------------------------------
 
@@ -7185,13 +7190,19 @@ class _TabCallerHoglake:
         )
         self.snapshot += 1
 
+    def operator_promotes_column(self, name: str, to: str) -> None:
+        for column in self.columns:
+            if column["name"] == name:
+                column["type"] = to
+        self.snapshot += 1
+
     # -- the wire ---------------------------------------------------------
 
     def _table(self) -> dict:
         return {
             "name": "events",
             "namespace": "analytics",
-            "table_uuid": _APPEND_TABLE_UUID,
+            "table_uuid": self.table_uuid,
             "columns": self.columns,
             "record_count": None,
             "file_count": None,
@@ -7236,6 +7247,8 @@ class _TabCallerHoglake:
             return httpx.Response(404, json={"error": "not_found", "detail": "table not found"})
         if method == "POST" and path == f"{base}/commit/prepared":
             return self._commit(request)
+        if method == "POST" and path == f"{table}/alter" and self.alter_status is not None:
+            return httpx.Response(self.alter_status, json={"error": "unavailable", "detail": "try again"})
         if not self.allow_all:
             # The emulated allowlist's own route names, for the refusal.
             route = path.replace(base, "/v1/catalogs/{catalog}")
@@ -7250,6 +7263,8 @@ class _TabCallerHoglake:
             for op in _json.loads(request.content)["ops"]:
                 if op["op"] == "add_column":
                     self.operator_adds_column(op["column"]["name"], op["column"]["type"])
+                elif op["op"] == "promote_column":
+                    self.operator_promotes_column(op["name"], op["to"])
             body = self._table()
             return httpx.Response(200, json=body)
         return httpx.Response(404, json={"error": "not_found", "detail": path})
@@ -7421,6 +7436,139 @@ class TestAppendOnlyTableToken:
         (upload,) = tab_server.uploads
         written = pq.read_table(pa.BufferReader(upload.body))
         assert written.column("plan").to_pylist() == ["scale", "free"]
+
+    def test_a_transient_alter_failure_on_a_held_retry_holds_again(self, tab_server):
+        # 403 holds the batch; the retry's ALTER meets a 503 instead (a
+        # gateway blip), with the commit route as writable as ever. The old
+        # per-column fallback dropped the column there, published the rest
+        # and released the hold. Nothing may be published until `plan` is
+        # live, so the retry holds again.
+        server = _TabCallerHoglake(columns=_TAB_COLUMNS)
+        sink = tab_server(server, _cfg(hoglake_auth_token="append-token", hoglake_auth_source="token"))
+        batch = _tab_batch().append_column("plan", pa.array(["scale", "free"]))
+        with pytest.raises(hoglake.SchemaChangeRefusedError):
+            sink.write(batch, kafka_offsets=_OFFSETS)
+        server.alter_status = 503
+        sink.refresh_for_held_retry()
+        with pytest.raises(hoglake.SchemaChangeRefusedError, match=r"still not live: plan \(missing\)") as held:
+            sink.write(batch, kafka_offsets=_OFFSETS)
+        assert isinstance(held.value, hoglake.FlushHeld)
+        assert held.value.columns == ("plan",)
+        assert server.commits == []
+        assert tab_server.uploads == []
+        # A plain reset (the write loop's, after some other failure) keeps
+        # the precondition too: it is not a cache.
+        sink.reset_caches()
+        with pytest.raises(hoglake.SchemaChangeRefusedError):
+            sink.write(batch, kafka_offsets=_OFFSETS)
+        assert server.commits == []
+
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
+    def test_403_then_503_through_the_main_loop_commits_no_offsets_and_stays_held(
+        self, _main_metrics, _main_server, tab_server
+    ):
+        from millpond.main import _flush, _FlushHold
+
+        server = _TabCallerHoglake(columns=_TAB_COLUMNS)
+        sink = tab_server(server, _cfg(hoglake_auth_token="append-token", hoglake_auth_source="token"))
+        batch = _tab_batch().append_column("plan", pa.array(["scale", "free"]))
+        cfg = MagicMock()
+        cfg.sort_by = None
+        cfg.destination = "hoglake"
+        kafka = MagicMock()
+        kafka.assignment.return_value = []
+        offsets = {("events_json", 0): (10, 11)}
+        hold = _FlushHold()
+        with pytest.raises(hoglake.SchemaChangeRefusedError) as first:
+            _flush(sink, cfg, kafka, batch, 100, 2, offsets, 1.0)
+        hold.enter(kafka, first.value, now=0.0)
+        server.alter_status = 503
+        sink.refresh_for_held_retry()
+        with pytest.raises(hoglake.SchemaChangeRefusedError) as second:
+            _flush(sink, cfg, kafka, batch, 100, 2, offsets, 31.0)
+        hold.enter(kafka, second.value, now=31.0)
+        kafka.commit.assert_not_called()
+        assert hold.active
+        assert server.commits == []
+
+    def test_a_held_retry_whose_own_alter_succeeds_publishes_the_column(self, tab_server):
+        # The other way a held change is met: this attempt applied it (the
+        # credential was widened meanwhile).
+        server = _TabCallerHoglake(columns=_TAB_COLUMNS)
+        sink = tab_server(server, _cfg(hoglake_auth_token="append-token", hoglake_auth_source="token"))
+        batch = _tab_batch().append_column("plan", pa.array(["scale", "free"]))
+        with pytest.raises(hoglake.SchemaChangeRefusedError):
+            sink.write(batch, kafka_offsets=_OFFSETS)
+        server.allow_all = True
+        sink.refresh_for_held_retry()
+        assert sink.write(batch, kafka_offsets=_OFFSETS) == 2
+        (upload,) = tab_server.uploads
+        assert pq.read_table(pa.BufferReader(upload.body)).column("plan").to_pylist() == ["scale", "free"]
+        # Released: the precondition is gone with the flush that met it.
+        assert sink._held_schema == {}
+
+    def test_a_held_promotion_is_not_released_by_a_transient_failure(self, tab_server):
+        columns = [dict(c) for c in _TAB_COLUMNS] + [{"name": "score", "type": "float", "field_id": 5, "ordinal": 5}]
+        server = _TabCallerHoglake(columns=columns)
+        sink = tab_server(server, _cfg(hoglake_auth_token="append-token", hoglake_auth_source="token"))
+        batch = _tab_batch().append_column("score", pa.array([0.1, 0.2], type=pa.float64()))
+        with pytest.raises(hoglake.SchemaChangeRefusedError):
+            sink.write(batch, kafka_offsets=_OFFSETS)
+        server.alter_status = 503
+        sink.refresh_for_held_retry()
+        with pytest.raises(hoglake.SchemaChangeRefusedError, match=r"score \(float, needs double\)"):
+            sink.write(batch, kafka_offsets=_OFFSETS)
+        assert server.commits == []
+        server.operator_promotes_column("score", "double")
+        sink.refresh_for_held_retry()
+        assert sink.write(batch, kafka_offsets=_OFFSETS) == 2
+
+    def test_a_held_retry_reads_the_table_without_a_totals_scan(self, tab_server):
+        # The resolve (the table GET with totals) is paid once; each held
+        # retry re-reads the kept handle with `totals=false` only.
+        server = _TabCallerHoglake(columns=_TAB_COLUMNS)
+        sink = tab_server(server, _cfg(hoglake_auth_token="append-token", hoglake_auth_source="token"))
+        batch = _tab_batch().append_column("plan", pa.array(["scale", "free"]))
+        with pytest.raises(hoglake.SchemaChangeRefusedError):
+            sink.write(batch, kafka_offsets=_OFFSETS)
+        table_path = "/v1/catalogs/millpond/namespaces/analytics/tables/events"
+
+        def totals_reads(requests):
+            return [
+                r
+                for r in requests
+                if r.method == "GET" and r.url.path == table_path and r.url.params.get("totals") != "false"
+            ]
+
+        assert len(totals_reads(server.requests)) == 1  # the resolve
+        seen = len(server.requests)
+        for _ in range(3):
+            sink.refresh_for_held_retry()
+            with pytest.raises(hoglake.SchemaChangeRefusedError):
+                sink.write(batch, kafka_offsets=_OFFSETS)
+        retries = server.requests[seen:]
+        assert totals_reads(retries) == []
+        assert any(r.method == "GET" and r.url.path == table_path for r in retries)
+        # And the operator's ALTER is still seen through the kept handle.
+        server.operator_adds_column("plan", "string")
+        sink.refresh_for_held_retry()
+        assert sink.write(batch, kafka_offsets=_OFFSETS) == 2
+        assert totals_reads(server.requests[seen:]) == []
+
+    def test_a_held_retry_on_a_recreated_table_resolves_it_again(self, tab_server):
+        # The kept handle reads by name; a different uuid is a new
+        # incarnation, and the pod resolves it from scratch (and keys the
+        # flush to it) rather than writing under the old one's identity.
+        server = _TabCallerHoglake(columns=_TAB_COLUMNS, allow_all=True, token=None)
+        sink = tab_server(server, _cfg())
+        assert sink.write(_tab_batch(), kafka_offsets=_OFFSETS) == 2
+        recreated = "0b6c1f8e-2d3a-4e5f-8a9b-1c2d3e4f5a6b"
+        server.table_uuid = recreated
+        sink.refresh_for_held_retry()
+        assert sink.write(_tab_batch(), kafka_offsets=(("events_json", 0, 12, 13),)) == 2
+        assert sink._table_uuid == recreated
+        assert server.commits[-1]["appends"][0]["expected_table_uuid"] == recreated
 
     def test_a_refused_promotion_holds_too(self, tab_server):
         # A narrower live column would take the batch's values through a
@@ -7653,6 +7801,63 @@ class TestClientCredentialsAuth:
         auth, issuer, clock = self._auth([self._slow_down("86400"), self._token()])
         self._send(auth)
         assert clock.slept[0] <= hoglake._MINT_WAIT_MAX_S * (1 + hoglake._MINT_JITTER)
+
+    def test_each_request_is_charged_to_the_budget(self, monkeypatch):
+        # The last request admitted gets what is left of the budget as its
+        # timeout, not a fresh `_MINT_TIMEOUT_S`, so the whole mint ends
+        # inside `_MINT_BUDGET_S` even when its requests are slow.
+        monkeypatch.setattr(hoglake.random, "uniform", lambda a, b: 0.0)
+        auth, issuer, clock = self._auth(
+            [(0.0, self._slow_down("25")), (20.0, self._slow_down("8")), (7.0, self._slow_down("1"))]
+        )
+        timeouts: list[float] = []
+        post = issuer.post
+
+        def recording_post(url, *, auth, data, headers, timeout):
+            timeouts.append(timeout)
+            return post(url, auth=auth, data=data, headers=headers, timeout=timeout)
+
+        issuer.post = recording_post
+        started = clock.now
+        with pytest.raises(HoglakeError) as refused:
+            self._send(auth)
+        # t=0 request, wait 25; t=25 request (20 s), wait 8; t=53: 7 s left.
+        assert timeouts == [hoglake._MINT_TIMEOUT_S, hoglake._MINT_TIMEOUT_S, 7.0]
+        assert clock.now - started <= hoglake._MINT_BUDGET_S
+        assert hoglake.is_retryable(refused.value)
+
+    def test_no_request_is_started_without_time_to_finish(self, monkeypatch):
+        monkeypatch.setattr(hoglake.random, "uniform", lambda a, b: 0.0)
+        auth, issuer, clock = self._auth([(0.0, self._slow_down("30")), (29.5, self._slow_down("0"))])
+        started = clock.now
+        with pytest.raises(HoglakeError):
+            self._send(auth)
+        # 59.5 s spent: a third request would have half a second, so none.
+        assert len(issuer.calls) == 2
+        assert clock.now - started <= hoglake._MINT_BUDGET_S
+
+    def test_the_flush_reserves_a_mint_when_the_token_falls_due(self):
+        auth, issuer, clock = self._auth([self._token("tok-1", expires_in=900)])
+        # Nothing minted yet: the next attempt mints, under its whole budget.
+        assert auth.mint_reserve_s(100.0) == hoglake._MINT_BUDGET_S
+        self._send(auth)
+        # Fresh (refresh due at +840 s): only a 401's re-mint can happen.
+        assert auth.mint_reserve_s(100.0) == hoglake._MINT_TIMEOUT_S
+        clock.now += 800
+        assert auth.mint_reserve_s(100.0) == hoglake._MINT_BUDGET_S
+
+    def test_the_sink_adds_the_mint_reserve_to_each_attempt(self):
+        plain, *_ = _sink()
+        budget, attempt = plain.write_flush_deadline()
+        cfg = _cfg(
+            hoglake_auth_token_url="http://issuer.local/oauth/token",
+            hoglake_auth_client_id="client_abc",
+            hoglake_auth_client_secret="s3cret",
+            hoglake_auth_source="client_credentials",
+        )
+        minting, *_ = _sink(cfg)
+        assert isinstance(minting._auth, hoglake.ClientCredentialsAuth)
+        assert minting.write_flush_deadline() == (budget, attempt + hoglake._MINT_BUDGET_S)
 
     def test_invalid_client_is_raised_at_once_and_is_permanent(self):
         refused = httpx.Response(

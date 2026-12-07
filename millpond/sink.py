@@ -114,7 +114,8 @@ class FlushHeld(RuntimeError):
     offsets are not committed, consumption is paused (so the buffer does
     not grow), the loop keeps polling (so liveness holds), and the same
     flush is attempted again every `main._HOLD_RECHECK_S` after
-    `reset_caches()`, until the sink accepts it. Raised before anything
+    `refresh_for_held_retry()` (optional; `reset_caches()` when a sink
+    has none), until the sink accepts it. Raised before anything
     is uploaded, so a held attempt leaves nothing behind in the lake.
 
     `hold_reason` labels the `millpond_flush_held` gauge; keep it a
@@ -146,7 +147,8 @@ class Sink(Protocol):
         on internal recovery; surface the failure and let the retry path
         drive cache invalidation. It also runs before every re-attempt
         of a held flush (`FlushHeld`), so the attempt re-reads what an
-        operator may have changed meanwhile.
+        operator may have changed meanwhile — unless the sink defines
+        the optional `refresh_for_held_retry()`, which runs instead.
       * `write()` may raise `FlushHeld` for a batch that must wait for an
         out-of-band fix; see there.
       * `close()` is called exactly once at pod shutdown.

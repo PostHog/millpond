@@ -662,8 +662,9 @@ def _final_flush_decision(pending_records: int, loop_error: BaseException | None
 
 
 # How long a held flush waits before it is attempted again (`_FlushHold`).
-# Each attempt is a `reset_caches()` and a fresh write: for the hoglake
-# sink, a table read and, while the hold lasts, one refused ALTER. Short
+# Each attempt is a cache refresh and a fresh write: for the hoglake
+# sink, one metadata-only table read and, while the hold lasts, one
+# refused ALTER. Short
 # enough that a fix an operator applies is picked up within half a
 # minute, long enough that a hold lasting hours costs the catalog two
 # cheap requests a minute per pod. Well under the consume loop's
@@ -680,7 +681,8 @@ class _FlushHold:
     keeps calling `consume()` (which returns nothing for paused
     partitions) so `server.health` sees polls and the consumer keeps
     serving librdkafka's callbacks; and every `_HOLD_RECHECK_S` the same
-    flush is attempted again after `sink.reset_caches()`. The first
+    flush is attempted again after a cache refresh (the sink's
+    `refresh_for_held_retry()`, else `reset_caches()`). The first
     attempt the sink accepts commits the offsets as any flush does and
     `release()` resumes consumption.
 
@@ -1243,7 +1245,10 @@ def main():
                 if hold.active:
                     # Re-read whatever an operator changed since the last
                     # attempt (for hoglake: the columns an ALTER added).
-                    sink.reset_caches()
+                    # A sink may offer a cheaper refresh for this than a
+                    # full reset (hoglake keeps its resolved table handle
+                    # and skips the totals-scanning resolve).
+                    getattr(sink, "refresh_for_held_retry", sink.reset_caches)()
                 try:
                     _flush(
                         sink,
