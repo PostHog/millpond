@@ -2005,3 +2005,150 @@ class TestRunEntryPoint:
         with open(Path(__file__).parents[2] / "pyproject.toml", "rb") as f:
             scripts = tomllib.load(f)["project"]["scripts"]
         assert scripts["millpond"] == "millpond.main:run"
+
+
+class TestFlushHeld:
+    """A sink's `FlushHeld` (the hoglake sink: a new column an append-only
+    token may not add) is neither retried nor permanent: the write loop
+    hands it straight back, nothing is committed, and the main loop's
+    `_FlushHold` keeps the batch, pauses consumption and tries again."""
+
+    @staticmethod
+    def _held():
+        from millpond.sink import FlushHeld
+
+        class Held(FlushHeld):
+            hold_reason = "hoglake_schema_change_refused"
+
+        return Held("schema change on millpond.analytics.events refused; held until: add column plan (string)")
+
+    def _sink(self, exc):
+        sink = MagicMock(spec=["write", "reset_caches", "close", "is_retryable", "write_retry_budget"])
+        sink.write.side_effect = exc
+        sink.is_retryable.return_value = False
+        sink.write_retry_budget.return_value = (8, 0.0)
+        return sink
+
+    @patch("millpond.main.time")
+    @patch("millpond.main.metrics")
+    def test_the_write_loop_neither_retries_nor_tags_it_permanent(self, mock_metrics, _time):
+        from millpond.main import _is_permanent_write_failure
+
+        held = self._held()
+        sink = self._sink(held)
+        with pytest.raises(type(held)) as raised:
+            _write_with_retry(sink, pa.table({"a": [1]}), destination="hoglake")
+        assert sink.write.call_count == 1
+        sink.reset_caches.assert_not_called()
+        # Not tagged: shutdown's final flush still tries it (cheaply refused).
+        assert not _is_permanent_write_failure(raised.value)
+
+    @patch("millpond.main.time")
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
+    def test_no_offsets_are_committed(self, mock_metrics, mock_server, _time):
+        held = self._held()
+        sink = self._sink(held)
+        cfg = MagicMock()
+        cfg.sort_by = None
+        cfg.destination = "hoglake"
+        kafka = MagicMock()
+        with pytest.raises(type(held)):
+            _flush(sink, cfg, kafka, pa.table({"a": [1, 2]}), 100, 2, {("t", 0): (5, 6)}, 1.0)
+        kafka.commit.assert_not_called()
+        mock_metrics.records_written_total.inc.assert_not_called()
+        mock_server.health.record_flush.assert_not_called()
+
+
+class TestFlushHold:
+    """`_FlushHold`: pause on the first held attempt, re-arm on every
+    one, resume and re-seek when the flush lands."""
+
+    @staticmethod
+    def _kafka():
+        from confluent_kafka import TopicPartition
+
+        kafka = MagicMock()
+        assigned = [TopicPartition("t", 0), TopicPartition("t", 1), TopicPartition("t", 2)]
+        kafka.assignment.return_value = assigned
+        # Partition 2 was never fetched: no position yet.
+        kafka.position.return_value = [
+            TopicPartition("t", 0, 7),
+            TopicPartition("t", 1, 40),
+            TopicPartition("t", 2, -1001),
+        ]
+        return kafka, assigned
+
+    @staticmethod
+    def _held(reason="hoglake_schema_change_refused"):
+        from millpond.sink import FlushHeld
+
+        exc = FlushHeld("held: add column plan (string)")
+        exc.hold_reason = reason
+        return exc
+
+    @patch("millpond.main.metrics")
+    def test_the_first_hold_pauses_every_assigned_partition(self, mock_metrics):
+        from millpond.main import _FlushHold
+
+        kafka, assigned = self._kafka()
+        hold = _FlushHold(recheck_s=30.0)
+        assert not hold.active and not hold.blocks(0.0) and hold.wait_s(0.0) is None
+        hold.enter(kafka, self._held(), now=100.0)
+        kafka.pause.assert_called_once_with(assigned)
+        assert hold.active
+        assert hold.blocks(129.9) and not hold.blocks(130.0)
+        assert hold.wait_s(110.0) == 20.0
+        mock_metrics.flush_held.labels.assert_called_with(reason="hoglake_schema_change_refused")
+        mock_metrics.flush_held.labels.return_value.set.assert_called_with(1)
+
+    @patch("millpond.main.metrics")
+    def test_a_repeated_hold_re_arms_without_pausing_again(self, _metrics):
+        from millpond.main import _FlushHold
+
+        kafka, _assigned = self._kafka()
+        hold = _FlushHold(recheck_s=30.0)
+        hold.enter(kafka, self._held(), now=100.0)
+        hold.enter(kafka, self._held(), now=130.0)
+        assert kafka.pause.call_count == 1
+        assert hold.blocks(159.0) and not hold.blocks(160.0)
+
+    @patch("millpond.main.metrics")
+    def test_release_resumes_and_seeks_to_the_first_unhandled_record(self, mock_metrics):
+        from millpond.main import _FlushHold
+
+        kafka, assigned = self._kafka()
+        hold = _FlushHold()
+        hold.enter(kafka, self._held(), now=100.0)
+        # The held flush landed: partition 0 held rows 5..6; 1 had none.
+        hold.release(kafka, {("t", 0): (5, 6)}, now=200.0)
+        kafka.resume.assert_called_once_with(assigned)
+        seeks = {(c.args[0].partition, c.args[0].offset) for c in kafka.seek.call_args_list}
+        # 0 -> its committed offset; 1 -> where it was paused; 2 never fetched.
+        assert seeks == {(0, 7), (1, 40)}
+        assert not hold.active
+        mock_metrics.flush_held.labels.return_value.set.assert_called_with(0)
+
+    @patch("millpond.main.metrics")
+    def test_release_without_a_hold_does_nothing(self, _metrics):
+        from millpond.main import _FlushHold
+
+        kafka, _assigned = self._kafka()
+        _FlushHold().release(kafka, {("t", 0): (5, 6)}, now=1.0)
+        kafka.resume.assert_not_called()
+        kafka.seek.assert_not_called()
+
+    @patch("millpond.main.metrics")
+    def test_a_failed_pause_is_raised_so_the_restart_replays(self, _metrics):
+        from millpond.main import _FlushHold
+
+        kafka, _assigned = self._kafka()
+        kafka.pause.side_effect = KafkaException("pause failed")
+        with pytest.raises(KafkaException):
+            _FlushHold().enter(kafka, self._held(), now=1.0)
+
+    def test_held_lag_counts_from_the_first_uncommitted_offset(self):
+        from millpond.main import _held_lag_positions
+
+        positions = {(tp.partition, tp.offset) for tp in _held_lag_positions({("t", 0): (5, 9), ("t", 3): (100, 140)})}
+        assert positions == {(0, 5), (3, 100)}

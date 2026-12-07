@@ -661,6 +661,135 @@ def _final_flush_decision(pending_records: int, loop_error: BaseException | None
     return "flush" if started else "none"
 
 
+# How long a held flush waits before it is attempted again (`_FlushHold`).
+# Each attempt is a cache refresh and a fresh write: for the hoglake
+# sink, one metadata-only table read and, while the hold lasts, one
+# refused ALTER. Short
+# enough that a fix an operator applies is picked up within half a
+# minute, long enough that a hold lasting hours costs the catalog two
+# cheap requests a minute per pod. Well under the consume loop's
+# liveness budget, which a hold never touches: the loop keeps polling.
+_HOLD_RECHECK_S = 30.0
+
+
+class _FlushHold:
+    """The main loop's state while the sink holds a flush (`sink.FlushHeld`).
+
+    A hold is neither a retry nor a crash. The pending batch stays in
+    memory with its offsets uncommitted; every assigned partition is
+    PAUSED so the buffer does not grow while nothing drains it; the loop
+    keeps calling `consume()` (which returns nothing for paused
+    partitions) so `server.health` sees polls and the consumer keeps
+    serving librdkafka's callbacks; and every `_HOLD_RECHECK_S` the same
+    flush is attempted again after a cache refresh (the sink's
+    `refresh_for_held_retry()`, else `reset_caches()`). The first
+    attempt the sink accepts commits the offsets as any flush does and
+    `release()` resumes consumption.
+
+    `release()` re-seeks every paused partition explicitly rather than
+    trusting where librdkafka resumes fetching: a partition with rows in
+    the flush that just landed seeks to its committed offset (`last + 1`),
+    and one without seeks to the position it had when it was paused —
+    nothing was consumed from it since. Either way the next record read is
+    the first one this process has not handled, whatever pause purged
+    from the fetch queue. A failure to pause, resume or seek is raised:
+    the loop dies, and the restart replays from the committed offsets,
+    which is always safe.
+    """
+
+    def __init__(self, recheck_s: float = _HOLD_RECHECK_S) -> None:
+        self._recheck_s = recheck_s
+        self._until: float | None = None
+        self._since: float | None = None
+        self._reason: str | None = None
+        self._paused: list = []
+        self._positions: dict[tuple[str, int], int] = {}
+
+    @property
+    def active(self) -> bool:
+        return self._until is not None
+
+    def blocks(self, now: float) -> bool:
+        """True while a held flush must not be attempted yet."""
+        return self._until is not None and now < self._until
+
+    def wait_s(self, now: float) -> float | None:
+        """Seconds until the next attempt, or None when nothing is held."""
+        return None if self._until is None else max(self._until - now, 0.0)
+
+    def enter(self, kafka, held: BaseException, now: float) -> None:
+        """Record a held attempt: pause on the first, re-arm on every one."""
+        reason = getattr(held, "hold_reason", "unspecified")
+        if self._until is None:
+            self._paused = list(kafka.assignment())
+            if self._paused:
+                self._positions = {
+                    (tp.topic, tp.partition): tp.offset for tp in kafka.position(self._paused) if tp.offset >= 0
+                }
+                kafka.pause(self._paused)
+            self._since = now
+            log.error(
+                "Flush held (reason=%s): %s. Offsets are NOT committed and consumption is paused on %d "
+                "partition(s); the same flush is attempted again every %.0fs and resumes on its own once "
+                "it is accepted",
+                reason,
+                held,
+                len(self._paused),
+                self._recheck_s,
+            )
+        else:
+            log.warning(
+                "Flush still held (reason=%s, held for %.0fs): %s; next attempt in %.0fs",
+                reason,
+                now - (self._since or now),
+                held,
+                self._recheck_s,
+            )
+        if self._reason is not None and self._reason != reason:
+            metrics.flush_held.labels(reason=self._reason).set(0)
+        metrics.flush_held.labels(reason=reason).set(1)
+        self._reason = reason
+        self._until = now + self._recheck_s
+
+    def release(self, kafka, offsets: dict[tuple[str, int], tuple[int, int]], now: float) -> None:
+        """The held flush was accepted (its offsets are committed): resume.
+
+        `offsets` is the flush's own (topic, partition) -> (first, last)
+        map, read BEFORE the loop clears it."""
+        if self._until is None:
+            return
+        if self._paused:
+            kafka.resume(self._paused)
+            for tp in self._paused:
+                key = (tp.topic, tp.partition)
+                if key in offsets:
+                    target = offsets[key][1] + 1
+                elif key in self._positions:
+                    target = self._positions[key]
+                else:
+                    continue  # never fetched: it starts from the committed offset as it would have
+                kafka.seek(TopicPartition(tp.topic, tp.partition, target))
+        log.info(
+            "Held flush accepted after %.0fs (reason=%s); consumption resumed on %d partition(s)",
+            now - (self._since or now),
+            self._reason,
+            len(self._paused),
+        )
+        if self._reason is not None:
+            metrics.flush_held.labels(reason=self._reason).set(0)
+        self._until = self._since = self._reason = None
+        self._paused, self._positions = [], {}
+
+
+def _held_lag_positions(offsets: dict[tuple[str, int], tuple[int, int]]) -> list:
+    """Lag positions while a flush is held: the FIRST offset of every
+    partition in the pending batch, i.e. what is committed. The flushed
+    positions the loop normally reports (`last + 1`) would claim rows the
+    hold has not written, and a held pipeline whose lag looks normal is
+    the failure a hold exists to make visible."""
+    return [TopicPartition(topic, partition, first) for (topic, partition), (first, _last) in offsets.items()]
+
+
 def _flush_deadline(sink) -> tuple[float, float] | None:
     """(wall-clock budget for one flush, seconds to reserve per attempt),
     or None when this sink does not bound its flushes by the clock.
@@ -728,6 +857,12 @@ def _write_with_retry(
         except Exception as exc:
             error_type = _classify_write_error(exc, destination)
             metrics.errors_total.labels(type=error_type).inc()
+            if isinstance(exc, sink_mod.FlushHeld):
+                # Neither retried nor permanent: the main loop holds the
+                # batch and tries again later (`_FlushHold`). Checked
+                # before the classifier, which would call it permanent
+                # and tag it for the shutdown path to skip.
+                raise
             permanent = classify_retryable is not None and not classify_retryable(exc)
             if permanent:
                 log.error(
@@ -1038,8 +1173,14 @@ def main():
 
         log.info("millpond ready, entering main loop")
 
+        hold = _FlushHold()
         while not shutdown:
             remaining = cfg.flush_interval_s - (time.monotonic() - last_flush)
+            held_wait = hold.wait_s(time.monotonic())
+            if held_wait is not None:
+                # Held: the flush triggers already fired and stay fired;
+                # what decides the next attempt is the hold's clock.
+                remaining = held_wait
             timeout = _consume_timeout(remaining)
 
             batch_size = backpressure.compute_batch_size(pending_bytes, cfg.flush_size)
@@ -1094,22 +1235,42 @@ def main():
             elapsed = time.monotonic() - last_flush
             size_triggered = pending_bytes >= cfg.flush_size
             time_triggered = elapsed >= cfg.flush_interval_s
-            should_flush = pending_records > 0 and (size_triggered or time_triggered)
+            should_flush = (
+                pending_records > 0 and (size_triggered or time_triggered) and not hold.blocks(time.monotonic())
+            )
 
             if should_flush:
                 trigger = "size" if size_triggered else "time"
                 consolidated = pa.concat_tables(pending, promote_options="default")
-                _flush(
-                    sink,
-                    cfg,
-                    kafka,
-                    consolidated,
-                    pending_bytes,
-                    pending_records,
-                    offsets,
-                    elapsed,
-                    trigger,
-                )
+                if hold.active:
+                    # Re-read whatever an operator changed since the last
+                    # attempt (for hoglake: the columns an ALTER added).
+                    # A sink may offer a cheaper refresh for this than a
+                    # full reset (hoglake keeps its resolved table handle
+                    # and skips the totals-scanning resolve).
+                    getattr(sink, "refresh_for_held_retry", sink.reset_caches)()
+                try:
+                    _flush(
+                        sink,
+                        cfg,
+                        kafka,
+                        consolidated,
+                        pending_bytes,
+                        pending_records,
+                        offsets,
+                        elapsed,
+                        trigger,
+                    )
+                except sink_mod.FlushHeld as held:
+                    # Nothing published, nothing committed: keep the
+                    # pending batch and its offsets exactly as they are.
+                    now = time.monotonic()
+                    hold.enter(kafka, held, now)
+                    if now - last_lag_sample >= _LAG_SAMPLE_INTERVAL_S:
+                        _update_lag_metrics(kafka, lag_admin, _held_lag_positions(offsets), cfg.auto_offset_reset)
+                        last_lag_sample = now
+                    continue
+                hold.release(kafka, offsets, time.monotonic())
 
                 # Sample lag metrics periodically, not on every flush
                 now = time.monotonic()

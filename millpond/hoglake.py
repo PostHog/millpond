@@ -75,6 +75,7 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 import threading
 import time
 import uuid
@@ -97,6 +98,7 @@ from pyhoglake import (
     IdlessFilesPresentError,
     IncarnationChangedError,
     MalformedResponseError,
+    Namespace,
     NotFoundError,
     ObjectPrefixViolationError,
     ReadSnapshotExpiredError,
@@ -109,13 +111,20 @@ from pyhoglake import (
     ops,
     transforms,
 )
-from pyhoglake.auth import BearerToken, ClientCredentials
+from pyhoglake.auth import BearerToken
 from pyhoglake.types import arrow_type_to_coltype, column_to_arrow_field, columns_to_arrow_schema
 
 from millpond import arrow_converter, metrics
-from millpond.config import _LIVENESS_BUDGET_S, Config, python_variant_codec_refusal, variant_codec_backend
+from millpond.config import (
+    _BACKOFF_CAP_S,
+    _BACKOFF_JITTER,
+    _LIVENESS_BUDGET_S,
+    Config,
+    python_variant_codec_refusal,
+    variant_codec_backend,
+)
 from millpond.config import hoglake_flush_deadline as config_hoglake_flush_deadline
-from millpond.sink import SAFE_IDENTIFIER, check_reserved_collision
+from millpond.sink import SAFE_IDENTIFIER, FlushHeld, check_reserved_collision
 
 log = logging.getLogger(__name__)
 
@@ -307,7 +316,7 @@ _PEEK_RETRY_AFTER_S = 60.0
 # the peek runs on the consume thread before the first poll is recorded.
 # At the defaults: (0.6 x 480 - 1) / (2 x 3) = 47.8 s, so the default 45 s
 # write timeout is not clamped.
-_PEEK_RESOLVE_REQUESTS = 3  # list_namespaces, the table GET, info
+_PEEK_RESOLVE_REQUESTS = 3  # the table GET and info; one spare (the namespace listing it no longer makes)
 _PEEK_BUDGET_SHARE = 0.6
 _PEEK_RESOLVE_TIMEOUT_S = (
     _LIVENESS_BUDGET_S * _PEEK_BUDGET_SHARE - sum(_PEEK_BACKOFF_S * (i + 1) for i in range(_PEEK_ATTEMPTS - 1))
@@ -591,13 +600,259 @@ class TokenFile(httpx.Auth):
         yield request
 
 
+# The token endpoint's backpressure (`ClientCredentialsAuth`). The issuer
+# answers a client over its per-client bucket (10/s, burst 20) with 429
+# `slow_down` and a Retry-After, and an unavailable token service with 503
+# `temporarily_unavailable` and Retry-After: 5. A fleet restart is
+# exactly the burst the bucket refuses (32-64 pods minting at once), so a
+# refusal is waited out, not raised: up to `_MINT_ATTEMPTS` requests, each
+# wait the server's Retry-After (or the doubling curve when it sends none)
+# capped at `_MINT_WAIT_MAX_S`, spread upward by `_MINT_JITTER` so the
+# refused pods do not come back in lockstep, and all of it inside
+# `_MINT_BUDGET_S`, because the mint runs on the thread that made the
+# request: the consume thread for a shape peek, the flush for a write.
+# Past the budget the refusal is raised with its status, which
+# `is_retryable` reads as transient (429 / 5xx), so the write loop's own
+# ladder takes over.
+_MINT_ATTEMPTS = 6
+_MINT_WAIT_MAX_S = 30.0
+_MINT_BUDGET_S = 60.0
+_MINT_JITTER = 0.25
+_MINT_TIMEOUT_S = 10.0
+# The least budget a mint request is started with. Below it the request
+# could only time out, so the last refusal is raised instead.
+_MINT_MIN_REQUEST_S = 1.0
+# The longest gap main.py's write loop sleeps before an attempt (the
+# capped backoff with its upward jitter): with the attempt's own cost, the
+# window `mint_reserve_s` asks about.
+_NEXT_ATTEMPT_GAP_MAX_S = _BACKOFF_CAP_S * (1 + _BACKOFF_JITTER)
+# Refresh this far before the token's expiry, capped at a fifth of its
+# lifetime: 60 s of a 15-minute token, as pyhoglake's ClientCredentials.
+_MINT_REFRESH_MARGIN_S = 60.0
+
+
+class ClientCredentialsAuth(httpx.Auth):
+    """OAuth client credentials against the issuer's token endpoint, for
+    every catalog request (`grant_type=client_credentials`, RFC 6749
+    §4.4; hoglake's docs/auth.md, "Clients").
+
+    pyhoglake's `ClientCredentials` with one thing it lacks: it raises
+    the first refusal from the token endpoint, Retry-After unread, and a
+    fleet restart is precisely what the issuer's per-client bucket answers
+    with 429 `slow_down`. See `_MINT_ATTEMPTS` for how that is waited
+    out. The rest is its contract, restated because millpond now owns it:
+
+    * One token, cached and shared by every client and thread holding
+      this object, refreshed `_MINT_REFRESH_MARGIN_S` (at most a fifth of
+      the lifetime) before `expires_in` runs out. The lifetime is counted
+      from when the request was SENT, so a slow answer shortens the
+      cached token rather than outliving it.
+    * A 401 from hoglake invalidates the token it was sent with and the
+      request is retried ONCE with a fresh one. Safe for a commit too:
+      hoglake authenticates before any handler runs, so a 401 did
+      nothing, and what a new token fixes (an early expiry by clock skew,
+      a signing key the server has not loaded yet) is what produces it.
+      A second 401 is the answer.
+    * A refusal by the token endpoint that is not backpressure —
+      `invalid_client` for a revoked or expired credential — is raised at
+      once with its status, which the write path classes as permanent.
+
+    The secret and the token are never logged.
+    """
+
+    def __init__(
+        self,
+        token_url: str,
+        client_id: str,
+        client_secret: str,
+        *,
+        audience: str = "hoglake",
+        timeout: float = _MINT_TIMEOUT_S,
+        http: httpx.Client | None = None,
+        clock=time.monotonic,
+        sleep=time.sleep,
+    ) -> None:
+        self._token_url = token_url
+        self._credentials = (client_id, client_secret)
+        self._audience = audience
+        self._timeout = timeout
+        # The client tokens are minted with; a fresh one per mint by
+        # default, like pyhoglake. Injectable for tests.
+        self._http = http
+        self._clock = clock
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._token: str | None = None
+        self._refresh_at = 0.0
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        token = self._current()
+        request.headers["Authorization"] = f"Bearer {token}"
+        response = yield request
+        if response.status_code != 401:
+            return
+        self._invalidate(token)
+        request.headers["Authorization"] = f"Bearer {self._current()}"
+        yield request
+
+    def _current(self) -> str:
+        # One lock, held across the mint and its waits: every thread that
+        # finds the token stale wants THIS mint's answer, not one of its own.
+        with self._lock:
+            if self._token is None or self._clock() >= self._refresh_at:
+                self._mint()
+            assert self._token is not None
+            return self._token
+
+    def mint_reserve_s(self, within_s: float) -> float:
+        """Seconds a request issued in the next `within_s` may spend minting
+        before it is sent, for `HoglakeSink.write_flush_deadline`.
+
+        The mint runs inside the request that needs it, on the flush's
+        thread and outside the catalog request timeout, so a retry the
+        write loop admits has to be able to afford it. The whole mint
+        budget when the cached token is missing or falls due in that
+        window; otherwise one request's timeout, the re-mint a 401 still
+        forces at any time."""
+        with self._lock:
+            due = self._token is None or self._clock() + within_s >= self._refresh_at
+        return _MINT_BUDGET_S if due else self._timeout
+
+    def _invalidate(self, token: str) -> None:
+        with self._lock:
+            if self._token == token:
+                self._token = None
+
+    def _mint(self) -> None:
+        # Deferred like pyhoglake's own: the User-Agent is the client's.
+        from pyhoglake.client import USER_AGENT
+
+        started = self._clock()
+        waited = 0.0
+        error: HoglakeError | None = None
+        for attempt in range(_MINT_ATTEMPTS):
+            sent_at = self._clock()
+            # Every request is charged to the budget, not only the waits:
+            # its timeout is what is left of it, so the last one admitted
+            # cannot run a fresh `_MINT_TIMEOUT_S` past the end. (httpx
+            # applies the timeout per phase, connect / write / each read;
+            # the next pass measures what was really spent.)
+            remaining = _MINT_BUDGET_S - (sent_at - started)
+            if remaining < _MINT_MIN_REQUEST_S:
+                break
+            try:
+                resp = (self._http or httpx).post(
+                    self._token_url,
+                    auth=self._credentials,
+                    data={"grant_type": "client_credentials", "audience": self._audience},
+                    headers={"Accept": "application/json", "User-Agent": USER_AGENT},
+                    timeout=min(self._timeout, remaining),
+                )
+            except httpx.HTTPError as e:
+                error = HoglakeError(f"could not reach the hoglake token endpoint {self._token_url}: {e}")
+                advised = None
+            else:
+                if resp.status_code == 200:
+                    self._adopt(resp, sent_at)
+                    if attempt:
+                        log.info("hoglake token minted after %d refused attempt(s), %.1fs waited", attempt, waited)
+                    return
+                code = _oauth_error(resp)
+                error = HoglakeError(
+                    f"hoglake token endpoint answered HTTP {resp.status_code}" + (f" ({code})" if code else ""),
+                    status_code=resp.status_code,
+                    detail=resp.text[:500] or None,
+                )
+                if not _is_mint_backpressure(resp.status_code, code):
+                    raise error
+                advised = _retry_after_seconds(resp)
+            if attempt == _MINT_ATTEMPTS - 1:
+                break
+            wait = min(advised if advised is not None else 2.0**attempt, _MINT_WAIT_MAX_S)
+            wait += random.uniform(0.0, wait * _MINT_JITTER)
+            # Not worth a wait the request after it would have no time for.
+            if self._clock() - started + wait + _MINT_MIN_REQUEST_S > _MINT_BUDGET_S:
+                break
+            # The message names no credential: `error` is the endpoint's
+            # status and OAuth error code (never the response's token or
+            # this client's secret, which the request carried as auth).
+            log.warning(
+                "hoglake mint refused (%s); retrying in %.1fs (attempt %d/%d)",
+                error,
+                wait,
+                attempt + 1,
+                _MINT_ATTEMPTS,
+            )
+            self._sleep(wait)
+            waited += wait
+        if error is None:  # unreachable: the first request always has budget
+            error = HoglakeError(f"hoglake token mint budget ({_MINT_BUDGET_S:.0f}s) spent before a request")
+        raise error
+
+    def _adopt(self, resp: httpx.Response, sent_at: float) -> None:
+        try:
+            body = resp.json()
+        except ValueError:
+            body = None
+        token = body.get("access_token") if isinstance(body, dict) else None
+        try:
+            expires_in = float(body.get("expires_in") or 0) if isinstance(body, dict) else 0.0
+        except (TypeError, ValueError):
+            expires_in = 0.0
+        if not token or not isinstance(token, str) or expires_in <= 0:
+            raise HoglakeError("hoglake token endpoint returned no usable token")
+        self._token = token
+        self._refresh_at = sent_at + expires_in - min(_MINT_REFRESH_MARGIN_S, expires_in / 5)
+
+
+def _oauth_error(resp: httpx.Response) -> str | None:
+    """The RFC 6749 §5.2 `error` code of a token endpoint refusal, if any."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    code = body.get("error") if isinstance(body, dict) else None
+    return code if isinstance(code, str) else None
+
+
+def _is_mint_backpressure(status: int, code: str | None) -> bool:
+    """A refusal that waiting clears: `slow_down` (429 from the issuer; RFC
+    8628 spells it as a 400, so the code decides, not the status), a 429
+    without a body, and a 5xx (`temporarily_unavailable`, a gateway)."""
+    return code == "slow_down" or status == 429 or status >= 500
+
+
+def _retry_after_seconds(resp: httpx.Response) -> float | None:
+    """Retry-After as delta-seconds; None when absent or in the HTTP-date
+    form, which the issuer never sends (the doubling curve applies then)."""
+    raw = resp.headers.get("retry-after")
+    if raw is None:
+        return None
+    try:
+        seconds = float(raw.strip())
+    except ValueError:
+        return None
+    return seconds if seconds >= 0 else None
+
+
+def _namespace_handle(catalog, name: str) -> Namespace:
+    """A handle on namespace `name` of `catalog`, WITHOUT a request.
+
+    `Catalog.namespace()` checks existence through the namespace listing,
+    which hoglake refuses (403) to an append-only table token; the table
+    GET this handle is used for is allowed, and answers a missing
+    namespace with the same 404 as a missing table."""
+    return Namespace(catalog, name)
+
+
 def make_catalog_auth(cfg: Config) -> httpx.Auth | None:
     """The credential `HoglakeClient` attaches to every catalog request,
     from the HOGLAKE_AUTH_* config (validated in config._hoglake_auth):
-    pyhoglake's ClientCredentials, its BearerToken, a TokenFile, or None
-    for a server that does not ask (HOGLAKE_AUTH_MODE=off or warn)."""
+    `ClientCredentialsAuth`, pyhoglake's BearerToken, a TokenFile, or
+    None for a server that does not ask (HOGLAKE_AUTH_MODE=off or warn),
+    in which case no Authorization header is sent at all."""
     if cfg.hoglake_auth_token_url is not None:
-        return ClientCredentials(
+        return ClientCredentialsAuth(
             cfg.hoglake_auth_token_url,
             cfg.hoglake_auth_client_id,
             cfg.hoglake_auth_client_secret,
@@ -1372,6 +1627,53 @@ class IdlessFilesLiveError(HoglakeSinkError):
         super().__init__(message, retryable=False)
 
 
+class SchemaChangeRefusedError(HoglakeSinkError, FlushHeld):
+    """Schema evolution the catalog credential is not allowed to apply: an
+    ALTER (`add_column`, `promote_column`) answered 403.
+
+    An append-only table token (hoglake docs/auth.md, "Append-only table
+    tokens": `cat: {"<catalog>": ["append"]}` with a `tab` grant) commits
+    and reads its table and nothing else; `/alter` is outside its route
+    allowlist and answers 403 `forbidden` ("this credential does not hold
+    'write' on '<catalog>' (route …/alter)"), before any handler runs.
+    The same 403 comes back to any credential without `write`. Under such
+    a credential EVERY new producer field reaches this path.
+
+    The evolution's old degradation for a refused add — drop the column
+    from the batch, publish the rest, commit the offsets — would lose
+    that column's values for every record in the flush, permanently,
+    while commits and lag looked normal. So the flush is HELD instead
+    (`sink.FlushHeld`): nothing uploaded, offsets not committed,
+    consumption paused, and the same flush retried every
+    `main._HOLD_RECHECK_S` against a fresh read of the table. An operator
+    applies the ALTER named in the error with a `write` credential; the
+    next attempt finds the columns live, adds nothing, and publishes the
+    batch whole, values included. A refused PROMOTE holds for the same
+    reason: left at its live type the column would take the batch's
+    values through a narrowing cast (`double` into `float` loses
+    precision silently).
+
+    The message names the table, the columns with their types and the
+    server's refusal; `errors_total_type` labels each held attempt in
+    `millpond_errors_total`, and `millpond_flush_held{reason=...}` is 1
+    for as long as the hold lasts.
+    """
+
+    errors_total_type = "hoglake_schema_change_refused"
+    hold_reason = "hoglake_schema_change_refused"
+
+    def __init__(self, message: str, *, columns: Sequence[str]) -> None:
+        super().__init__(message, retryable=False)
+        self.columns = tuple(columns)
+
+
+def _is_authorization_refusal(exc: BaseException) -> bool:
+    """403: the server authenticated the credential and refused it this
+    operation (hoglake's `forbidden` / `insufficient_scope`, and
+    `backend_refused_authority`). No retry or fresh token changes it."""
+    return isinstance(exc, HoglakeError) and exc.status_code == 403
+
+
 class HoglakeSink:
     """The hoglake sink: owns the pyhoglake client, the resolved
     catalog/namespace/table handles, and the live-schema cache.
@@ -1553,6 +1855,20 @@ class HoglakeSink:
         # key, the client pre-flight, the server's `expected_table_uuid`
         # — is named from THIS value.
         self._table_uuid: str | None = None
+        # Set by `refresh_for_held_retry()`: the next `_ensure_table` keeps
+        # `self._table` and re-reads it with one `info(totals=False)`
+        # instead of resolving it again (see there).
+        self._handle_needs_refresh = False
+        # The schema changes a held flush is waiting for (see
+        # SchemaChangeRefusedError): column -> the live type it must reach
+        # (a refused promote), or None for "present at all" (a refused
+        # add). NOT a cache, so `reset_caches()` keeps it: it is the
+        # held batch's precondition, and only a write that went through
+        # clears it. While it is non-empty, a column the evolution could
+        # not make live holds the flush again whatever the ALTER's error
+        # was, so a 5xx on the retry cannot take the old drop-and-publish
+        # path for a column an operator never applied.
+        self._held_schema: dict[str, str | None] = {}
         self._live_columns: dict[str, Column] = {}
         # The last `TableInfo` read for the destination — the columns AND
         # the specs the flush path builds against. Held here rather than
@@ -1738,6 +2054,9 @@ class HoglakeSink:
         table = self._ensure_table(batch.schema)
         key = self._flush_key(self._table_uuid, kafka_offsets)
         batch = self._evolve_and_align(table, batch)
+        # `_evolve_and_align` holds the flush while any change it was held
+        # for is not live; past it, every one is in the table.
+        self._held_schema.clear()
         facts = _FlushFacts(kafka_offsets=identity or (), arrow_bytes=arrow_bytes, trigger=trigger)
         # Timed as a whole, both prepares of the self-heal below included
         # and whether or not it raises: this is what one attempt's local
@@ -1810,6 +2129,7 @@ class HoglakeSink:
         leaving a reset to do a job it cannot do from here."""
         self._table = None
         self._table_uuid = None
+        self._handle_needs_refresh = False
         self._live_columns = {}
         # The cached shape goes with the handle it was read through: a
         # reset means "re-resolve the destination", and keeping a shape
@@ -1835,6 +2155,27 @@ class HoglakeSink:
         # The reconciliation verdict belongs to the shape it was reached
         # on; a new read has to be re-checked against config.
         self._reconciled_specs = None
+
+    def refresh_for_held_retry(self) -> None:
+        """What main.py runs before re-attempting a held flush
+        (`sink.FlushHeld`), in place of `reset_caches()`.
+
+        The attempt has to see what an operator changed since the last
+        one (the columns an ALTER added), but not by resolving the table
+        again: the resolve is the table GET WITH totals, a count and two
+        sums over every live file row (~15M rows on the largest
+        deployment), and a hold re-attempts every `main._HOLD_RECHECK_S`
+        on every held pod for as long as the hold lasts. So the resolved
+        handle is KEPT and the next `_ensure_table` re-reads it with one
+        `info(totals=False)`, checking the incarnation the pod resolved:
+        a table gone or recreated under that name is resolved from
+        scratch, as any reset would. Without a handle (nothing resolved
+        yet) this is `reset_caches()`."""
+        if self._table is None:
+            self.reset_caches()
+            return
+        self._drop_cached_shape()
+        self._handle_needs_refresh = True
 
     def close(self) -> None:
         # A payload still held at shutdown is an upload nobody will ever
@@ -1975,7 +2316,7 @@ class HoglakeSink:
     def _peek_live_shape(self, *, attempts: int) -> None:
         """Read the destination's shape into the TTL'd cache without
         claiming, creating or altering anything. The table handle is
-        resolved ONCE (list_namespaces + the totals-scanning table GET,
+        resolved ONCE (the totals-scanning table GET, no namespace listing,
         under the write timeout) and kept; every later peek is one cheap
         `info(totals=False)` under the short timeout. The handle is
         dropped when the table is found missing. Raises after `attempts`
@@ -1989,7 +2330,9 @@ class HoglakeSink:
                     if self._peek_catalog is None:
                         self._peek_catalog = self._peek_client.catalog(cfg.hoglake_catalog)
                     try:
-                        self._peek_table = self._peek_catalog.namespace(cfg.hoglake_namespace).table(cfg.hoglake_table)
+                        self._peek_table = _namespace_handle(self._peek_catalog, cfg.hoglake_namespace).table(
+                            cfg.hoglake_table
+                        )
                     except NotFoundError:
                         self._note_table_missing()
                         return
@@ -2095,7 +2438,14 @@ class HoglakeSink:
         attempt the liveness probe kills halfway through. main.py reads
         this after every failed attempt, so the first attempt's cost
         prices the second."""
-        return config_hoglake_flush_deadline(self._cfg.hoglake_request_timeout_s, self._last_prepare_s)
+        budget_s, attempt_s = config_hoglake_flush_deadline(self._cfg.hoglake_request_timeout_s, self._last_prepare_s)
+        if isinstance(self._auth, ClientCredentialsAuth):
+            # A token mint is one more cost the next attempt can pay before
+            # its first catalog request, outside that request's timeout.
+            # Priced over the window that attempt can start and run in:
+            # the longest backoff gap plus the attempt itself.
+            attempt_s += self._auth.mint_reserve_s(_NEXT_ATTEMPT_GAP_MAX_S + attempt_s)
+        return budget_s, attempt_s
 
     def _note_response(self, response) -> None:
         """httpx response hook: remember a Retry-After from a response
@@ -3350,28 +3700,24 @@ class HoglakeSink:
         — including a spec declaration the server refuses — must leave
         the cache empty so the next attempt re-checks instead of
         returning a table whose layout was never declared."""
+        if self._table is not None and self._handle_needs_refresh:
+            self._refresh_handle()
         if self._table is not None:
             return self._table
 
         cfg = self._cfg
         catalog = self._catalog
         try:
-            ns = catalog.namespace(cfg.hoglake_namespace)
-        except NotFoundError:
-            try:
-                ns = catalog.create_namespace(
-                    cfg.hoglake_namespace,
-                    author=self._author,
-                    message=self._ddl_message(
-                        f"first flush of {cfg.topic}", f"create namespace {cfg.hoglake_namespace}"
-                    ),
-                )
-                log.info("Created hoglake namespace %s", cfg.hoglake_namespace)
-            except AlreadyExistsError:
-                ns = catalog.namespace(cfg.hoglake_namespace)
-
-        try:
-            table = ns.table(cfg.hoglake_table)
+            # The table GET straight away, through a namespace handle that
+            # costs no request. pyhoglake's `Catalog.namespace()` proves the
+            # namespace exists through the namespace LISTING, and an
+            # append-only table token may not list (hoglake's `tab` route
+            # allowlist: the catalog GET, the table GET and its reads, and
+            # the two commit routes; everything else is 403). A table GET
+            # in a namespace that does not exist is the same 404 as a
+            # missing table, so existence is only proven, by the listing,
+            # on the way to creating something.
+            table = _namespace_handle(catalog, cfg.hoglake_namespace).table(cfg.hoglake_table)
             log.info("Hoglake table %s.%s already exists", cfg.hoglake_namespace, cfg.hoglake_table)
             self._adopt_columns(table.columns)
             # Read through the handle just resolved, HOWEVER FRESH the
@@ -3389,11 +3735,72 @@ class HoglakeSink:
             # One `info(totals=False)` per resolve, not per flush.
             self._reconcile_specs(table)
         except NotFoundError:
-            table = self._create_table(ns, batch_schema)
+            try:
+                table = self._create_table(self._ensure_namespace(catalog), batch_schema)
+            except HoglakeError as e:
+                if not _is_authorization_refusal(e):
+                    raise
+                raise HoglakeSinkError(
+                    f"hoglake table {cfg.hoglake_namespace}.{cfg.hoglake_table} in catalog "
+                    f"{cfg.hoglake_catalog!r} was not found, and this credential (HOGLAKE_AUTH source="
+                    f"{cfg.hoglake_auth_source}) may not create it (HTTP 403: {e.detail or e.message}). An "
+                    f"append-only table token sees only the table it was minted for, by table uuid, and "
+                    f"answers 404 for any other, including the same name after a drop and recreate. Create "
+                    f"the table with an operator credential, or mint a credential for the live table."
+                ) from e
 
         self._table = table
         self._table_uuid = table.table_uuid
         return table
+
+    def _refresh_handle(self) -> None:
+        """Re-read the KEPT handle for a held retry: one `info(totals=False)`
+        (no totals scan), adopted and reconciled against config exactly
+        as the resolve's own read is. The read is by NAME and pyhoglake
+        adopts whatever it answers, so a different `table_uuid` is a
+        recreated table: the handle is dropped and `_ensure_table`
+        resolves from scratch, as it does for a table that is gone. A
+        transient failure propagates with the flag still set, and the
+        write loop's `reset_caches()` turns the next attempt into a full
+        resolve anyway."""
+        table = self._table
+        try:
+            info = table.info(totals=False)
+        except NotFoundError:
+            info = None
+        if info is None or info.table_uuid != self._table_uuid:
+            log.warning(
+                "Hoglake table %s.%s is %s since this pod resolved it (uuid %s); resolving it again",
+                self._cfg.hoglake_namespace,
+                self._cfg.hoglake_table,
+                "gone" if info is None else f"a new incarnation ({info.table_uuid})",
+                self._table_uuid,
+            )
+            self.reset_caches()
+            return
+        self._adopt_info(info)
+        self._reconcile_specs(table, info)
+        self._handle_needs_refresh = False
+
+    def _ensure_namespace(self, catalog):
+        """Resolve (or create) the namespace, for creating the table in
+        it. Reached only after the table GET answered 404."""
+        cfg = self._cfg
+        try:
+            return catalog.namespace(cfg.hoglake_namespace)
+        except NotFoundError:
+            try:
+                ns = catalog.create_namespace(
+                    cfg.hoglake_namespace,
+                    author=self._author,
+                    message=self._ddl_message(
+                        f"first flush of {cfg.topic}", f"create namespace {cfg.hoglake_namespace}"
+                    ),
+                )
+                log.info("Created hoglake namespace %s", cfg.hoglake_namespace)
+                return ns
+            except AlreadyExistsError:
+                return catalog.namespace(cfg.hoglake_namespace)
 
     def _create_table(self, ns, batch_schema: pa.Schema):
         """Create the events table from the (sanitized, stamped) batch
@@ -3495,6 +3902,19 @@ class HoglakeSink:
             # proves rather than assumes.
             log.info("Hoglake spec DDL raced another writer, continuing: %s", e)
             info = table.info(totals=False)
+        except HoglakeError as e:
+            if not _is_authorization_refusal(e):
+                raise
+            # Same stop as before (nothing is cached, nothing written),
+            # with the remedy named: the credential cannot declare a
+            # layout, an operator has to.
+            raise HoglakeSinkError(
+                f"hoglake table {self._cfg.hoglake_namespace}.{self._cfg.hoglake_table} lacks the layout "
+                f"config declares ({', '.join(op.op for op in spec_ops)}) and this credential (HOGLAKE_AUTH "
+                f"source={self._cfg.hoglake_auth_source}) may not declare it (HTTP 403: {e.detail or e.message}). "
+                f"Declare it with an operator credential, or change HOGLAKE_PARTITION_BY / MILLPOND_SORT_BY "
+                f"to the live layout."
+            ) from e
         self._adopt_info(info)
         self._verify_specs(info)
 
@@ -4086,11 +4506,20 @@ class HoglakeSink:
         equivalent). Name matching is EXACT — hoglake identifiers are
         case-sensitive, unlike DuckDB's case-insensitive resolution.
 
-        ONE add failure is fatal to the flush, deliberately: an
-        `add_column` refused `idless_files_present` (a live file without
-        field ids) raises `IdlessFilesLiveError` rather than
-        degrading, because the degradation — drop the column, publish the
-        rest, commit the offsets — loses that column's values for good.
+        TWO refusals are never degraded, because the degradation — drop
+        the column, publish the rest, commit the offsets — loses that
+        column's values for good:
+
+        * an `add_column` refused `idless_files_present` (a live file
+          without field ids) raises `IdlessFilesLiveError`, permanent;
+        * an ALTER refused 403 — the credential may not alter the table,
+          which is every new column under an append-only table token —
+          raises `SchemaChangeRefusedError`, a `FlushHeld`: main.py keeps
+          the batch and its offsets and retries until an operator has
+          added the column. A 401 propagates as itself. Once a flush is
+          held, EVERY later attempt holds again until the changes it was
+          held for are live (`_check_held_schema`), so an ALTER that
+          fails some other way on the retry cannot degrade them either.
         """
         failed: list[str] = list(
             self._add_columns(table, [f for f in batch.schema if f.name not in self._live_columns])
@@ -4139,6 +4568,7 @@ class HoglakeSink:
                 # garbage fails the flush loudly — same posture as
                 # DuckLake's INSERT-side cast).
 
+        self._check_held_schema()
         if failed:
             batch = batch.drop_columns(failed)
         for name, live_type, want in rewrites:
@@ -4341,6 +4771,16 @@ class HoglakeSink:
                 # the column. See IdlessFilesLiveError.
                 raise self._idless_refusal([f.name for f in addable], e) from e
             except HoglakeError as e:
+                # A 403 is about the CREDENTIAL, not any one column: the
+                # per-column loop would only be refused once per column.
+                if _is_authorization_refusal(e):
+                    changes = [f"add column {a}" for a in added]
+                    raise self._schema_change_refused(changes, {f.name: None for f in addable}, e) from e
+                if e.status_code == 401:
+                    # Not authenticated after the credential's own re-mint:
+                    # the commit is refused the same way, so fail the flush
+                    # here rather than drop the columns on the way.
+                    raise
                 log.info("Batched add of %d column(s) failed (%s); retrying per column", len(add_ops), e)
         for field in addable:
             if not self._add_column(table, field):
@@ -4384,9 +4824,76 @@ class HoglakeSink:
             metrics.errors_total.labels(type="schema").inc()
             return False
         except HoglakeError as e:
+            if _is_authorization_refusal(e):
+                raise self._schema_change_refused(
+                    [f"add column {field.name} ({type_name})"], {field.name: None}, e
+                ) from e
+            if e.status_code == 401:
+                raise
             log.warning("Failed to add column %s: %s", field.name, e)
             metrics.errors_total.labels(type="schema").inc()
             return False
+
+    def _schema_change_refused(
+        self, changes: list[str], required: dict[str, str | None], e: HoglakeError
+    ) -> SchemaChangeRefusedError:
+        """Log the server's 403 on a schema-evolution ALTER and build the
+        hold that replaces dropping (or narrowing) the column(s). See
+        SchemaChangeRefusedError. `required` (column -> live type it must
+        reach, None for present) joins `_held_schema`, the precondition
+        every later attempt of the held flush is checked against."""
+        self._held_schema.update(required)
+        columns = list(required)
+        cfg = self._cfg
+        where = f"{cfg.hoglake_catalog}.{cfg.hoglake_namespace}.{cfg.hoglake_table}"
+        detail = e.detail or e.message
+        log.error(
+            "Schema evolution of hoglake table %s refused by the server (HTTP 403: %s): this credential "
+            "(HOGLAKE_AUTH source=%s) may not alter the table, as an append-only table token may not. "
+            "Needed: %s. The flush is HELD, not published without them: offsets are not committed, "
+            "and it is retried against a fresh read of the table until the columns are live. Apply the "
+            "change with a write/operator credential to resume",
+            where,
+            detail,
+            cfg.hoglake_auth_source,
+            "; ".join(changes),
+        )
+        return SchemaChangeRefusedError(
+            f"schema change on {where} refused (HTTP 403: {detail}); held until an operator applies: "
+            + "; ".join(changes),
+            columns=columns,
+        )
+
+    def _check_held_schema(self) -> None:
+        """Hold again while a change a held flush is waiting for is not live.
+
+        Run after this attempt's evolution, against the shape it left
+        `_live_columns` at: a change counts as met when the column is in
+        the table (at the promoted type, for a promote), whether an
+        operator applied it or this attempt's ALTER did. Anything else
+        holds, WHATEVER the ALTER's error was. The old degradations
+        (a refused add dropped from the batch, a refused promote left to
+        a narrowing cast) are right for a write credential's transient
+        5xx in steady state, but on a held batch they would publish it
+        without the very column it was held for, commit its offsets and
+        release the hold: a 403 followed by a 503 on the retry would lose
+        what the 403 had saved. Nothing is uploaded before this check."""
+        unmet = []
+        for name, want in self._held_schema.items():
+            live = self._live_columns.get(name)
+            if live is None:
+                unmet.append(f"{name} (missing)")
+            elif want is not None and live.type != want:
+                unmet.append(f"{name} ({live.type}, needs {want})")
+        if not unmet:
+            return
+        cfg = self._cfg
+        where = f"{cfg.hoglake_catalog}.{cfg.hoglake_namespace}.{cfg.hoglake_table}"
+        raise SchemaChangeRefusedError(
+            f"schema change(s) on {where} this flush is held for are still not live: {', '.join(unmet)}; "
+            "held until they are",
+            columns=list(self._held_schema),
+        )
 
     def _idless_refusal(self, columns: list[str], e: IdlessFilesPresentError) -> IdlessFilesLiveError:
         """Log the server's `idless_files_present` refusal and build the
@@ -4432,5 +4939,11 @@ class HoglakeSink:
                 log.warning("Failed to promote column %s to %s: concurrent DDL conflict", name, to_type)
                 metrics.errors_total.labels(type="schema").inc()
         except HoglakeError as e:
+            if _is_authorization_refusal(e):
+                raise self._schema_change_refused(
+                    [f"promote column {name} from {from_type} to {to_type}"], {name: to_type}, e
+                ) from e
+            if e.status_code == 401:
+                raise
             log.warning("Failed to promote column %s from %s to %s: %s", name, from_type, to_type, e)
             metrics.errors_total.labels(type="schema").inc()

@@ -202,6 +202,19 @@ _last_committed_offset = Gauge(
     ["pipeline", "broker_source", "partition"],
 )
 
+# 1 while a flush is held (main.py `_FlushHold`, raised by a sink as
+# `sink.FlushHeld`): the pending batch is kept, its offsets are not
+# committed and consumption is paused until the sink accepts it. `reason`
+# is the sink's closed `hold_reason` (today only
+# `hoglake_schema_change_refused`: a new column the catalog credential
+# may not add). Lag keeps being sampled during a hold, so the two read
+# together: held, and how far behind.
+_flush_held = Gauge(
+    "millpond_flush_held",
+    "1 while the pending flush is held (offsets uncommitted, consumption paused) until the sink accepts it",
+    ["pipeline", "broker_source", "reason"],
+)
+
 _schema_columns_added_total = Counter(
     "millpond_schema_columns_added_total",
     "Columns added via schema evolution",
@@ -611,6 +624,7 @@ buffer_fullness = _buffer_fullness
 consume_batch_size_current = _consume_batch_size_current
 consumer_lag = _consumer_lag
 last_committed_offset = _last_committed_offset
+flush_held = _flush_held
 schema_columns_added_total = _schema_columns_added_total
 schema_columns_widened_total = _schema_columns_widened_total
 sort_skipped_total = _sort_skipped_total
@@ -661,7 +675,7 @@ def init(pipeline: str, broker_source: str = ""):
     global flush_size_bytes, flush_size_records
     global flush_files, flush_file_rows
     global pending_bytes, buffer_fullness, consume_batch_size_current, consumer_lag, last_committed_offset
-    global schema_columns_added_total, schema_columns_widened_total, sort_skipped_total
+    global schema_columns_added_total, schema_columns_widened_total, sort_skipped_total, flush_held
     global columns_coerced_total, variant_companion_columns_dropped_total
     global variant_write_fallback_total, variant_values_coerced_total, hoglake_files_written_total
     global variant_rows_total, variant_invalid_total, variant_values_total
@@ -692,6 +706,7 @@ def init(pipeline: str, broker_source: str = ""):
     include_values_refused_total = _AutoCommonLabels(_include_values_refused_total, pipeline, bs)
     include_values_mode = _AutoCommonLabels(_include_values_mode, pipeline, bs)
     errors_total = _AutoCommonLabels(_errors_total, pipeline, bs)
+    flush_held = _AutoCommonLabels(_flush_held, pipeline, bs)
     consumer_lag = _AutoCommonLabels(_consumer_lag, pipeline, bs)
     last_committed_offset = _AutoCommonLabels(_last_committed_offset, pipeline, bs)
     rdkafka_broker_rtt_avg = _AutoCommonLabels(_rdkafka_broker_rtt_avg, pipeline, bs)
