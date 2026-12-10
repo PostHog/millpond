@@ -181,8 +181,8 @@ testpaths = ["tests"]
 norecursedirs = ["lakekeeper", ".venv", "node_modules"]
 
 [tool.uv]
-exclude-dependencies = ["orjson"]
 exclude-newer = "7 days"
+exclude-dependencies = ["orjson"]
 # Cooldown carve-out for our own package pyhoglake: 1.3.7 was published 2026-10-01 and
 # is needed now for `prepare_append_tables` (buffer encode + concurrent
 # single-request uploads), the typed commit refusals that retire the
