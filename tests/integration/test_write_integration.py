@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
 import duckdb
-import orjson
+import meteorjson as orjson
 import pyarrow as pa
 import pytest
 

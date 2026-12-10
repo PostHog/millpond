@@ -621,7 +621,7 @@ Prometheus metrics and health checks on port 8000 via a custom `http.server.HTTP
 | `duckdb==1.5.5` | DuckDB Python client (pinned; the ducklake extension is sensitive to minor-version moves) |
 | `pyarrow>=21.0` | Arrow tables, zero-copy DuckDB integration (floor set by pyhoglake 1.3.0) |
 | `pyhoglake[fast-upload]>=1.4.6` | Hoglake destination client. 1.3.0 was the first floor, so a uuid column's parquet carries the UUID logical annotation; 1.3.7 adds `prepare_append_tables` (Arrow -> buffer -> one `PutObject`, 64 uploads in flight), the typed commit refusals that let the sink stop re-reading the table before every commit, and `info(totals=False)`; 1.4.0 adds `author` / `message` on every DDL call, which the sink passes on creation and every alter; 1.4.4 adds `compression=` / `compression_level=` and `parquet_write_options`; 1.4.5 adds `deferred_stats=` on `prepare_append_tables` (`HOGLAKE_DEFERRED_STATS`) and the typed `IdlessFilesPresentError` the alter path catches; 1.4.6 accompanies the hoglake SERVER 1.4.6 change that narrows that refusal to a live file PROVEN id-less (never pending hydration), so it is permanent and the sink treats it so; deferred stats require that server version, which no client floor can check. The `fast-upload` extra is boto3: without it pyhoglake warns and falls back to pyarrow's three-request multipart writer for every small object |
-| `orjson>=3.10` | Fast JSON parsing (Rust) |
+| `meteorjson[orjson]==3.13.0` | Fast JSON parsing (Rust), a maintained fork of orjson |
 | `prometheus-client>=0.21` | Metrics exposition |
 | `pytz>=2024.1` | Required by duckdb's TIMESTAMPTZ Python conversion (1.5.x doesn't accept stdlib zoneinfo) |
 | `pyyaml>=6.0.3` | `tools/ducklake_metrics.py` query definitions |

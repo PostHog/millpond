@@ -5,7 +5,7 @@ import os
 import re
 
 import duckdb
-import orjson
+import meteorjson as orjson
 import pyarrow as pa
 import pyarrow.compute as pc
 

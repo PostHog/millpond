@@ -1,7 +1,7 @@
 import logging
 import os
 
-import orjson
+import meteorjson as orjson
 from confluent_kafka import OFFSET_INVALID, OFFSET_STORED, Consumer, KafkaException, TopicPartition
 from confluent_kafka.admin import AdminClient, OffsetSpec
 

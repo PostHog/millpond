@@ -3,7 +3,7 @@ import math
 from collections.abc import Collection
 from decimal import Decimal
 
-import orjson
+import meteorjson as orjson
 import pyarrow as pa
 import pyarrow.compute as pc
 
