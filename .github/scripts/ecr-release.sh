@@ -115,31 +115,29 @@ list_tags() {
   printf '%s\n' "$out"
 }
 
-# list_release_tags <image> <sha6>: print the release tags of one commit.
-list_release_tags() {
-  local tags
-  tags=$(list_tags "$1") || return 1
-  grep -E "^r[0-9]{12}-${2}$" <<<"$tags" || true
-}
-
 # select: choose the release tag for the millpond repository.
 #
-# The ECR tags are immutable. A rerun must not make a second tag for a
-# commit that has a good release. Thus the function does this:
-#   1. It lists the release tags that end with the commit's sha6.
-#      Two commits can share a six-character prefix, so it checks
-#      EVERY candidate, newest first. Verification reads the full
-#      40-hex revision annotation, so only a tag of this exact commit
+# The ECR tags are immutable, and Kargo selects the lexically newest tag
+# matching ^r[0-9]{12}-[0-9a-f]{6}$. A rerun must not make a second tag for a
+# commit that has a good release, and a new commit must never share a minute
+# with an existing release tag (otherwise the sha6 suffix breaks the tie and
+# an older commit with a higher sha6 stays lexically newest).
+# Thus the function does this:
+#   1. It lists all tags in the repository and filters to release tags that
+#      end with the commit's sha6. Two commits can share a six-character
+#      prefix, so it checks EVERY candidate, newest first. Verification reads
+#      the full 40-hex revision annotation, so only a tag of this exact commit
 #      verifies.
-#   2. If a candidate verifies, it uses that tag again and pushes
-#      nothing. The commit is released already. The function refuses
-#      to make a second release for it.
-#   3. If a candidate cannot be read (verify exit 2), the function
-#      stops with no output. A transient registry failure must never
-#      mint a second tag for a commit that is released already.
+#   2. If a candidate verifies, it uses that tag again and pushes nothing.
+#      The commit is released already. The function refuses to make a second
+#      release for it.
+#   3. If a candidate cannot be read (verify exit 2), the function stops with
+#      no output. A transient registry failure must never mint a second tag
+#      for a commit that is released already.
 #   4. If there is no candidate, or every candidate positively fails
-#      verification (verify exit 1), it makes a new tag from the
-#      current UTC minute. Then it pushes the image.
+#      verification (verify exit 1), it allocates a UTC minute strictly later
+#      than the latest existing release minute across all commits, so the new
+#      tag always sorts lexically after every prior release regardless of sha6.
 select_tag() {
   local registry=$1 sha=$2
   shift 2
@@ -147,9 +145,12 @@ select_tag() {
   (($# == 1)) || die "select needs exactly one repository"
   local name=$1 short=${sha:0:6}
 
-  local tags
-  tags=$(list_release_tags "${registry}/${name}" "$short") ||
-    die "cannot read the release tags of ${name}"
+  local all_tags
+  all_tags=$(list_tags "${registry}/${name}") ||
+    die "cannot read the tags of ${name}"
+
+  local commit_tags
+  commit_tags=$(grep -E "^r[0-9]{12}-${short}$" <<<"$all_tags" || true)
 
   local candidate status
   while IFS= read -r candidate; do
@@ -170,22 +171,31 @@ select_tag() {
         die "cannot read ${name}:${candidate}. Refuse to decide: a registry read failure must not make a second release tag for ${sha}."
         ;;
     esac
-  done < <(grep -E "$TAG_RE" <<<"$tags" | sort -ru || true)
+  done < <(grep -E "$TAG_RE" <<<"$commit_tags" | sort -ru || true)
 
-  # The new tag must not exist in the repository. A failed release in
-  # the same minute can have that tag. Then the loop waits for the
-  # next minute.
-  local tag attempt
-  for attempt in $(seq 1 10); do
-    tag="r$(date -u +%Y%m%d%H%M)-${short}"
-    if ! grep -qx "$tag" <<<"$tags"; then
+  local latest_minute
+  latest_minute=$(grep -E "$TAG_RE" <<<"$all_tags" | cut -c2-13 | sort -ru | head -n 1 || true)
+
+  # Allocate a UTC minute strictly later than latest_minute so Kargo's lexical
+  # sort always ranks this release above every previous commit, even when two
+  # commits publish in quick succession and the newer sha6 sorts lower.
+  local tag="" now_minute attempt
+  for attempt in $(seq 1 12); do
+    now_minute=$(date -u +%Y%m%d%H%M)
+    if [[ -n $latest_minute && ! $now_minute > $latest_minute ]]; then
+      log "Minute ${now_minute} is not after latest release minute ${latest_minute} (attempt ${attempt}). Wait for the next minute."
+      sleep 10
+      continue
+    fi
+    tag="r${now_minute}-${short}"
+    if ! grep -qx "$tag" <<<"$all_tags"; then
       break
     fi
     log "${tag} exists already (attempt ${attempt}). Wait for the next minute."
-    sleep 15
+    sleep 10
     tag=""
   done
-  [[ -n $tag ]] || die "cannot make a new release tag for ${sha}"
+  [[ -n $tag ]] || die "cannot make a new release tag for ${sha} after latest release minute ${latest_minute:-none}"
   log "Make the new release tag ${tag} for ${sha}."
   echo "tag=${tag}"
   echo "push=true"

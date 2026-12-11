@@ -46,17 +46,15 @@ on:
 permissions:
   contents: read
 
-# Each commit has its own group. Runs for different commits do not
-# cancel each other. For one commit, a waiting run can replace another
-# waiting run. Both runs do the same work, so this has no effect.
+# Serialize all real ECR publishes across commits so an older commit cannot
+# pass the gate, stall, and publish a later timestamped tag than main's actual
+# tip. Dry runs stay isolated per ref so PRs never block real releases.
 concurrency:
-  # A real dispatch joins the commit's group. Otherwise it races the
-  # automatic workflow_run publish for the same commit, and the second
-  # push fails on tag immutability.
   group: >-
-    ecr-release-${{ github.event.workflow_run.head_sha
-    || (github.event_name == 'workflow_dispatch' && !inputs.dry_run && github.sha)
-    || github.ref }}
+    ${{ (github.event_name == 'workflow_run'
+      || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))
+      && 'ecr-release-main'
+      || format('ecr-release-dry-run-{0}', github.ref) }}
   cancel-in-progress: false
 
 defaults:
@@ -289,10 +287,23 @@ jobs:
           fi
           [[ -z $out ]] || { echo "::error::select gave output after a failure: ${out}"; exit 1; }
 
+      # Recheck tip of main inside the serialized publish job right before
+      # selecting a release tag so a commit that was superseded while queued
+      # never mints a newer timestamped tag for older code.
+      - name: Recheck tip of main
+        id: tip
+        if: needs.gate.outputs.dry-run != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          .release-tools/.github/scripts/ecr-release.sh tip "$GITHUB_REPOSITORY" "$SHA" \
+            | tee -a "$GITHUB_OUTPUT"
+
       # This step makes the release tag. The select function in the
-      # script gives the rerun rules. ECR tags are immutable.
+      # script gives the rerun and minute-ordering rules. ECR tags are immutable.
       - name: Select the release tag
         id: release
+        if: needs.gate.outputs.dry-run == 'true' || steps.tip.outputs.publish == 'true'
         env:
           REGISTRY: ${{ steps.registry.outputs.value }}
         run: |
@@ -300,8 +311,11 @@ jobs:
             | tee -a "$GITHUB_OUTPUT"
 
       # The annotations go on the index AND on each manifest.
+      # Omit cache-to: workflow_run has read-only access to the default-branch
+      # cache, and a cache export failure after pushing an immutable tag would
+      # fail the step and skip Verify the release.
       - name: Build and push millpond
-        if: steps.release.outputs.push == 'true'
+        if: (needs.gate.outputs.dry-run == 'true' || steps.tip.outputs.publish == 'true') && steps.release.outputs.push == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -320,13 +334,13 @@ jobs:
             org.opencontainers.image.revision=${{ env.SHA }}
             org.opencontainers.image.source=https://github.com/PostHog/millpond
           cache-from: type=gha,scope=millpond-ecr
-          cache-to: ${{ needs.gate.outputs.dry-run == 'true' && '' || 'type=gha,mode=max,scope=millpond-ecr' }}
 
       # Read back the release from the registry. A missing annotation
       # fails this step. Without the annotations, Kargo makes no
       # Freight. This check finds that problem in the build, not
       # later in Kargo.
       - name: Verify the release
+        if: needs.gate.outputs.dry-run == 'true' || steps.tip.outputs.publish == 'true'
         env:
           REGISTRY: ${{ steps.registry.outputs.value }}
           TAG: ${{ steps.release.outputs.tag }}
@@ -346,7 +360,30 @@ jobs:
           want=$(printf 'tag=%s\npush=false' "$TAG")
           [[ $out == "$want" ]] || { echo "::error::a rerun did not use the existing release"; exit 1; }
 
+      # Seed the local registry with a tag in the current UTC minute and the
+      # highest possible sha6 suffix (ffffff), then select a tag for a newer
+      # commit with the lowest possible sha6 (000000). select must wait for a
+      # strictly later UTC minute so Kargo's lexical sort ranks the newer commit
+      # above the older one.
+      - name: Check the same-minute tiebreaker (dry run)
+        if: needs.gate.outputs.dry-run == 'true'
+        env:
+          REGISTRY: ${{ steps.registry.outputs.value }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          same_min_tag="r$(date -u +%Y%m%d%H%M)-ffffff"
+          crane tag "${REGISTRY}/millpond:${TAG}" "$same_min_tag"
+          next_sha="0000000000000000000000000000000000000000"
+          out=$(.release-tools/.github/scripts/ecr-release.sh select "$REGISTRY" "$next_sha" millpond)
+          echo "$out"
+          next_tag=$(sed -n 's/^tag=//p' <<<"$out")
+          next_push=$(sed -n 's/^push=//p' <<<"$out")
+          [[ $next_push == true ]] || { echo "::error::expected push=true for a new commit, got: ${out}"; exit 1; }
+          [[ ${next_tag:1:12} > ${same_min_tag:1:12} ]] || { echo "::error::expected minute strictly after ${same_min_tag:1:12}, got ${next_tag}"; exit 1; }
+          [[ $next_tag > $same_min_tag ]] || { echo "::error::expected ${next_tag} to sort lexically after ${same_min_tag}"; exit 1; }
+
       - name: Summary
+        if: needs.gate.outputs.dry-run == 'true' || steps.tip.outputs.publish == 'true'
         env:
           REGISTRY: ${{ steps.registry.outputs.value }}
           TAG: ${{ steps.release.outputs.tag }}
