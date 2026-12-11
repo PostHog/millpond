@@ -48,7 +48,9 @@ permissions:
 
 # Serialize all real ECR publishes across commits so an older commit cannot
 # pass the gate, stall, and publish a later timestamped tag than main's actual
-# tip. Dry runs stay isolated per ref so PRs never block real releases.
+# tip. queue: max keeps an out-of-order stale CI completion from evicting a
+# pending tip run from the queue. Dry runs stay isolated per ref so PRs never
+# block real releases.
 concurrency:
   group: >-
     ${{ (github.event_name == 'workflow_run'
@@ -56,6 +58,7 @@ concurrency:
       && 'ecr-release-main'
       || format('ecr-release-dry-run-{0}', github.ref) }}
   cancel-in-progress: false
+  queue: max
 
 defaults:
   run:
@@ -333,7 +336,6 @@ jobs:
           labels: |
             org.opencontainers.image.revision=${{ env.SHA }}
             org.opencontainers.image.source=https://github.com/PostHog/millpond
-          cache-from: type=gha,scope=millpond-ecr
 
       # Read back the release from the registry. A missing annotation
       # fails this step. Without the annotations, Kargo makes no
