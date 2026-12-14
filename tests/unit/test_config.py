@@ -692,6 +692,92 @@ class TestTypedColumnsConfig:
         msgs = [r.message for r in caplog.records]
         assert any("Coerce typed columns: timestamp:timestamptz, project_id:bigint" in m for m in msgs)
 
+    def test_column_defaults_parsed_by_the_pinned_type(self, monkeypatch):
+        from datetime import UTC, datetime
+
+        import pyarrow as pa
+
+        monkeypatch.setenv("MILLPOND_TYPED_COLUMNS", "historical_migration:boolean,group0_created_at:timestamptz")
+        monkeypatch.setenv(
+            "MILLPOND_COLUMN_DEFAULTS", " historical_migration = false , group0_created_at=1970-01-01 00:00:00,"
+        )
+        cfg = load()
+        assert [(n, v.type, v.as_py()) for n, v in cfg.column_defaults] == [
+            ("historical_migration", pa.bool_(), False),
+            ("group0_created_at", pa.timestamp("us", tz="UTC"), datetime(1970, 1, 1, tzinfo=UTC)),
+        ]
+
+    def test_column_defaults_unset_yields_none(self):
+        assert load().column_defaults is None
+
+    @pytest.mark.parametrize(
+        ("filter_env", "values_env"),
+        [
+            ("MILLPOND_FILTER_KEEP_FIELD_NAME", "MILLPOND_FILTER_VALUES"),
+            ("MILLPOND_FILTER_DROP_FIELD_NAME", "MILLPOND_FILTER_DROP_VALUES"),
+        ],
+    )
+    def test_column_defaults_refused_on_filter_field(self, monkeypatch, filter_env, values_env):
+        # The fill runs before the filters: region=7 would turn absent/null
+        # regions into matches and change what keep and drop write.
+        monkeypatch.setenv("MILLPOND_TYPED_COLUMNS", "region:bigint,historical_migration:boolean")
+        monkeypatch.setenv(filter_env, "region")
+        monkeypatch.setenv(values_env, "7")
+        monkeypatch.setenv("MILLPOND_COLUMN_DEFAULTS", "historical_migration=false,region=7")
+        with pytest.raises(RuntimeError, match=f"the {filter_env} column"):
+            load()
+        # A default on another column is fine alongside the filter.
+        monkeypatch.setenv("MILLPOND_COLUMN_DEFAULTS", "historical_migration=false")
+        assert [n for n, _ in load().column_defaults] == ["historical_migration"]
+
+    def test_column_defaults_refused_on_names_the_sink_discards(self, monkeypatch):
+        # DuckLake derives a VARIANT companion from its source and drops one
+        # from the batch, so a default on it would never be written.
+        monkeypatch.setenv("MILLPOND_VARIANT_COLUMNS", "properties")
+        monkeypatch.setenv("MILLPOND_TYPED_COLUMNS", "properties_variant:varchar")
+        monkeypatch.setenv("MILLPOND_COLUMN_DEFAULTS", "properties_variant={}")
+        with pytest.raises(RuntimeError, match="companion"):
+            load()
+        # Hoglake drops `_hog`-prefixed names and names over 128 characters.
+        monkeypatch.delenv("MILLPOND_VARIANT_COLUMNS")
+        monkeypatch.delenv("DUCKLAKE_TABLE", raising=False)
+        monkeypatch.setenv("MILLPOND_DESTINATION", "hoglake")
+        monkeypatch.setenv("HOGLAKE_URL", "http://localhost:28080")
+        monkeypatch.setenv("HOGLAKE_CATALOG", "millpond")
+        monkeypatch.setenv("HOGLAKE_NAMESPACE", "analytics")
+        monkeypatch.setenv("HOGLAKE_TABLE", "events_raw")
+        monkeypatch.setenv("HOGLAKE_S3_ACCESS_KEY", "ak")
+        monkeypatch.setenv("HOGLAKE_S3_SECRET_KEY", "sk")
+        long_name = "c" * 129
+        for name in ("_hog_status", long_name):
+            monkeypatch.setenv("MILLPOND_TYPED_COLUMNS", f"{name}:varchar")
+            monkeypatch.setenv("MILLPOND_COLUMN_DEFAULTS", f"{name}=unknown")
+            with pytest.raises(RuntimeError, match="hoglake writer drops"):
+                load()
+        # The events defaults themselves load on hoglake.
+        monkeypatch.setenv("MILLPOND_TYPED_COLUMNS", "historical_migration:boolean")
+        monkeypatch.setenv("MILLPOND_COLUMN_DEFAULTS", "historical_migration=false")
+        assert [n for n, _ in load().column_defaults] == ["historical_migration"]
+
+    @pytest.mark.parametrize(
+        ("typed", "defaults", "message"),
+        [
+            ("timestamp:timestamptz", "historical_migration=false", "must also be pinned"),
+            ("historical_migration:boolean", "historical_migration=nope", "is not a boolean"),
+            ("group0_created_at:timestamptz", "group0_created_at=yesterday", "is not a timestamptz"),
+            ("uuid:uuid", "uuid=00000000-0000-0000-0000-000000000000", "takes no default"),
+            ("historical_migration:boolean", "historical_migration:false", "must be 'column=value'"),
+            ("historical_migration:boolean", "historical_migration=false,historical_migration=true", "twice"),
+            ("_inserted_at:timestamptz", "_inserted_at=1970-01-01 00:00:00", "reserved by the ducklake sink"),
+            ("month:bigint", "month=1", "reserved by the ducklake sink"),
+        ],
+    )
+    def test_column_defaults_refused_at_startup(self, monkeypatch, typed, defaults, message):
+        monkeypatch.setenv("MILLPOND_TYPED_COLUMNS", typed)
+        monkeypatch.setenv("MILLPOND_COLUMN_DEFAULTS", defaults)
+        with pytest.raises(RuntimeError, match=message):
+            load()
+
 
 class TestUuidFilterValuesConfig:
     """A filter field pinned `uuid` is compared on its 16 storage bytes, so

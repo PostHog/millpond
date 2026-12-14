@@ -499,10 +499,63 @@ def _capture_skip_calls(mock_metrics):
 class TestCoerceColumns:
     """The main.py delegate that gates coercion on cfg.typed_columns."""
 
-    def _cfg(self, *, typed_columns=None):
+    def _cfg(self, *, typed_columns=None, column_defaults=None):
         cfg = MagicMock()
         cfg.typed_columns = typed_columns
+        cfg.column_defaults = column_defaults
         return cfg
+
+    def test_defaults_fill_omitted_and_null_values_like_clickhouse(self):
+        # The events producer omits historical_migration unless true and
+        # leaves groupN_created_at out (or null); ClickHouse stores the
+        # column defaults false / 1970-01-01 for those, never NULL.
+        from datetime import UTC, datetime
+
+        from millpond.arrow_converter import column_default, convert
+        from millpond.main import _coerce_columns
+
+        pairs = (("historical_migration", "boolean"), ("group0_created_at", "timestamptz"))
+        defaults = (
+            ("historical_migration", column_default("false", "boolean")),
+            ("group0_created_at", column_default("1970-01-01 00:00:00", "timestamptz")),
+        )
+        epoch = datetime(1970, 1, 1, tzinfo=UTC)
+        real = datetime(2023, 1, 8, 9, 30, 0, 123000, tzinfo=UTC)
+
+        table = convert(
+            [
+                b'{"event": "a", "historical_migration": true, "group0_created_at": "2023-01-08 09:30:00.123"}',
+                b'{"event": "b"}',
+                b'{"event": "c", "group0_created_at": null}',
+                b'{"event": "d", "group0_created_at": "1970-01-01 00:00:00"}',
+                # Sent but unparseable: a coercion failure, not an omission.
+                b'{"event": "x", "group0_created_at": "yesterday", "historical_migration": "maybe"}',
+            ]
+        )
+        result = _coerce_columns(table, self._cfg(typed_columns=pairs, column_defaults=defaults))
+        assert result.column("historical_migration").to_pylist() == [True, False, False, False, None]
+        assert result.column("group0_created_at").to_pylist() == [real, epoch, epoch, epoch, None]
+
+        # A producer key in another case is renamed to the configured
+        # spelling before coercion, so the pin and the fill apply and two
+        # polls in one flush concatenate to ONE column (hoglake matches by
+        # exact name; DuckLake would otherwise get both spellings).
+        cfg = self._cfg(typed_columns=pairs, column_defaults=defaults)
+        cased = _coerce_columns(convert([b'{"event": "g", "Historical_Migration": true}']), cfg)
+        plain = _coerce_columns(convert([b'{"event": "h"}']), cfg)
+        flush = pa.concat_tables([cased, plain], promote_options="default")
+        assert [n for n in flush.schema.names if n.lower() == "historical_migration"] == ["historical_migration"]
+        assert flush.schema.field("historical_migration").type == pa.bool_()
+        assert flush.column("historical_migration").to_pylist() == [True, False]
+
+        # A batch in which no record carries either key gets both columns,
+        # rather than leaving them to the sink's NULL fill.
+        table = convert([b'{"event": "e"}', b'{"event": "f"}'])
+        result = _coerce_columns(table, self._cfg(typed_columns=pairs, column_defaults=defaults))
+        assert result.schema.field("historical_migration").type == pa.bool_()
+        assert result.schema.field("group0_created_at").type == pa.timestamp("us", tz="UTC")
+        assert result.column("historical_migration").to_pylist() == [False, False]
+        assert result.column("group0_created_at").to_pylist() == [epoch, epoch]
 
     def test_no_op_when_unconfigured(self):
         from millpond.main import _coerce_columns

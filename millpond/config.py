@@ -3,12 +3,14 @@ import os
 import re
 from dataclasses import dataclass
 
+import pyarrow as pa
+
 from millpond import arrow_converter
 
 # Read from the sink seam, NOT from millpond.schema: schema.py imports
 # duckdb, and config.py is loaded by every pod including the hoglake
 # ones, which have no DuckDB in their world at all.
-from millpond.sink import SAFE_IDENTIFIER, VARIANT_COLUMN_SUFFIX
+from millpond.sink import SAFE_IDENTIFIER, VARIANT_COLUMN_SUFFIX, variant_column_name
 
 _SAFE_TABLE_NAME = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 
@@ -256,6 +258,10 @@ class Config:
     # millpond package version. Operators can override via
     # MILLPOND_SERVICE_VERSION (e.g. to expose the image digest).
     service_version: str = "unknown"
+    # Optional (column_name, default) pairs from MILLPOND_COLUMN_DEFAULTS:
+    # SQL NULL or an absent key in a pinned column becomes the default (see
+    # arrow_converter.fill_column_defaults). None disables the fill.
+    column_defaults: tuple[tuple[str, pa.Scalar], ...] | None = None
     # How millpond authenticates to the hoglake catalog (hoglake's
     # docs/auth.md, "Clients"): OAuth client credentials against the
     # issuer's token URL (the three HOGLAKE_AUTH_TOKEN_URL / _CLIENT_ID /
@@ -600,6 +606,68 @@ def _load_typed_columns() -> tuple[tuple[str, str], ...] | None:
             continue
         seen[name] = type_name
         pairs.append((name, type_name))
+
+    if not pairs:
+        return None
+    return tuple(pairs)
+
+
+def _load_column_defaults(
+    typed_columns: tuple[tuple[str, str], ...] | None,
+    destination: str,
+) -> tuple[tuple[str, pa.Scalar], ...] | None:
+    """Parse MILLPOND_COLUMN_DEFAULTS into ordered (column_name, scalar) pairs.
+
+    Format: comma-separated ``column=value`` entries, e.g.
+    ``historical_migration=false,group0_created_at=1970-01-01 00:00:00``
+    (``=``, because a timestamp holds ``:``). Values are stripped of
+    surrounding whitespace and cannot contain a comma: there is no quoting.
+    Every column must be pinned by MILLPOND_TYPED_COLUMNS, and its value is
+    parsed by that pin's coercer at startup, so a value that would not
+    convert is a startup error, not a NULL at the first flush. A column
+    listed twice, or one the destination sink reserves (the fill would add
+    it to every batch and the sink would refuse every batch), is a startup
+    error. Returns None when the env var is absent/whitespace.
+    """
+    raw = os.environ.get("MILLPOND_COLUMN_DEFAULTS", "").strip()
+    if not raw:
+        return None
+
+    # The selected sink's own constant, imported here rather than at module
+    # top: both sink modules import config, and ducklake pulls in duckdb.
+    if destination == "hoglake":
+        from millpond.hoglake import RESERVED_COLUMNS
+    else:
+        from millpond.ducklake import RESERVED_COLUMNS
+    reserved = {name.lower() for name in RESERVED_COLUMNS}
+
+    types = dict(typed_columns or ())
+    seen: set[str] = set()
+    pairs: list[tuple[str, pa.Scalar]] = []
+    for token in raw.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if "=" not in token:
+            raise RuntimeError(f"MILLPOND_COLUMN_DEFAULTS entry {token!r} must be 'column=value'")
+        name, _, text = token.partition("=")
+        name, text = name.strip(), text.strip()
+        _require_safe_column("MILLPOND_COLUMN_DEFAULTS", name)
+        if name in seen:
+            raise RuntimeError(f"MILLPOND_COLUMN_DEFAULTS lists {name!r} twice")
+        if name.lower() in reserved:
+            raise RuntimeError(f"MILLPOND_COLUMN_DEFAULTS column {name!r} is reserved by the {destination} sink")
+        if name not in types:
+            raise RuntimeError(
+                f"MILLPOND_COLUMN_DEFAULTS column {name!r} must also be pinned in MILLPOND_TYPED_COLUMNS, "
+                "which decides the type its default is parsed as"
+            )
+        try:
+            value = arrow_converter.column_default(text, types[name])
+        except ValueError as e:
+            raise RuntimeError(f"MILLPOND_COLUMN_DEFAULTS default for {name!r}: {e}") from None
+        seen.add(name)
+        pairs.append((name, value))
 
     if not pairs:
         return None
@@ -1658,6 +1726,19 @@ def load() -> Config:
     filter_keep_field, filter_drop_field, filter_values, filter_drop_values = _load_filter_fields()
     sort_by = _load_sort_by()
     typed_columns = _load_typed_columns()
+    column_defaults = _load_column_defaults(typed_columns, destination)
+    # The fill runs before the keep/drop filters, so a default on a filter
+    # field would turn absent/null values (excluded by keep, kept by drop)
+    # into matches and change which records are written.
+    for env, field in (
+        ("MILLPOND_FILTER_KEEP_FIELD_NAME", filter_keep_field),
+        ("MILLPOND_FILTER_DROP_FIELD_NAME", filter_drop_field),
+    ):
+        if field is not None and any(name.lower() == field.lower() for name, _ in column_defaults or ()):
+            raise RuntimeError(
+                f"MILLPOND_COLUMN_DEFAULTS sets a default for {field!r}, the {env} column; the fill runs before "
+                "the filter and would change which records it keeps or drops"
+            )
     _require_uuid_filter_values(typed_columns, filter_keep_field, filter_values, "MILLPOND_FILTER_VALUES")
     _require_uuid_filter_values(typed_columns, filter_drop_field, filter_drop_values, "MILLPOND_FILTER_DROP_VALUES")
     variant_columns = _load_variant_columns()
@@ -1680,6 +1761,24 @@ def load() -> Config:
             "source field — declare them on the table (with their shredding) and remove this "
             "setting; see README 'VARIANT columns' under the hoglake destination."
         )
+
+    # Names the selected sink always drops or derives: a default on one passes
+    # every other check and is then silently discarded on every write.
+    for name, _ in column_defaults or ():
+        if destination == "hoglake":
+            from millpond.hoglake import _HOG_RESERVED_PREFIX, _MAX_COLUMN_NAME_LEN
+
+            if name.lower().startswith(_HOG_RESERVED_PREFIX) or len(name) > _MAX_COLUMN_NAME_LEN:
+                raise RuntimeError(
+                    f"MILLPOND_COLUMN_DEFAULTS column {name!r} is one the hoglake writer drops "
+                    f"(the {_HOG_RESERVED_PREFIX!r} prefix is server-reserved; names are capped at "
+                    f"{_MAX_COLUMN_NAME_LEN} characters)"
+                )
+        elif any(name.lower() == variant_column_name(src).lower() for src in variant_columns or ()):
+            raise RuntimeError(
+                f"MILLPOND_COLUMN_DEFAULTS column {name!r} is a MILLPOND_VARIANT_COLUMNS companion, which the "
+                "DuckLake sink derives from its source column and never writes from the batch"
+            )
 
     cfg = Config(
         destination=destination,
@@ -1705,6 +1804,7 @@ def load() -> Config:
         **_load_include_values_config(filter_keep_field, filter_values),
         sort_by=sort_by,
         typed_columns=typed_columns,
+        column_defaults=column_defaults,
         variant_columns=variant_columns,
         kafka_config_overrides=kafka_overrides,
         # No ``MILLPOND_`` prefix on POSTHOG_PROJECT_TOKEN: it's a
@@ -1744,6 +1844,8 @@ def load() -> Config:
         log.info("Sort by: %s (ascending)", ", ".join(cfg.sort_by))
     if cfg.typed_columns is not None:
         log.info("Coerce typed columns: %s", ", ".join(f"{n}:{t}" for n, t in cfg.typed_columns))
+    if cfg.column_defaults is not None:
+        log.info("Column defaults for NULL or absent: %s", ", ".join(f"{n}={v}" for n, v in cfg.column_defaults))
     if cfg.variant_columns is not None:
         log.info(
             "Dual-write VARIANT columns: %s",

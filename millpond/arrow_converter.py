@@ -550,6 +550,73 @@ def coerce_typed_columns(table: pa.Table, typed_columns: tuple[tuple[str, str], 
     return pa.table(dict(zip([f.name for f in new_fields], new_columns)), schema=pa.schema(new_fields))
 
 
+def column_default(text: str, type_name: str) -> pa.Scalar:
+    """The scalar a `MILLPOND_COLUMN_DEFAULTS` text means for a column pinned
+    to `type_name`, parsed by the same coercer `coerce_typed_columns` uses, so
+    `1970-01-01 00:00:00` reads exactly as that text would from the topic.
+    Raises `ValueError` when it does not convert, or for `uuid` (an extension
+    type, and no producer default to match)."""
+    if type_name == "uuid":
+        raise ValueError("a uuid column takes no default")
+    _, coercer = _COERCERS[type_name]
+    try:
+        value = coercer(pa.array([text], type=pa.string()))[0]
+    except (pa.ArrowInvalid, pa.ArrowTypeError) as e:
+        raise ValueError(f"{text!r} is not a {type_name}: {e}") from None
+    if not value.is_valid:
+        raise ValueError(f"{text!r} is not a {type_name}")
+    return value
+
+
+def normalize_default_names(table: pa.Table, names: Collection[str]) -> pa.Table:
+    """Rename a column that matches a defaulted column only by case (`Status`
+    for `status`) to the configured spelling. Runs before coercion, so the pin
+    and the fill see the producer's values under one name in every poll: the
+    hoglake sink matches catalog columns by exact name, and DuckLake would
+    otherwise get both spellings when two polls share a flush. A batch that
+    already carries the exact name keeps both columns as they are."""
+    present = table.schema.names
+    renames = {}
+    for name in names:
+        if name in present:
+            continue
+        matches = [n for n in present if n.lower() == name.lower()]
+        if len(matches) == 1:
+            renames[matches[0]] = name
+    if not renames:
+        return table
+    return table.rename_columns([renames.get(n, n) for n in present])
+
+
+def fill_column_defaults(table: pa.Table, source: pa.Table, defaults: tuple[tuple[str, pa.Scalar], ...]) -> pa.Table:
+    """Write each named column's default where the producer sent nothing,
+    and add the column filled with the default when the batch lacks it.
+
+    For a producer that omits a field to mean its default: ClickHouse fills
+    an absent or null field with the column default (`historical_migration`
+    `false`, `groupN_created_at` `1970-01-01`), where millpond would
+    otherwise write NULL (the converter for a key absent in some records,
+    the hoglake sink's null-fill for a key absent from the whole batch).
+
+    `table` is the batch after `coerce_typed_columns`, which config requires
+    every default column to be pinned by, so a present column is already the
+    scalar's type. `source` is the same batch before coercion: only ITS nulls
+    (an absent key or a JSON null) take the default. A value the coercion
+    nulled because it did not convert stays NULL, counted as
+    `column_coercion`, rather than being stored as a plausible default.
+    """
+    for name, value in defaults:
+        index = table.schema.get_field_index(name)
+        if index < 0:
+            table = table.append_column(pa.field(name, value.type), pa.repeat(value, table.num_rows))
+            continue
+        sent_nothing = source.column(name).is_null()
+        if pc.any(sent_nothing).as_py():
+            filled = pc.if_else(sent_nothing, value, table.column(index))
+            table = table.set_column(index, table.schema.field(index), filled)
+    return table
+
+
 # The LZ4 frame magic number (0x184D2204, little-endian). WarpStream pipelines
 # that repartition clickhouse_events_json (team_split_ws,
 # team_event_partitioned_ws in posthog-cloud-infra) write LZ4-framed values,
