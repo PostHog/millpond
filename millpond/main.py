@@ -131,7 +131,12 @@ def _coerce_columns(table: pa.Table, cfg: config.Config) -> pa.Table:
     """
     if cfg.typed_columns is None:
         return table
-    return arrow_converter.coerce_typed_columns(table, cfg.typed_columns)
+    if cfg.column_defaults is not None:
+        table = arrow_converter.normalize_default_names(table, [name for name, _ in cfg.column_defaults])
+    coerced = arrow_converter.coerce_typed_columns(table, cfg.typed_columns)
+    if cfg.column_defaults is None:
+        return coerced
+    return arrow_converter.fill_column_defaults(coerced, table, cfg.column_defaults)
 
 
 def _apply_filter(table: pa.Table, cfg: config.Config, values: tuple[int, ...] | tuple[str, ...] | None) -> pa.Table:
