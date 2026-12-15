@@ -1559,6 +1559,237 @@ class TestStagedMainWiring:
         assert lag_calls
         assert ("events_json", 0, 0) in lag_calls[0]
 
+    def test_main_does_not_parse_scan_rejected_payload_in_chunk_planner(self, monkeypatch):
+        from datetime import UTC, datetime
+
+        monkeypatch.setattr(main_module.staged, "MAX_CANONICAL_SCALAR_ELEMENTS", 100)
+        parsed = []
+        real_memory = main_module.staged._raw_payload_conversion_memory
+
+        def spy(raw):
+            parsed.append(raw)
+            return real_memory(raw)
+
+        monkeypatch.setattr(main_module.staged, "_raw_payload_conversion_memory", spy)
+        valid = _StagedMessage(
+            "events_json",
+            0,
+            0,
+            b'{"uuid":"u0","event":"e","team_id":7,"source_id":"s0","copy_id":"c0"}',
+        )
+        values = b",".join(b"0" for _ in range(200))
+        oversized = _StagedMessage(
+            "events_json",
+            0,
+            1,
+            b'{"uuid":"u1","event":"e","team_id":7,"source_id":"s1","copy_id":"c1","values":[' + values + b"]}",
+        )
+
+        def lookup(keys):
+            return [
+                staged.Receipt(
+                    int(key.team_id),
+                    key.target_generation,
+                    key.source_id,
+                    key.copy_id,
+                    datetime(2026, 3, 1, tzinfo=UTC),
+                    1,
+                )
+                for key in keys
+            ]
+
+        kafka, inner = _run_staged_main(
+            monkeypatch,
+            [[valid, oversized]],
+            shutdown_on_call=2,
+            flush_size=10**9,
+            receipt_lookup=lookup,
+        )
+
+        assert parsed
+        assert all(b'"values"' not in raw for raw in parsed)
+        assert inner.writes == []
+        assert kafka.commits == []
+
+    def test_main_does_not_parse_over_budget_decoded_payload_in_chunk_planner(self, monkeypatch):
+        from datetime import UTC, datetime
+
+        monkeypatch.setattr(main_module.staged, "MAX_STAGED_DECODED_BYTES", 100)
+        parsed = []
+        real_memory = main_module.staged._raw_payload_conversion_memory
+
+        def spy(raw):
+            parsed.append(raw)
+            return real_memory(raw)
+
+        monkeypatch.setattr(main_module.staged, "_raw_payload_conversion_memory", spy)
+        valid = _StagedMessage(
+            "events_json",
+            0,
+            0,
+            b'{"uuid":"u0","event":"e","team_id":7,"source_id":"s0","copy_id":"c0"}',
+        )
+        oversized = _StagedMessage(
+            "events_json",
+            0,
+            1,
+            b'{"uuid":"u1","event":"e","team_id":7,"source_id":"s1","copy_id":"c1","properties":"' + b"x" * 200 + b'"}',
+        )
+
+        def lookup(keys):
+            return [
+                staged.Receipt(
+                    int(key.team_id),
+                    key.target_generation,
+                    key.source_id,
+                    key.copy_id,
+                    datetime(2026, 3, 1, tzinfo=UTC),
+                    1,
+                )
+                for key in keys
+            ]
+
+        kafka, inner = _run_staged_main(
+            monkeypatch,
+            [[valid, oversized]],
+            shutdown_on_call=2,
+            flush_size=10**9,
+            receipt_lookup=lookup,
+        )
+
+        assert parsed
+        assert all(b'"properties"' not in raw for raw in parsed)
+        assert inner.writes == []
+        assert kafka.commits == []
+
+    def test_sink_hold_stays_paused_with_raw_tail_until_flush_succeeds(self, monkeypatch):
+        from datetime import UTC, datetime
+
+        from confluent_kafka import TopicPartition
+
+        from millpond import sink as sink_mod
+
+        monkeypatch.setattr(main_module.staged, "MAX_STAGED_DECODED_BYTES", 400)
+        original_hold = main_module._FlushHold
+        monkeypatch.setattr(main_module, "_FlushHold", lambda: original_hold(recheck_s=0.0))
+        events = []
+        shutdown_box = {}
+
+        def message(offset):
+            return _StagedMessage(
+                "events_json",
+                0,
+                offset,
+                (
+                    f'{{"uuid":"u{offset}","event":"e-{"x" * 120}","team_id":7,'
+                    f'"source_id":"s{offset}","copy_id":"c{offset}"}}'
+                ).encode(),
+            )
+
+        records = [message(offset) for offset in range(4)]
+
+        class _Kafka:
+            def __init__(self, shutdown):
+                self._shutdown = shutdown
+                self.paused = False
+                self.calls = 0
+                self.commits = []
+                self.service_calls = 0
+
+            def consume(self, num_messages, timeout):
+                self.calls += 1
+                if self.paused:
+                    return []
+                if num_messages == 1 and timeout == 0.0:
+                    self.service_calls += 1
+                    events.append(("service",))
+                    return []
+                if self.calls == 1:
+                    return list(records)
+                return []
+
+            def assignment(self):
+                return [TopicPartition("events_json", 0)]
+
+            def position(self, tps):
+                return [TopicPartition("events_json", 0, 0)]
+
+            def pause(self, tps):
+                self.paused = True
+                events.append(("pause",))
+
+            def resume(self, tps):
+                self.paused = False
+                events.append(("resume",))
+
+            def seek(self, tp):
+                events.append(("seek", tp.offset))
+
+            def commit(self, *, offsets, asynchronous):
+                self.commits.append([(tp.partition, tp.offset) for tp in offsets])
+
+            def close(self):
+                pass
+
+        class _HoldOnceSink(_RecordingSink):
+            def __init__(self):
+                super().__init__()
+                self.attempts = 0
+
+            def refresh_for_held_retry(self):
+                events.append(("refresh",))
+
+            def write(self, batch, *, expected_table_uuid=None, **kwargs):
+                self.attempts += 1
+                if self.attempts == 1:
+                    events.append(("write_hold", batch.num_rows))
+                    exc = sink_mod.FlushHeld("hold once")
+                    exc.hold_reason = "test_hold"
+                    raise exc
+                events.append(("write_ok", batch.num_rows))
+                result = super().write(batch, expected_table_uuid=expected_table_uuid, **kwargs)
+                shutdown_box["fn"]()
+                return result
+
+        def make_kafka(shutdown):
+            shutdown_box["fn"] = shutdown
+            return _Kafka(shutdown)
+
+        def lookup(keys):
+            return [
+                staged.Receipt(
+                    int(key.team_id),
+                    key.target_generation,
+                    key.source_id,
+                    key.copy_id,
+                    datetime(2026, 3, 1, tzinfo=UTC),
+                    1,
+                )
+                for key in keys
+            ]
+
+        kafka, inner = _run_staged_main(
+            monkeypatch,
+            [],
+            shutdown_on_call=0,
+            flush_size=1,
+            receipt_lookup=lookup,
+            kafka_factory=make_kafka,
+            inner_sink=_HoldOnceSink(),
+        )
+
+        assert ("pause",) in events
+        assert ("write_hold", 2) in events or any(event[0] == "write_hold" for event in events)
+        assert ("refresh",) in events
+        assert any(event[0] == "write_ok" for event in events)
+        assert not any(event[0] == "service" for event in events)
+        write_ok = next(index for index, event in enumerate(events) if event[0] == "write_ok")
+        refresh = events.index(("refresh",))
+        resume = events.index(("resume",))
+        assert refresh < write_ok < resume
+        assert len(kafka.commits) == 1
+        assert inner.writes and inner.writes[-1][0].num_rows > 0
+
     def test_main_final_flush_holds_incompatible_poll_schemas_without_commit(self, monkeypatch, caplog):
         poll1 = [
             _StagedMessage(

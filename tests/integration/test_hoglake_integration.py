@@ -3912,6 +3912,105 @@ class TestStagedSink:
         assert _record_count(client, cfg) == 1
         assert len(_snapshots(client, cfg)) == 1
 
+    def test_fresh_sink_partial_lookup_verifies_available_clock_from_manifest(self, hog_stack, client):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        conversion = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-1",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                ),
+                orjson.dumps(
+                    {
+                        "uuid": "event-2",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s2",
+                        "copy_id": "c2",
+                    }
+                ),
+            ]
+        )
+        assert conversion.table is not None
+        clock_a = datetime(2026, 3, 1, tzinfo=UTC)
+        clock_b = datetime(2026, 3, 2, tzinfo=UTC)
+        offsets = (("events_json", 0, 0, 1),)
+
+        def both(keys):
+            return [
+                staged.Receipt(
+                    7,
+                    key.target_generation,
+                    key.source_id,
+                    key.copy_id,
+                    clock_a if key.source_id == "s1" else clock_b,
+                    1,
+                )
+                for key in keys
+            ]
+
+        sink = staged.StagedSink(inner, receipt_lookup=both)
+        try:
+            assert sink.write(conversion.table, kafka_offsets=offsets, trigger="size") == 2
+        finally:
+            inner.close()
+        assert _record_count(client, cfg) == 2
+        assert len(_snapshots(client, cfg)) == 1
+
+        def partial(keys):
+            return [
+                staged.Receipt(7, key.target_generation, "s1", "c1", clock_a, 1)
+                for key in keys
+                if key.source_id == "s1"
+            ]
+
+        fresh_inner = HoglakeSink(cfg)
+        fresh_sink = staged.StagedSink(fresh_inner, receipt_lookup=partial)
+        kafka = MagicMock()
+        try:
+            assert fresh_sink.write(conversion.table, kafka_offsets=offsets) == 0
+        finally:
+            fresh_inner.close()
+        assert fresh_sink.last_write_was_replay() is True
+        assert _record_count(client, cfg) == 2
+        assert len(_snapshots(client, cfg)) == 1
+
+        changed = datetime(2026, 3, 3, tzinfo=UTC)
+
+        def partial_changed(keys):
+            return [
+                staged.Receipt(7, key.target_generation, "s1", "c1", changed, 1)
+                for key in keys
+                if key.source_id == "s1"
+            ]
+
+        conflict_inner = HoglakeSink(cfg)
+        conflict_sink = staged.StagedSink(conflict_inner, receipt_lookup=partial_changed)
+        conflict_kafka = MagicMock()
+        try:
+            with pytest.raises(staged.StagingEvidenceHeld):
+                _flush(
+                    conflict_sink,
+                    cfg,
+                    conflict_kafka,
+                    conversion.table,
+                    conversion.table.nbytes,
+                    2,
+                    {("events_json", 0): (0, 1)},
+                    1.0,
+                )
+        finally:
+            conflict_inner.close()
+        conflict_kafka.commit.assert_not_called()
+        assert _record_count(client, cfg) == 2
+        assert len(_snapshots(client, cfg)) == 1
+
     def test_fresh_sink_recreated_table_does_not_confirm_old_staged_receipt(self, hog_stack, client):
         cfg = _fresh()
         inner = HoglakeSink(cfg)

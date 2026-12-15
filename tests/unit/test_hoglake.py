@@ -7604,11 +7604,7 @@ class TestAppendOnlyTableToken:
             {"name": "_source_inserted_at_version", "type": "int16", "field_id": 6, "ordinal": 6},
         ]
         server = _TabCallerHoglake(columns=columns)
-        conversion = staged.convert(
-            [
-                b'{"uuid":"u1","event":"$pageview","team_id":1,"source_id":"s1","copy_id":"c1"}'
-            ]
-        )
+        conversion = staged.convert([b'{"uuid":"u1","event":"$pageview","team_id":1,"source_id":"s1","copy_id":"c1"}'])
         assert conversion.table is not None
         clock = datetime(2026, 3, 1, tzinfo=UTC)
 
@@ -7643,8 +7639,10 @@ class TestAppendOnlyTableToken:
 
         fresh = build()
         assert fresh.write(conversion.table, kafka_offsets=_OFFSETS) == 0
-        assert len(server.commits) == 2
+        assert fresh.last_write_was_replay() is True
+        assert len(server.commits) == 1
         assert len(server.files) == 1
+        assert len(tab_server.uploads) == 1
         assert not any(route.endswith("/files") for _method, route in server.refused)
 
     def test_the_commit_carries_what_the_append_check_requires(self, tab_server):
@@ -9391,6 +9389,249 @@ class TestValidateCommitReceipt:
     )
     def test_rejects_malformed_or_mismatched_receipt(self, receipt):
         assert not hoglake.validate_commit_receipt(receipt, expected_operation_id="op-1")
+
+
+class TestStagedEvidenceReview:
+    @staticmethod
+    def _columns():
+        return [
+            _col("uuid", "string", 1, 1),
+            _col("event", "string", 2, 2),
+            _col("team_id", "long", 3, 3),
+            _col("properties", "string", 4, 4),
+            _col("_inserted_at", "timestamptz", 5, 5),
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+
+    def _conversion(self):
+        conversion = staged.convert(
+            [
+                b'{"uuid":"a","event":"e","team_id":7,"source_id":"s1","copy_id":"c1"}',
+                b'{"uuid":"b","event":"e","team_id":7,"source_id":"s2","copy_id":"c2"}',
+            ]
+        )
+        assert conversion.table is not None
+        return conversion
+
+    def test_reconcile_staged_receipt_rechecks_generation_after_stored_evidence(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        key = "staged-key"
+        batch = pa.table(
+            {
+                "inserted_at": pa.array([datetime(2026, 3, 1, tzinfo=UTC)], type=pa.timestamp("us", tz="UTC")),
+                "_source_inserted_at_version": pa.array([1], type=pa.int16()),
+            }
+        )
+        digest = hoglake._staged_evidence_digest(batch)
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+        catalog.snapshots.return_value = [SimpleNamespace(snapshot_id=7, message=f"staged_evidence={digest}")]
+        replacement = "0e0b6c8e-0000-0000-0000-000000000099"
+        live_calls = []
+
+        def table_request(method, path, **kwargs):
+            live_calls.append(path)
+            return {"table_uuid": TABLE_UUID if len(live_calls) < 3 else replacement}
+
+        ns._catalog._client._request.side_effect = table_request
+        assert inner.reconcile_staged_receipt_with_evidence(key, batch, expected_table_uuid=TABLE_UUID) is False
+        assert len(live_calls) == 3
+        assert inner._table is None
+
+    def test_partial_lookup_with_changed_clock_holds_before_publication(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        offsets = (("events_json", 0, 0, 1),)
+        changed = datetime(2026, 3, 2, tzinfo=UTC)
+
+        def lookup(keys):
+            return [staged.Receipt(7, TABLE_UUID, "s1", "c1", changed, 1) for key in keys if key.source_id == "s1"]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        with pytest.raises(staged.StagingEvidenceHeld):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+    def test_conflicting_partial_evidence_holds_even_with_confirmed_receipt(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        offsets = (("events_json", 0, 0, 1),)
+        clock_a = datetime(2026, 3, 1, tzinfo=UTC)
+        clock_b = datetime(2026, 3, 2, tzinfo=UTC)
+        key = inner.staged_commit_key(TABLE_UUID, offsets, (("7", "s1", "c1"), ("7", "s2", "c2")))
+        assert key is not None
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+
+        def lookup(keys):
+            return [
+                staged.Receipt(7, TABLE_UUID, "s1", "c1", clock_a, 1),
+                staged.Receipt(7, TABLE_UUID, "s1", "c1", clock_b, 1),
+            ]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        with pytest.raises(staged.StagingEvidenceHeld):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+    def test_partial_lookup_matching_available_clock_replays_from_manifest(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        offsets = (("events_json", 0, 0, 1),)
+        clock_a = datetime(2026, 3, 1, tzinfo=UTC)
+        clock_b = datetime(2026, 3, 2, tzinfo=UTC)
+
+        def both(keys):
+            return [
+                staged.Receipt(
+                    7,
+                    TABLE_UUID,
+                    key.source_id,
+                    key.copy_id,
+                    clock_a if key.source_id == "s1" else clock_b,
+                    1,
+                )
+                for key in keys
+            ]
+
+        first = staged.StagedSink(inner, receipt_lookup=both)
+        assert first.write(conversion.table, kafka_offsets=offsets) == 2
+        payload = catalog.commit_prepared.call_args.args[0]
+        message = payload["message"]
+        assert "staged_evidence=" in message
+        assert "staged_evidence_manifest=" in message
+        assert "s1" not in message and "s2" not in message
+        key = payload["idempotency_key"]
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+        catalog.snapshots.return_value = [SimpleNamespace(snapshot_id=7, message=message)]
+
+        def lookup(keys):
+            return [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock_a, 1) for key in keys if key.source_id == "s1"]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        assert sink.write(conversion.table, kafka_offsets=offsets) == 0
+        assert sink.last_write_was_replay() is True
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+
+    def test_partial_lookup_changed_clock_holds_against_manifest(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        offsets = (("events_json", 0, 0, 1),)
+        clock_a = datetime(2026, 3, 1, tzinfo=UTC)
+        clock_b = datetime(2026, 3, 2, tzinfo=UTC)
+        entries = (
+            (("7", TABLE_UUID, "s1", "c1"), 1, clock_a),
+            (("7", TABLE_UUID, "s2", "c2"), 1, clock_b),
+        )
+        manifest = staged.staged_evidence_manifest(entries)
+        digest = staged.staged_evidence_digest(entries)
+        assert manifest is not None
+        key = inner.staged_commit_key(TABLE_UUID, offsets, (("7", "s1", "c1"), ("7", "s2", "c2")))
+        assert key is not None
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+        catalog.snapshots.return_value = [
+            SimpleNamespace(
+                snapshot_id=7,
+                message=f"staged_evidence={digest}\nstaged_evidence_manifest={manifest}",
+            )
+        ]
+
+        def lookup(keys):
+            return [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock_b, 1) for key in keys if key.source_id == "s1"]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        with pytest.raises(staged.StagingEvidenceHeld):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+    @patch("millpond.hoglake.metrics")
+    def test_prepared_partial_lookup_verifies_available_clocks(self, mock_metrics):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        offsets = (("events_json", 0, 0, 1),)
+        clock_a = datetime(2026, 3, 1, tzinfo=UTC)
+        clock_b = datetime(2026, 3, 2, tzinfo=UTC)
+
+        def both(keys):
+            return [
+                staged.Receipt(
+                    7,
+                    TABLE_UUID,
+                    key.source_id,
+                    key.copy_id,
+                    clock_a if key.source_id == "s1" else clock_b,
+                    1,
+                )
+                for key in keys
+            ]
+
+        sink = staged.StagedSink(inner, receipt_lookup=both)
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("response lost")]
+        with pytest.raises(httpx.ReadTimeout):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        assert inner._prepared is not None
+        key = inner._prepared["idempotency_key"]
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+
+        def partial(keys):
+            return [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock_a, 1) for key in keys if key.source_id == "s1"]
+
+        replay = staged.StagedSink(inner, receipt_lookup=partial)
+        assert replay.write(conversion.table, kafka_offsets=offsets) == 2
+        assert replay.last_write_was_replay() is True
+        assert inner._prepared is None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+
+    @patch("millpond.hoglake.metrics")
+    def test_prepared_partial_lookup_holds_changed_available_clock(self, mock_metrics):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        offsets = (("events_json", 0, 0, 1),)
+        clock_a = datetime(2026, 3, 1, tzinfo=UTC)
+        clock_b = datetime(2026, 3, 2, tzinfo=UTC)
+
+        def both(keys):
+            return [
+                staged.Receipt(
+                    7,
+                    TABLE_UUID,
+                    key.source_id,
+                    key.copy_id,
+                    clock_a if key.source_id == "s1" else clock_b,
+                    1,
+                )
+                for key in keys
+            ]
+
+        sink = staged.StagedSink(inner, receipt_lookup=both)
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("response lost")]
+        with pytest.raises(httpx.ReadTimeout):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        assert inner._prepared is not None
+        key = inner._prepared["idempotency_key"]
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+
+        def partial_changed(keys):
+            return [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock_b, 1) for key in keys if key.source_id == "s1"]
+
+        replay = staged.StagedSink(inner, receipt_lookup=partial_changed)
+        with pytest.raises(staged.StagingEvidenceHeld):
+            replay.write(conversion.table, kafka_offsets=offsets)
+        assert inner._prepared is not None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+
+
 class TestStagedEvidenceDigest:
     _TYPES = {"inserted_at": pa.timestamp("us", tz="UTC"), "_source_inserted_at_version": pa.int16()}
 
