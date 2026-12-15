@@ -212,6 +212,28 @@ def test_lookup_times_out_whole_lookup_before_second_chunk():
     assert len(connection.calls) == 1
 
 
+def test_lookup_rejects_last_chunk_returned_after_deadline():
+    connection = _FakeConnection({7: [_row(7, "gen-a", "s1", "c1", CLOCK)]})
+    current = [0.0]
+    original_execute = connection.execute
+
+    def execute(sql, params):
+        result = original_execute(sql, params)
+        current[0] = 2.0
+        return result
+
+    connection.execute = execute
+    receipts = PostgresClockReceipts(
+        "postgresql://readonly/db",
+        connect=lambda _dsn: connection,
+        timeout_s=1.0,
+        monotonic=lambda: current[0],
+    )
+
+    with pytest.raises(ClockReceiptLookupTimeout):
+        receipts.lookup([ReceiptKey("7", "gen-a", "s1", "c1")])
+
+
 def test_receipt_lookup_timeout_holds_staged_sink_and_reserves_lookup_budget():
     class _TimedLookup:
         timeout_s = 5.0

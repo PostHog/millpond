@@ -112,6 +112,8 @@ class PostgresClockReceipts:
             if self._monotonic() >= deadline:
                 raise ClockReceiptLookupTimeout(f"clock receipt lookup exceeded {self.timeout_s:g}s") from exc
             raise
+        if self._monotonic() >= deadline:
+            raise ClockReceiptLookupTimeout(f"clock receipt lookup exceeded {self.timeout_s:g}s")
         handoff_now = _utc(self._now())
         found = [
             receipt
