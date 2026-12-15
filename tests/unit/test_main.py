@@ -886,6 +886,45 @@ class TestStagedMainWiring:
         assert "Flush held (reason=staging_conversion)" in caplog.text
         assert "Final flush held" in caplog.text
 
+    def test_main_flushes_before_projection_budget_exceeds_on_sustained_schema(self, monkeypatch):
+        from datetime import UTC, datetime
+
+        monkeypatch.setattr(main_module.staged, "MAX_STAGED_PROJECTED_CELLS", 1000)
+
+        def make_poll(start):
+            return [
+                _StagedMessage(
+                    "events_json",
+                    0,
+                    start + i,
+                    (
+                        f'{{"uuid":"u{start + i}","event":"e","team_id":7,'
+                        f'"source_id":"s{start + i}","copy_id":"c{start + i}",'
+                        '"a":1,"b":2,"c":3,"d":4}'
+                    ).encode(),
+                )
+                for i in range(100)
+            ]
+
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+
+        def lookup(keys):
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
+        kafka, inner = _run_staged_main(
+            monkeypatch,
+            [make_poll(0), make_poll(100), make_poll(200)],
+            shutdown_on_call=4,
+            flush_size=10**9,
+            receipt_lookup=lookup,
+        )
+
+        assert [len(batch) for batch, _ in inner.writes] == [100, 100, 100]
+        assert len(kafka.commits) == 3
+
     def test_main_clean_poll_then_fully_rejected_poll_skips_final_flush(self, monkeypatch, caplog):
         poll1 = [
             _StagedMessage(

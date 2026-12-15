@@ -435,6 +435,8 @@ Setting `MILLPOND_CLOCK_RECEIPTS_DSN` makes every staged row wait for a committe
 
 Standalone staged publication is disabled: setting `MILLPOND_CLOCK_RECEIPTS_DSN` alone is not sufficient, and millpond refuses to start unless durable recovery integration is configured. Durable recovery is required because a staged attempt that crosses a process boundary must prove which copies were already published before replaying receipt checks or publication.
 
+Staged publication also requires a destination credential that may read commit receipts (`GET /catalogs/<catalog>/commit/receipts/<key>`). Append-only table tokens do not grant that route, so staged publication refuses them with an explicit receipt-read permission error instead of treating the 403 as an unknown receipt.
+
 Staged conversion rejects payloads above its canonical scan budgets (object members, containers, scalar array elements, numeric token length) or its projected Arrow batch budget as `unsupported_payload`. Any rejected message holds the whole flush under `staging_conversion` until the offending payload is removed or the budget is changed.
 
 millpond opens a read-only transaction and only `SELECT`s from `clock_receipts`; the credential needs `SELECT` on that table and nothing else. The expected schema is:

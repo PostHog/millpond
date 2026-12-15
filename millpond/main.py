@@ -173,6 +173,15 @@ def _merge_offsets(offsets: dict[tuple[str, int], tuple[int, int]], deliveries: 
         offsets[key] = (min(first, offset), max(last, offset))
 
 
+def _merge_offset_ranges(
+    offsets: dict[tuple[str, int], tuple[int, int]],
+    ranges: dict[tuple[str, int], tuple[int, int]],
+) -> None:
+    for key, (first, last) in ranges.items():
+        existing = offsets.get(key)
+        offsets[key] = (first, last) if existing is None else (min(existing[0], first), max(existing[1], last))
+
+
 def _uuid_identity_bytes(value: object) -> bytes:
     if isinstance(value, uuid.UUID):
         return value.bytes
@@ -1349,6 +1358,7 @@ def main():
         )
     pending: list[pa.Table] = []
     staged_pending = staged.StagedConversionBuffer()
+    staged_deferred: list[tuple[pa.Table, dict[tuple[str, int], tuple[int, int]]]] = []
     pending_bytes = 0
     pending_records = 0
     # (topic, partition) -> (first, last) offset held in the pending
@@ -1411,12 +1421,22 @@ def main():
 
         log.info("millpond ready, entering main loop")
 
-        def append_staged(table: pa.Table) -> None:
+        def append_staged(table: pa.Table, table_offsets: dict[tuple[str, int], tuple[int, int]]) -> None:
             nonlocal pending_bytes, pending_records
+            if staged_deferred or staged_pending.would_exceed_projection(table):
+                staged_deferred.append((table, table_offsets))
+                return
             staged_pending.add(staged.StagedConversion(table=table))
+            _merge_offset_ranges(offsets, table_offsets)
             pending_bytes += table.nbytes
             pending_records += len(table)
             metrics.pending_bytes.set(pending_bytes)
+
+        def accept_staged_table(table: pa.Table | None, table_offsets: dict[tuple[str, int], tuple[int, int]]) -> None:
+            if table is not None and len(table) > 0:
+                append_staged(table, table_offsets)
+            elif table_offsets:
+                _merge_offset_ranges(offsets, table_offsets)
 
         hold = _FlushHold()
         while not shutdown:
@@ -1443,8 +1463,9 @@ def main():
                 last_heartbeat = now
 
             if staged_mode and staged_buffer.held and not hold.blocks(now):
+                table_offsets: dict[tuple[str, int], tuple[int, int]] = {}
                 try:
-                    table = _convert_staged_buffer(staged_buffer, sink, cfg, offsets)
+                    table = _convert_staged_buffer(staged_buffer, sink, cfg, table_offsets)
                 except sink_mod.FlushHeld as held:
                     hold.enter(kafka, held, now)
                     if now - last_lag_sample >= _LAG_SAMPLE_INTERVAL_S:
@@ -1456,8 +1477,7 @@ def main():
                         )
                         last_lag_sample = now
                 else:
-                    if table is not None and len(table) > 0:
-                        append_staged(table)
+                    accept_staged_table(table, table_offsets)
                     hold.release(kafka, offsets, now)
 
             if msgs:
@@ -1484,8 +1504,9 @@ def main():
                         for value, delivery in zip(values, deliveries, strict=True):
                             staged_buffer.add(value, *delivery)
                         if not hold.blocks(time.monotonic()):
+                            table_offsets = {}
                             try:
-                                table = _convert_staged_buffer(staged_buffer, sink, cfg, offsets)
+                                table = _convert_staged_buffer(staged_buffer, sink, cfg, table_offsets)
                             except sink_mod.FlushHeld as held:
                                 now = time.monotonic()
                                 hold.enter(kafka, held, now)
@@ -1499,8 +1520,7 @@ def main():
                                     last_lag_sample = now
                                 continue
                             else:
-                                if table is not None and len(table) > 0:
-                                    append_staged(table)
+                                accept_staged_table(table, table_offsets)
                     else:
                         skipped = 0
                         table = _convert_batch(values, sink)
@@ -1536,12 +1556,15 @@ def main():
             elapsed = time.monotonic() - last_flush
             size_triggered = pending_bytes >= cfg.flush_size
             time_triggered = elapsed >= cfg.flush_interval_s
+            projection_triggered = staged_mode and bool(staged_deferred)
             should_flush = (
-                pending_records > 0 and (size_triggered or time_triggered) and not hold.blocks(time.monotonic())
+                pending_records > 0
+                and (size_triggered or time_triggered or projection_triggered)
+                and not hold.blocks(time.monotonic())
             )
 
             if should_flush:
-                trigger = "size" if size_triggered else "time"
+                trigger = "size" if size_triggered or projection_triggered else "time"
                 if hold.active:
                     # Re-read whatever an operator changed since the last
                     # attempt (for hoglake: the columns an ALTER added).
@@ -1593,6 +1616,17 @@ def main():
                 offsets.clear()
                 metrics.pending_bytes.set(0)
                 last_flush = time.monotonic()
+                if staged_mode:
+                    while staged_deferred:
+                        next_table, next_offsets = staged_deferred[0]
+                        if staged_pending.would_exceed_projection(next_table):
+                            break
+                        staged_deferred.pop(0)
+                        staged_pending.add(staged.StagedConversion(table=next_table))
+                        _merge_offset_ranges(offsets, next_offsets)
+                        pending_bytes += next_table.nbytes
+                        pending_records += len(next_table)
+                    metrics.pending_bytes.set(pending_bytes)
 
     except Exception as exc:
         loop_error = exc
@@ -1609,6 +1643,22 @@ def main():
                 "Shutting down with %d staged message(s) held in conversion; their offsets stay uncommitted",
                 len(staged_buffer.values),
             )
+        if staged_mode and not staged_buffer.held and staged_deferred:
+            while staged_deferred:
+                next_table, next_offsets = staged_deferred[0]
+                if pending_records > 0 and staged_pending.would_exceed_projection(next_table):
+                    break
+                staged_deferred.pop(0)
+                staged_pending.add(staged.StagedConversion(table=next_table))
+                _merge_offset_ranges(offsets, next_offsets)
+                pending_bytes += next_table.nbytes
+                pending_records += len(next_table)
+            if staged_deferred:
+                log.warning(
+                    "Shutting down with %d staged batch(es) deferred by projection budget; "
+                    "their offsets stay uncommitted",
+                    len(staged_deferred),
+                )
 
         # Final flush only makes sense if both sink and kafka were created;
         # if startup failed earlier, there's no consumed data to flush.

@@ -93,7 +93,9 @@ class _FakeSink:
     def staged_generation(self):
         return self.generation
 
-    def write(self, batch, **kwargs):
+    def write(self, batch, *, expected_table_uuid=None, **kwargs):
+        if expected_table_uuid is not None:
+            kwargs["expected_table_uuid"] = expected_table_uuid
         self.writes.append((batch, kwargs))
         return batch.num_rows
 
@@ -335,6 +337,26 @@ class TestStagedConversion:
         with pytest.raises(staged.StagingConversionHeld, match="unsupported_payload=1"):
             sink.write(result)
         assert inner.writes == []
+
+    def test_cumulative_json_allocation_budget_rejects_multiple_valid_messages(self, monkeypatch):
+        monkeypatch.setattr(staged, "MAX_STAGED_JSON_ALLOCATIONS", 200)
+        messages = [_message(properties=[{} for _ in range(60)]) for _ in range(3)]
+
+        result = staged.convert(messages)
+
+        assert result.rejections == (None, None, staged.REASON_UNSUPPORTED_PAYLOAD)
+        assert result.table is not None
+        assert result.table.num_rows == 2
+
+    def test_cumulative_decoded_byte_budget_rejects_multiple_valid_messages(self, monkeypatch):
+        monkeypatch.setattr(staged, "MAX_STAGED_DECODED_BYTES", 600)
+        messages = [_message(properties="x" * 150) for _ in range(3)]
+
+        result = staged.convert(messages)
+
+        assert result.rejections == (None, None, staged.REASON_UNSUPPORTED_PAYLOAD)
+        assert result.table is not None
+        assert result.table.num_rows == 2
 
     def test_raw_numeric_uuid_rounding_is_rejected_before_publication(self):
         result = staged.convert([b'{"uuid":9007199254740995.0,"team_id":7,"source_id":"s1","copy_id":"c1"}'])
@@ -1566,6 +1588,39 @@ class TestStagedSink:
         assert sink.last_write_was_pre_submit() is True
         assert sink.last_write_was_definitive_refusal() is False
 
+    def test_staged_sink_binds_generation_when_durable_receipt_replay_succeeds(self):
+        class _DurableReplaySink(_FakeSink):
+            def __init__(self):
+                super().__init__("events-v1")
+                self.receipt_checks = 0
+
+            def staged_commit_key(self, table_uuid, kafka_offsets, identities, *, stream_identity=None):
+                return "staged-key"
+
+            def live_staged_generation(self):
+                return self.generation
+
+            def reconcile_staged_receipt(self, commit_key, *, expected_table_uuid=None):
+                self.receipt_checks += 1
+                return True
+
+        inner = _DurableReplaySink()
+        lookup_calls = []
+        sink = StagedSink(inner, receipt_lookup=lambda keys: lookup_calls.append(tuple(keys)) or ())
+        conversion = staged.convert([_message()])
+        assert conversion.table is not None
+        offsets = (("events", 0, 0, 0),)
+
+        assert sink.write(conversion.table, kafka_offsets=offsets) == 0
+        assert inner.receipt_checks == 1
+        assert lookup_calls == []
+
+        inner.generation = "events-v2"
+        with pytest.raises(staged.StagingGenerationHeld):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        assert lookup_calls == []
+        assert inner.receipt_checks == 1
+
     def test_staged_sink_exposes_row_copy_ids_before_stripping_private_columns(self):
         inner = _FakeSink()
 
@@ -1780,3 +1835,35 @@ class TestStagedSink:
             bound_sink.write(conversion.table)
         assert lookup_calls == []
         assert len(inner.writes) == 1
+
+    def test_staged_sink_holds_when_getter_generation_changes_during_receipt_lookup(self):
+        class _GetterSink(_FakeSink):
+            def __init__(self):
+                super().__init__()
+                self.generation = "events-v1"
+                self.prepare_staged_generation = None
+
+            def staged_generation(self):
+                return self.generation
+
+        inner = _GetterSink()
+
+        def lookup(keys):
+            inner.generation = "events-v2"
+            return [_receipt()]
+
+        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lookup)
+        conversion = staged.convert([_message()])
+        assert conversion.table is not None
+        with pytest.raises(staged.StagingGenerationHeld):
+            sink.write(conversion.table)
+        assert inner.writes == []
+
+        inner.generation = "events-v1"
+
+        def stable_lookup(keys):
+            return [_receipt()]
+
+        stable_sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=stable_lookup)
+        assert stable_sink.write(conversion.table) == 1
+        assert inner.writes[0][1]["expected_table_uuid"] == "events-v1"

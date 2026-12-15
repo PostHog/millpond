@@ -569,10 +569,8 @@ def derive_staged_commit_key(
         hasher.update(f",{partition},{first},{last}]".encode("ascii"))
     hasher.update(b'],"namespace":')
     _update_json_string(hasher, namespace)
-    hasher.update(b',"stream_identity":')
-    if stream_identity is None:
-        hasher.update(b"null")
-    else:
+    if stream_identity is not None:
+        hasher.update(b',"stream_identity":')
         _update_json_string(hasher, stream_identity)
     hasher.update(b',"table":')
     _update_json_string(hasher, table)
@@ -2366,6 +2364,12 @@ class HoglakeSink:
         except NotFoundError:
             return "absent"
         except HoglakeError as exc:
+            if exc.status_code == 403:
+                raise HoglakeSinkError(
+                    "staged publication requires commit-receipt read permission: the destination credential "
+                    "was refused GET /catalogs/<catalog>/commit/receipts/<key>. Append-only table tokens do "
+                    "not grant receipt reads; use a credential permitted to read commit receipts."
+                ) from exc
             if exc.status_code == 400:
                 raise
             return "unknown"
@@ -3254,6 +3258,13 @@ class HoglakeSink:
         aligned = batch.select(list(target.names)).cast(grouping)
         self._check_required_schema(aligned.schema)
         groups, skipped = _skip_unplaceable_groups(_partition_groups(aligned, info), info)
+        if skipped and self._require_row_exact:
+            rows = sum(skipped.values())
+            field = info.object_prefix_field or "<field>"
+            raise StagedRowsSkippedError(
+                f"staged flush would skip {rows} row(s) in {len(skipped)} partition group(s) "
+                f"whose {field!r} names no object prefix; refusing to publish"
+            )
         if skipped and require_all_rows:
             rows = sum(skipped.values())
             values = sorted(skipped, key=lambda v: (v is not None, v or ""))
@@ -3261,13 +3272,6 @@ class HoglakeSink:
             raise HoglakeSinkError(
                 f"publication requires every row to be published, but {rows} row(s) in "
                 f"{len(skipped)} partition group(s) have unplaceable object-prefix values: {listed}"
-            )
-        if skipped and self._require_row_exact:
-            rows = sum(skipped.values())
-            field = info.object_prefix_field or "<field>"
-            raise StagedRowsSkippedError(
-                f"staged flush would skip {rows} row(s) in {len(skipped)} partition group(s) "
-                f"whose {field!r} names no object prefix; refusing to publish"
             )
         if grouping is not target:
             groups = [(values, part.cast(target)) for values, part in groups]
