@@ -1605,7 +1605,7 @@ def _flush(
                     sink,
                     recovery.scope,
                     ranges,
-                    planned_copies,
+                    key_plan,
                     attempt.commit_key or commit_key,
                 ):
                     recovery.mark_unproven(attempt)

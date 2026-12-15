@@ -5262,10 +5262,13 @@ class TestStagedRecoveryLive:
             assert _record_count(client, cfg) == 2
             assert len(_snapshots(client, cfg)) == 2
             scope = ctrl.scope
-            planned = [PublishedCopy(topic, 0, 0, "copy-a")]
-            staged_key = sink.commit_key(scope, ((topic, 0, 0, 0),), planned_copies=planned)
+            deliveries = [(topic, 0, 0, "copy-a")]
+            staged_plan = self._staged_plan_for(table, deliveries, scope.generation)
+            planned = tuple(entry.projection for entry in staged_plan)
+            staged_key = sink.commit_key(scope, ((topic, 0, 0, 0),), planned_copies=staged_plan)
             assert staged_key is not None and staged_key != ordinary_key
-            assert not sink.commit_key_matches(scope, ((topic, 0, 0, 0),), planned, ordinary_key)
+            assert not sink.commit_key_matches(scope, ((topic, 0, 0, 0),), staged_plan, ordinary_key)
+            assert sink.commit_key(scope, ((topic, 0, 0, 0),), planned_copies=planned) is None
         finally:
             ctrl.close()
             inner.close()
