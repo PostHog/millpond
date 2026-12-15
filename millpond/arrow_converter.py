@@ -662,7 +662,7 @@ def _decode_value(raw: bytes, limit: int | None = None) -> bytes:
 
 
 class DuplicateJSONKeyError(ValueError):
-    """A JSON object repeats a top-level key."""
+    """A JSON object repeats a key."""
 
 
 _JSON_WHITESPACE = b" \t\r\n"

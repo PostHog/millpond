@@ -13,7 +13,7 @@ import hashlib
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -213,59 +213,6 @@ def _normalize_inserted_at(value: object) -> tuple[bool, datetime | None]:
         return False, None
 
 
-def _iter_list_children(items: list) -> Iterator[tuple[str, object]]:
-    for child in items:
-        yield "value", child
-
-
-def _iter_dict_children(items: dict, keys: list[str]) -> Iterator[tuple[str, object]]:
-    for key in keys:
-        yield "key", key
-        yield "value", items[key]
-
-
-def _canonical_source_payload(value: object) -> str:
-    """Incremental type-tagged digest used to compare copies before lossy conversion."""
-    digest = hashlib.sha256()
-    stack: list[Iterator[tuple[str, object]]] = [iter([("value", value)])]
-    while stack:
-        try:
-            kind, item = next(stack[-1])
-        except StopIteration:
-            stack.pop()
-            continue
-        if kind == "key":
-            if not isinstance(item, str):
-                raise TypeError("source payload object keys must be strings")
-            encoded = item.encode("utf-8")
-            digest.update(b"k" + len(encoded).to_bytes(8, "big") + encoded)
-        elif item is None:
-            digest.update(b"n")
-        elif type(item) is bool:
-            digest.update(b"b1" if item else b"b0")
-        elif type(item) is int:
-            encoded = str(item).encode("ascii")
-            digest.update(b"i" + len(encoded).to_bytes(8, "big") + encoded)
-        elif type(item) is float:
-            encoded = item.hex().encode("ascii")
-            digest.update(b"f" + len(encoded).to_bytes(8, "big") + encoded)
-        elif isinstance(item, str):
-            encoded = item.encode("utf-8")
-            digest.update(b"s" + len(encoded).to_bytes(8, "big") + encoded)
-        elif isinstance(item, list):
-            digest.update(b"l" + len(item).to_bytes(8, "big"))
-            stack.append(_iter_list_children(item))
-        elif isinstance(item, dict):
-            if not all(isinstance(key, str) for key in item):
-                raise TypeError("source payload object keys must be strings")
-            keys = sorted(item)
-            digest.update(b"d" + len(keys).to_bytes(8, "big"))
-            stack.append(_iter_dict_children(item, keys))
-        else:
-            raise TypeError(f"unsupported source payload value type: {type(item).__name__}")
-    return digest.hexdigest()
-
-
 def _canonical_json_number(token: bytes) -> bytes:
     try:
         number = Decimal(token.decode("ascii"))
@@ -288,10 +235,12 @@ def _canonical_raw_source_payload(raw: bytes) -> str:
     """Hash raw JSON bytes while preserving exact numeric tokens.
 
     Object keys are sorted and strings are decoded so equivalent reordered
-    payloads compare equal. Numbers are canonicalized from their exact decimal
-    token rather than the parsed binary64 value, so distinct large values that
-    round to the same float remain distinguishable. Arrays are scanned twice
-    without materializing elements, keeping wide-array memory bounded.
+    payloads compare equal. Repeated object keys at any depth are rejected
+    instead of collapsing to one ambiguous value. Numbers are canonicalized
+    from their exact decimal token rather than the parsed binary64 value, so
+    distinct large values that round to the same float remain distinguishable.
+    Arrays are scanned twice without materializing elements, keeping
+    wide-array memory bounded.
     """
     digest = hashlib.sha256()
 
@@ -332,6 +281,8 @@ def _canonical_raw_source_payload(raw: bytes) -> str:
                     raise ValueError("expected JSON colon")
                 value_start = skip_ws(index + 1)
                 value_end = arrow_converter._skip_json_value(raw, value_start)
+                if key in entries:
+                    raise arrow_converter.DuplicateJSONKeyError("duplicate nested JSON key")
                 entries[key] = value_start
                 index = skip_ws(value_end)
                 if index >= len(raw):
@@ -504,6 +455,9 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
             continue
         try:
             payload = _canonical_raw_source_payload(raw_json)
+        except arrow_converter.DuplicateJSONKeyError:
+            rejections.append(REASON_DUPLICATE_JSON_KEY)
+            continue
         except Exception:
             rejections.append(REASON_UNSUPPORTED_PAYLOAD)
             continue
