@@ -3382,7 +3382,7 @@ class TestMainFlushRecoveryPath:
             patch("millpond.main.time"),
             patch("millpond.main.server"),
             patch("millpond.main.metrics"),
-            pytest.raises(Refused),
+            pytest.raises(Refused) as excinfo,
         ):
             _flush(
                 sink,
@@ -3403,6 +3403,10 @@ class TestMainFlushRecoveryPath:
         kafka.commit.assert_not_called()
         pending = ledger.pending_flushes(scope)
         assert len(pending) == 1 and pending[0].state == "uncertain"
+        from millpond.main import _final_flush_decision, _is_permanent_write_failure
+
+        assert _is_permanent_write_failure(excinfo.value)
+        assert _final_flush_decision(1, excinfo.value, started=True) == "skip"
         ctrl.close()
 
     def test_flush_credits_committed_receipt_after_ambiguous_send_then_refusal(self, tmp_path):
