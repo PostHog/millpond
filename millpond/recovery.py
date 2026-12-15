@@ -79,6 +79,7 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 _COMMIT_NAMESPACE = uuid.UUID("7b0f6f3e-4c4a-5a25-9d2f-1a8f3c6b9e21")
+_SQLITE_INT64_MAX = (1 << 63) - 1
 _VALID_OUTCOMES = frozenset({"committed", "already_handled", "outside_selection", "excluded", "rejected"})
 
 
@@ -153,7 +154,7 @@ class OffsetRange:
     def __post_init__(self) -> None:
         if self.partition < 0:
             raise ValueError(f"partition must be non-negative, got {self.partition}")
-        if self.first < 0 or self.last < self.first:
+        if self.first < 0 or self.last < self.first or self.last >= _SQLITE_INT64_MAX:
             raise ValueError(f"invalid offset range {self.first}-{self.last}")
 
     def to_wire(self) -> list[Any]:
@@ -1113,6 +1114,8 @@ class RecoveryLedger:
     ) -> None:
         if offset < 0:
             raise ValueError("offset must be non-negative")
+        if offset >= _SQLITE_INT64_MAX:
+            raise ValueError("offset exceeds SQLite int64 range")
         if copies is None:
             copies = (f"{topic}:{partition}:{offset}",)
         copy_tuple = tuple(sorted({str(c) for c in copies if str(c)}))
@@ -1194,7 +1197,7 @@ class RecoveryLedger:
         last: int,
         now: float,
     ) -> None:
-        if first < 0 or last < first:
+        if first < 0 or last < first or last >= _SQLITE_INT64_MAX:
             raise ValueError(f"invalid sparse offset range {first}-{last}")
         conflict = conn.execute(
             """
@@ -1282,7 +1285,7 @@ class RecoveryLedger:
         start_offset: int,
         next_position: int,
     ) -> None:
-        if start_offset < 0 or next_position < start_offset:
+        if start_offset < 0 or next_position < start_offset or next_position > _SQLITE_INT64_MAX:
             raise ValueError("invalid consumer positions")
         now = self._now()
         with self._tx() as conn:
@@ -1450,6 +1453,10 @@ class RecoveryLedger:
             raise ValueError(f"outcome {outcome!r} requires a stable copy identity")
         if outcome in {"rejected", "already_handled"} and not reason:
             raise ValueError(f"outcome {outcome!r} requires a reason")
+        if offset < 0:
+            raise ValueError("offset must be non-negative")
+        if offset > _SQLITE_INT64_MAX:
+            raise ValueError("offset exceeds SQLite int64 range")
         now = self._now()
         with self._tx() as conn:
             self._require_owner(conn, token)
@@ -1467,7 +1474,8 @@ class RecoveryLedger:
                 if not self._committed_copy_exists(conn, token.scope.key, topic, partition, reason, copy_id):
                     raise ValueError(
                         f"already-handled outcome for {topic}:{partition}:{offset} requires evidence "
-                        "naming a committed publication of the same stable copy identity"
+                        "naming a committed publication of the same stable copy identity with a "
+                        "canonical non-negative SQLite int64 offset"
                     )
             self._upsert_outcome(
                 conn,
@@ -1586,11 +1594,10 @@ class RecoveryLedger:
         offset_text, sep, referenced_copy = rest.partition(":")
         if not sep or not referenced_copy:
             return None
-        try:
-            referenced_offset = int(offset_text)
-        except ValueError:
+        if not offset_text.isascii() or not offset_text.isdigit() or len(offset_text) > 19:
             return None
-        if referenced_offset < 0:
+        referenced_offset = int(offset_text)
+        if str(referenced_offset) != offset_text or referenced_offset > _SQLITE_INT64_MAX:
             return None
         return referenced_offset, referenced_copy
 

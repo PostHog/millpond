@@ -413,6 +413,29 @@ class TestCheckpointRecovery:
             )
         ledger.close()
 
+    def test_committed_copy_reason_rejects_noncanonical_and_out_of_range_offsets(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        ledger.record_delivery(token, "events", 0, 90, ["dup-copy"])
+        _mark_committed(ledger, token, "events", 0, 90, "dup-copy")
+        ledger.record_sparse_range(token, "events", 0, first_offset=92, last_offset=149, source_confirmed=True)
+        ledger.record_delivery(token, "events", 0, 200, ["dup-copy"])
+        for bad_reason in (
+            "committed-copy:events:0:090:dup-copy",
+            "committed-copy:events:0:+90:dup-copy",
+            "committed-copy:events:0:-90:dup-copy",
+            "committed-copy:events:0:9223372036854775808:dup-copy",
+            f"committed-copy:events:0:{'9' * 5000}:dup-copy",
+        ):
+            with pytest.raises(ValueError, match="same stable copy identity"):
+                ledger.record_already_handled(token, "events", 0, 200, "dup-copy", reason=bad_reason)
+        assert (
+            ledger._conn.execute("SELECT count(*) FROM outcomes WHERE outcome = 'already_handled'").fetchone()[0] == 0
+        )
+        with pytest.raises(ValueError, match="SQLite int64"):
+            ledger.record_delivery(token, "events", 0, 2**63)
+        ledger.close()
+
     def test_deterministic_copy_proofs_use_compact_ranges(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
         scope = _scope()
