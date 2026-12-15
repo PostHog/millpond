@@ -769,6 +769,36 @@ class StagedSink:
             else 0.0
         )
         self._generation: str | None = None
+        self._last_write_copy_ids: tuple[str, ...] = ()
+
+    @staticmethod
+    def row_copy_ids(batch: pa.Table | StagedConversion) -> tuple[str, ...]:
+        """Return the immutable copy ID for each staged row before stripping it."""
+        if isinstance(batch, StagedConversion):
+            counts = batch.rejection_counts()
+            if counts:
+                summary = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
+                raise StagingConversionHeld(
+                    f"holding flush of {len(batch.rejections)} message(s): {sum(counts.values())} rejected ({summary})"
+                )
+            batch = batch.table
+            if batch is None:
+                return ()
+        elif not isinstance(batch, pa.Table):
+            raise TypeError("StagedSink.row_copy_ids requires a staged Arrow table or StagedConversion")
+        _validate_table(batch)
+        if batch.num_rows == 0:
+            return ()
+        values = batch.column(COPY_ID_COLUMN).to_pylist()
+        for value in values:
+            if not valid_receipt_id(value):
+                raise ValueError("staged row has an invalid copy_id")
+        return tuple(values)
+
+    @property
+    def last_write_copy_ids(self) -> tuple[str, ...]:
+        """Copy IDs of the last batch that reached receipt join and publication."""
+        return self._last_write_copy_ids
 
     def _accept_generation(self, generation: object) -> str:
         if not valid_receipt_id(generation):
@@ -792,6 +822,7 @@ class StagedSink:
         return self._accept_generation(getter())
 
     def write(self, batch: pa.Table | StagedConversion, **write_kwargs) -> int:
+        self._last_write_copy_ids = ()
         if isinstance(batch, StagedConversion):
             counts = batch.rejection_counts()
             if counts:
@@ -847,6 +878,7 @@ class StagedSink:
         joined = _materialize_receipt_join(batch, plan)
         if joined.ready is None:
             return 0
+        self._last_write_copy_ids = tuple(joined.ready.column(COPY_ID_COLUMN).to_pylist())
         drop = [name for name in _PRIVATE_COLUMNS if name in joined.ready.column_names]
         published = joined.ready.drop_columns(drop)
         return self._sink.write(published, **write_kwargs)

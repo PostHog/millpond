@@ -573,7 +573,7 @@ class _RecordingSink:
         self.closed = True
 
 
-def _run_staged_main(monkeypatch, polls, *, shutdown_on_call, flush_size):
+def _run_staged_main(monkeypatch, polls, *, shutdown_on_call, flush_size, receipt_lookup=None):
     handlers = {}
 
     def capture_signal(sig, handler):
@@ -584,7 +584,7 @@ def _run_staged_main(monkeypatch, polls, *, shutdown_on_call, flush_size):
 
     kafka = _StagedKafka(polls, shutdown_on_call, trigger_shutdown)
     inner = _RecordingSink()
-    sink = staged.StagedSink(inner, receipt_lookup=lambda keys: ())
+    sink = staged.StagedSink(inner, receipt_lookup=receipt_lookup or (lambda keys: ()))
     cfg = MagicMock()
     for key, value in {
         "clock_receipts_dsn": "postgresql://readonly",
@@ -829,6 +829,69 @@ class TestStagedMainWiring:
         assert inner.writes == []
         assert "Flush held (reason=staging_conversion)" in caplog.text
         assert "Final flush held" in caplog.text
+
+    def test_staged_pending_deliveries_carry_exact_copy_ids(self):
+        from millpond.main import _staged_pending_deliveries
+
+        conversion = staged.convert(
+            [
+                b'{"team_id":7,"source_id":"s1","copy_id":"c1","event":"e"}',
+                b'{"team_id":7,"source_id":"s2","copy_id":"c2","event":"f"}',
+            ]
+        )
+        assert conversion.table is not None
+
+        assert _staged_pending_deliveries(
+            conversion.table,
+            [("events_json", 0, 10), ("events_json", 0, 11)],
+        ) == (
+            ("events_json", 0, 10, ("c1",)),
+            ("events_json", 0, 11, ("c2",)),
+        )
+
+    def test_main_passes_staged_copy_ids_to_flush(self, monkeypatch):
+        from datetime import UTC, datetime
+
+        poll = [
+            _StagedMessage(
+                "events_json",
+                0,
+                10,
+                b'{"uuid":"a","event":"e","team_id":7,"source_id":"s1","copy_id":"c1"}',
+            )
+        ]
+        captured = []
+        original_flush = main_module._flush
+
+        def capturing_flush(*args, **kwargs):
+            captured.append({**kwargs, "pending_deliveries": list(kwargs.get("pending_deliveries") or ())})
+            return original_flush(*args, **kwargs)
+
+        def lookup(keys):
+            return [
+                staged.Receipt(
+                    int(key.team_id),
+                    key.target_generation,
+                    key.source_id,
+                    key.copy_id,
+                    datetime(2026, 3, 1, tzinfo=UTC),
+                    1,
+                )
+                for key in keys
+            ]
+
+        monkeypatch.setattr(main_module, "_flush", capturing_flush)
+        kafka, inner = _run_staged_main(
+            monkeypatch,
+            [poll, []],
+            shutdown_on_call=2,
+            flush_size=1,
+            receipt_lookup=lookup,
+        )
+
+        assert captured[0]["pending_deliveries"] == [("events_json", 0, 10, ("c1",))]
+        assert kafka.commits
+        assert len(inner.writes) == 1
 
     def test_main_clean_poll_then_fully_rejected_poll_skips_final_flush(self, monkeypatch, caplog):
         poll1 = [

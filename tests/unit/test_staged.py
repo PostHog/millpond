@@ -1277,6 +1277,29 @@ class TestStagedSink:
         assert lookup_calls == []
         assert inner.writes == []
 
+    def test_staged_sink_exposes_row_copy_ids_before_stripping_private_columns(self):
+        inner = _FakeSink()
+
+        def lookup(keys):
+            return [
+                Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, CLOCK_A, 1) for key in keys
+            ]
+
+        sink = StagedSink(inner, receipt_lookup=lookup)
+        conversion = staged.convert(
+            [
+                _message(source_id="s1", copy_id="c1"),
+                _message(source_id="s2", copy_id="c2"),
+            ]
+        )
+        assert conversion.table is not None
+
+        assert StagedSink.row_copy_ids(conversion) == ("c1", "c2")
+        assert StagedSink.row_copy_ids(conversion.table) == ("c1", "c2")
+        assert sink.write(conversion.table) == 2
+        assert sink.last_write_copy_ids == ("c1", "c2")
+        assert COPY_ID_COLUMN not in inner.writes[0][0].column_names
+
     def test_staged_sink_forwards_recovery_write_kwargs_and_delegates_flags(self):
         inner = _FakeSink()
         inner.last_write_was_pre_submit = lambda: False
