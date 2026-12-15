@@ -445,6 +445,46 @@ class TestReceiptJoin:
         assert result.ready.column(INSERTED_AT_COLUMN).to_pylist() == [CLOCK_A, None, CLOCK_B]
         assert result.ready.column(SOURCE_INSERTED_AT_VERSION_COLUMN).to_pylist() == [1, 1, 1]
 
+    def test_blocked_rows_keep_source_digest_for_conflict_on_retry(self):
+        conversion = staged.convert(
+            [
+                _message(source_id="s1", copy_id="c1", event=1),
+                _message(source_id="s1", copy_id="c1", event="1"),
+            ]
+        )
+        assert conversion.table is not None
+        missing = join_receipts(conversion.table, [], target_generation="events-v1")
+        assert missing.ready is None
+        assert missing.blocked is not None
+        assert staged.SOURCE_PAYLOAD_COLUMN in missing.blocked.column_names
+
+        retried = join_receipts(
+            missing.blocked,
+            [_receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)],
+            target_generation="events-v1",
+        )
+
+        assert retried.ready is None
+        assert retried.blocked is not None
+        assert retried.reasons == (staged.REASON_CONFLICTING_DUPLICATES,) * 2
+
+    def test_all_ready_join_reuses_input_columns(self):
+        conversion = staged.convert([_message(source_id="s1", copy_id="c1")])
+        assert conversion.table is not None
+
+        result = join_receipts(
+            conversion.table,
+            [_receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)],
+            target_generation="events-v1",
+        )
+
+        assert result.ready is not None
+        assert staged.SOURCE_PAYLOAD_COLUMN not in result.ready.column_names
+        assert (
+            result.ready.column("uuid").chunk(0).buffers()[1].address
+            == conversion.table.column("uuid").chunk(0).buffers()[1].address
+        )
+
     def test_missing_evidence_blocks_and_explicit_null_is_valid(self):
         cases = {
             "no-receipt": [],
@@ -935,6 +975,9 @@ class TestStagedSink:
             sink.write(consolidated, kafka_offsets=(("events", 0, 0, 2),), trigger="size")
 
         assert "unsupported_payload=1" in str(held.value)
+        wrapped = staged.StagedConversion(table=consolidated)
+        with pytest.raises(staged.StagingConversionHeld, match="unsupported_payload=1"):
+            sink.write(wrapped, kafka_offsets=(("events", 0, 0, 2),), trigger="size")
         assert inner.writes == []
 
     def test_copies_colliding_after_conversion_hold_across_batches(self):

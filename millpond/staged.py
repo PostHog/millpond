@@ -508,15 +508,17 @@ def join_receipts(
                 ready_keys.pop(index)
                 blocked_reason[index] = REASON_CONFLICTING_DUPLICATES
 
-    if payload_index >= 0:
-        table = table.drop_columns([SOURCE_PAYLOAD_COLUMN])
-
     ready_indices = sorted(ready_clock)
     blocked_indices = sorted(blocked_reason)
 
     ready: pa.Table | None = None
     if ready_indices:
-        ready = table.take(ready_indices)
+        if len(ready_indices) == table.num_rows and ready_indices == list(range(table.num_rows)):
+            ready = table
+        else:
+            ready = table.take(ready_indices)
+        if SOURCE_PAYLOAD_COLUMN in ready.column_names:
+            ready = ready.drop_columns([SOURCE_PAYLOAD_COLUMN])
         ready = ready.append_column(
             pa.field(INSERTED_AT_COLUMN, INSERTED_AT_TYPE, nullable=True),
             pa.array([ready_clock[i] for i in ready_indices], type=INSERTED_AT_TYPE),
@@ -619,15 +621,13 @@ class StagedSink:
             batch = batch.table
             if batch is None:
                 return 0
-        elif isinstance(batch, pa.Table):
-            summary = _rejection_summary_from_table(batch)
-            if summary is not None:
-                raise StagingConversionHeld(
-                    f"holding flush of {batch.num_rows} converted row(s): "
-                    f"staged conversion rejected messages ({summary})"
-                )
-        else:
+        elif not isinstance(batch, pa.Table):
             raise TypeError("StagedSink.write requires a staged Arrow table or StagedConversion")
+        summary = _rejection_summary_from_table(batch)
+        if summary is not None:
+            raise StagingConversionHeld(
+                f"holding flush of {batch.num_rows} converted row(s): staged conversion rejected messages ({summary})"
+            )
         _validate_table(batch)
         if batch.num_rows == 0:
             return 0
