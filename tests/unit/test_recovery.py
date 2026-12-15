@@ -1777,21 +1777,21 @@ class TestPublishedCopyCredit:
         new_key = derive_commit_key(scope, ranges, planned_copies=[c2])
         new = ledger.begin_flush(token, ranges, commit_key=new_key, planned_copies=[c2], exact=True)
         assert new.flush_id != old.flush_id
-        with pytest.raises(ValueError, match="already aborted"):
+        with pytest.raises(ValueError, match="unknown flush attempt"):
             ledger.mark_submitted(token, old)
-        state, key = ledger._conn.execute(
-            "SELECT state, commit_key FROM flushes WHERE flush_id = ?", (old.flush_id,)
-        ).fetchone()
-        assert (state, key) == ("aborted", old_key)
+        assert (
+            ledger._conn.execute("SELECT count(*) FROM flushes WHERE flush_id = ?", (old.flush_id,)).fetchone()[0] == 0
+        )
         state, key = ledger._conn.execute(
             "SELECT state, commit_key FROM flushes WHERE flush_id = ?", (new.flush_id,)
         ).fetchone()
         assert (state, key) == ("preparing", new_key)
         ledger.mark_submitted(token, new)
-        with pytest.raises(ValueError, match="already aborted"):
+        with pytest.raises(ValueError, match="unknown flush attempt"):
             ledger.mark_submitted(token, old)
-        ledger.mark_aborted(token, old, verified_not_committed=True)
-        with pytest.raises(ValueError, match="already aborted"):
+        with pytest.raises(ValueError, match="unknown flush attempt"):
+            ledger.mark_aborted(token, old, verified_not_committed=True)
+        with pytest.raises(ValueError, match="unknown flush attempt"):
             ledger.mark_unproven(token, old)
         state, key = ledger._conn.execute(
             "SELECT state, commit_key FROM flushes WHERE flush_id = ?", (new.flush_id,)
@@ -1812,13 +1812,28 @@ class TestPublishedCopyCredit:
         new = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=[copy], exact=True)
         assert new.flush_id != old.flush_id
         ledger.mark_submitted(token, new)
-        ledger.mark_aborted(token, old, verified_not_committed=True)
+        with pytest.raises(ValueError, match="unknown flush attempt"):
+            ledger.mark_aborted(token, old, verified_not_committed=True)
         state, stored_key = ledger._conn.execute(
             "SELECT state, commit_key FROM flushes WHERE flush_id = ?", (new.flush_id,)
         ).fetchone()
         assert (state, stored_key) == ("uncertain", key)
         ledger.mark_committed(token, new, published_copies=[copy])
         assert ledger.is_committed(scope, "events", 0, 10)
+        ledger.close()
+
+    def test_repeated_aborted_reopen_bounds_retained_attempt_rows(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(scope, "w1")
+        copy = _copy("events", 0, 10, "c1")
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        ranges = [("events", 0, 10, 10)]
+        key = derive_commit_key(scope, ranges, planned_copies=[copy])
+        for _ in range(5):
+            attempt = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=[copy], exact=True)
+            ledger.mark_aborted(token, attempt)
+        assert ledger._conn.execute("SELECT count(*) FROM flushes").fetchone()[0] == 1
         ledger.close()
 
     def test_record_delivery_cannot_add_new_copy_inside_uncertain_flush_range(self, tmp_path):

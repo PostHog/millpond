@@ -2390,17 +2390,45 @@ def main():
 
             Fetches at most one message so liveness advances and any message
             returned is retained in the staged buffer until its own flush.
+            Recovery position tracking and sparse evidence follow the same
+            rules as a normal poll so a service fetch cannot create a false
+            gap for a later poll.
             """
             service_msgs = kafka.consume(num_messages=1, timeout=0.0)
             server.health.record_poll()
+            sparse_spans: list[tuple[str, int, int, int]] = []
             for msg in service_msgs:
-                if msg.error():
+                error = msg.error()
+                if error:
+                    if _is_partition_eof(error):
+                        if recovery is not None:
+                            if _recovery_partition_eof(
+                                recovery,
+                                msg,
+                                expected_offsets,
+                                sparse_spans=sparse_spans,
+                            ):
+                                sparse_progress.add((msg.topic(), msg.partition()))
+                        continue
                     metrics.errors_total.labels(type="kafka").inc()
-                    log.warning("Kafka error: %s", msg.error())
+                    log.warning("Kafka error: %s", error)
+                    if recovery is not None:
+                        raise recovery_mod.UnsupportedRecoveryTransformError(
+                            f"Kafka position error in recovery mode for {msg.topic()} [{msg.partition()}]: {error}"
+                        )
                     continue
                 metrics.records_consumed_total.labels(partition=str(msg.partition())).inc()
+                if recovery is not None:
+                    if _recovery_message_position(recovery, msg, expected_offsets, sparse_spans=sparse_spans):
+                        sparse_progress.add((msg.topic(), msg.partition()))
                 if msg.value() is not None:
                     staged_buffer.add(msg.value(), msg.topic(), msg.partition(), msg.offset())
+                elif recovery is not None:
+                    sparse_spans.append((msg.topic(), msg.partition(), msg.offset(), msg.offset()))
+                    sparse_progress.add((msg.topic(), msg.partition()))
+            if recovery is not None and sparse_spans:
+                _verify_recovery_stream_identity(recovery, lag_admin, [span[0] for span in sparse_spans])
+                recovery.record_sparse_ranges(sparse_spans, source_confirmed=True)
 
         hold = _FlushHold()
 

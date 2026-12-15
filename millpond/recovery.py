@@ -1241,7 +1241,12 @@ class RecoveryLedger:
                     )
                 # An aborted attempt can be retried under the current owner.
                 # A fresh flush ID keeps late callbacks from the aborted
-                # attempt from resolving the replacement attempt.
+                # attempt from resolving the replacement attempt, and removing
+                # superseded aborted rows bounds storage during repeated holds.
+                conn.execute(
+                    "DELETE FROM flushes WHERE scope_key = ? AND flush_key = ? AND state = 'aborted'",
+                    (token.scope.key, flush_key),
+                )
             unproven = self._unproven_overlap(conn, token.scope.key, normalized)
             if unproven is not None:
                 raise UnsupportedRecoveryTransformError(

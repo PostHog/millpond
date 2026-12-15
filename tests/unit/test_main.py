@@ -1378,6 +1378,67 @@ class TestStagedMainWiring:
         assert committed == [[(0, 2)], [(0, 4)], [(0, 5)]]
         assert kafka.service_calls >= 1
 
+    def test_main_service_fetch_tracks_recovery_position_before_later_poll(self, monkeypatch):
+        from datetime import UTC, datetime
+
+        monkeypatch.setattr(main_module.staged, "MAX_STAGED_PROJECTED_CELLS", 12)
+
+        class _ServicingKafka(_StagedKafka):
+            def __init__(self, polls, shutdown_on_call, shutdown, service_message):
+                super().__init__(polls, shutdown_on_call, shutdown)
+                self.service_messages = [service_message]
+                self.service_calls = 0
+
+            def consume(self, num_messages, timeout):
+                if num_messages == 1 and timeout == 0.0:
+                    self.service_calls += 1
+                    return [self.service_messages.pop(0)] if self.service_messages else []
+                return super().consume(num_messages, timeout)
+
+        def message(offset):
+            return _StagedMessage(
+                "events_json",
+                0,
+                offset,
+                (
+                    f'{{"uuid":"u{offset}","event":"e{offset}","team_id":7,'
+                    f'"source_id":"s{offset}","copy_id":"c{offset}"}}'
+                ).encode(),
+            )
+
+        poll = [message(offset) for offset in range(4)]
+        serviced = message(4)
+        poll_after = [message(5)]
+
+        def lookup(keys):
+            return [
+                staged.Receipt(
+                    int(key.team_id),
+                    key.target_generation,
+                    key.source_id,
+                    key.copy_id,
+                    datetime(2026, 3, 1, tzinfo=UTC),
+                    1,
+                )
+                for key in keys
+            ]
+
+        kafka, inner = _run_staged_main(
+            monkeypatch,
+            [],
+            shutdown_on_call=3,
+            flush_size=10**9,
+            receipt_lookup=lookup,
+            kafka_factory=lambda shutdown: _ServicingKafka([poll, poll_after], 3, shutdown, serviced),
+            inner_sink=_RecordingSink(),
+        )
+
+        assert kafka.service_calls >= 1
+        events = [event for batch, _ in inner.writes for event in batch.column("event").to_pylist()]
+        assert sorted(events) == [f"e{offset}" for offset in range(6)]
+        committed = [[(tp.partition, tp.offset) for tp in offsets] for offsets, _asynchronous in kafka.commits]
+        assert committed[-1] == [(0, 6)]
+
     def test_held_flush_resumes_after_deferred_deliveries_and_consumes_newer_records(self, monkeypatch):
         from datetime import UTC, datetime
 
