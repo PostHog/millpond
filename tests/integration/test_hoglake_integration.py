@@ -42,8 +42,8 @@ from pyhoglake import (
 )
 from pyhoglake.types import columns_to_arrow_schema
 
-from millpond import staged
 from millpond import main as main_module
+from millpond import staged
 from millpond.hoglake import (
     HoglakeSink,
     HoglakeSinkError,
