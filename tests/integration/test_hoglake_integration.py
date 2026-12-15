@@ -2990,10 +2990,12 @@ class TestRecoveryLedgerLive:
         try:
             ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
             assert ctrl.scope is None
+            ctrl.record_fetch_positions(topic, 0, start_offset=0, next_position=7)
             for offset in range(5):
                 ctrl.record_sparse_range(topic, 0, first_offset=offset, last_offset=offset, source_confirmed=True)
             bootstrap_key = sink.recovery_bootstrap_key()
             assert ctrl.ledger.bootstrap_sparse_ranges(bootstrap_key) == [(topic, 0, 0, 4)]
+            assert ctrl.ledger.bootstrap_fetch_positions(bootstrap_key) == [(topic, 0, 0, 7)]
             assert ctrl._buffered == []
             ctrl.close()
 
@@ -3020,12 +3022,70 @@ class TestRecoveryLedgerLive:
                 )
                 assert ctrl2.checkpoint(topic, 0).committed_offset == 7
                 assert ctrl2.ledger.bootstrap_sparse_ranges(bootstrap_key) == []
+                assert ctrl2.ledger.bootstrap_fetch_positions(bootstrap_key) == []
                 assert _record_count(client, cfg) == 1
                 ctrl2.close()
             finally:
                 replacement.close()
         finally:
             sink.close()
+
+    def test_cold_start_crash_after_table_creation_does_not_skip_record_zero(self, hog_stack, client, tmp_path):
+        from millpond.recovery import RecoveryController
+
+        cfg = _fresh()
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        batch = _batch(1)
+        sink = HoglakeSink(cfg)
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            assert ctrl.scope is None
+            ctrl.record_fetch_positions(topic, 0, start_offset=0, next_position=2)
+            ctrl.record_sparse_range(topic, 0, first_offset=1, last_offset=1, source_confirmed=True)
+            bootstrap_key = sink.recovery_bootstrap_key()
+            assert ctrl.ledger.bootstrap_fetch_positions(bootstrap_key) == [(topic, 0, 0, 2)]
+            assert ctrl.ledger.bootstrap_sparse_ranges(bootstrap_key) == [(topic, 0, 1, 1)]
+            # Crash after the table exists but before the controller binds.
+            sink.prepare_scope(batch.schema)
+            ctrl.close()
+        finally:
+            sink.close()
+
+        restarted = HoglakeSink(cfg)
+        try:
+            ctrl2 = RecoveryController.open(state, restarted, "w2", reconcile_wait_s=0)
+            assert ctrl2.scope is not None
+            checkpoint = ctrl2.checkpoint(topic, 0)
+            assert checkpoint is not None
+            assert checkpoint.start_offset == 0
+            assert checkpoint.committed_offset == 0
+            assert checkpoint.next_position == 2
+            assert ctrl2.ledger.bootstrap_fetch_positions(bootstrap_key) == []
+            assert ctrl2.ledger.bootstrap_sparse_ranges(bootstrap_key) == []
+            assert ctrl2.advance_checkpoint(topic, 0) == 0
+            assert not ctrl2.is_committed(topic, 0, 0)
+            assert _record_count(client, cfg) == 0
+
+            kafka = MagicMock()
+            _flush(
+                restarted,
+                cfg,
+                kafka,
+                batch,
+                batch.nbytes,
+                1,
+                {(topic, 0): (0, 0)},
+                1.0,
+                "size",
+                recovery=ctrl2,
+                pending_deliveries=[(topic, 0, 0)],
+            )
+            assert ctrl2.checkpoint(topic, 0).committed_offset == 2
+            assert _record_count(client, cfg) == 1
+            ctrl2.close()
+        finally:
+            restarted.close()
 
     def test_flush_after_success_aborts_on_reserved_column_refusal(self, hog_stack, client, tmp_path):
         from millpond.recovery import RecoveryController

@@ -567,6 +567,14 @@ class RecoveryLedger:
                     last_offset INTEGER NOT NULL,
                     PRIMARY KEY (bootstrap_key, topic, partition_id, first_offset, last_offset)
                 );
+                CREATE TABLE IF NOT EXISTS bootstrap_fetch_positions (
+                    bootstrap_key TEXT NOT NULL,
+                    topic TEXT NOT NULL,
+                    partition_id INTEGER NOT NULL,
+                    start_offset INTEGER NOT NULL,
+                    next_position INTEGER NOT NULL,
+                    PRIMARY KEY (bootstrap_key, topic, partition_id)
+                );
                 """
         )
         # Rows written before preparation and uncertain submission were
@@ -1474,8 +1482,114 @@ class RecoveryLedger:
         ).fetchall()
         return [(str(r[0]), int(r[1]), int(r[2]), int(r[3])) for r in rows]
 
+    def record_bootstrap_fetch_positions(
+        self,
+        bootstrap_key: str,
+        topic: str,
+        partition: int,
+        *,
+        start_offset: int,
+        next_position: int,
+    ) -> None:
+        """Persist broker-validated consumer positions before a scope exists."""
+        if start_offset < 0 or next_position < start_offset or next_position > _SQLITE_INT64_MAX:
+            raise ValueError("invalid consumer positions")
+        key = str(bootstrap_key)
+        if not key:
+            raise ValueError("bootstrap fetch positions require a destination bootstrap key")
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO bootstrap_fetch_positions
+                    (bootstrap_key, topic, partition_id, start_offset, next_position)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(bootstrap_key, topic, partition_id) DO UPDATE SET
+                    start_offset = MIN(bootstrap_fetch_positions.start_offset, excluded.start_offset),
+                    next_position = MAX(bootstrap_fetch_positions.next_position, excluded.next_position)
+                """,
+                (key, str(topic), int(partition), int(start_offset), int(next_position)),
+            )
+
+    def bootstrap_fetch_positions(self, bootstrap_key: str) -> list[tuple[str, int, int, int]]:
+        rows = self._conn.execute(
+            """
+            SELECT topic, partition_id, start_offset, next_position
+            FROM bootstrap_fetch_positions
+            WHERE bootstrap_key = ?
+            ORDER BY topic, partition_id
+            """,
+            (str(bootstrap_key),),
+        ).fetchall()
+        return [(str(r[0]), int(r[1]), int(r[2]), int(r[3])) for r in rows]
+
+    def consume_bootstrap_fetch_positions(self, token: OwnershipToken, bootstrap_key: str) -> int:
+        """Initialize validated checkpoints before migrating bootstrap sparse evidence."""
+        key = str(bootstrap_key)
+        now = self._now()
+        with self._tx() as conn:
+            self._require_owner(conn, token)
+            rows = conn.execute(
+                """
+                SELECT topic, partition_id, start_offset, next_position
+                FROM bootstrap_fetch_positions
+                WHERE bootstrap_key = ?
+                ORDER BY topic, partition_id
+                """,
+                (key,),
+            ).fetchall()
+            if not rows:
+                return 0
+            for topic, partition, start_offset, next_position in rows:
+                existing = conn.execute(
+                    """
+                    SELECT 1 FROM checkpoints
+                    WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                    """,
+                    (token.scope.key, str(topic), int(partition)),
+                ).fetchone()
+                if existing is None:
+                    conn.execute(
+                        """
+                        INSERT INTO checkpoints
+                            (scope_key, topic, partition_id, start_offset, next_position,
+                             committed_offset, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            token.scope.key,
+                            str(topic),
+                            int(partition),
+                            int(start_offset),
+                            int(next_position),
+                            int(start_offset),
+                            now,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE checkpoints
+                        SET start_offset = MIN(COALESCE(start_offset, ?), ?),
+                            next_position = MAX(COALESCE(next_position, ?), ?),
+                            updated_at = ?
+                        WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                        """,
+                        (
+                            int(start_offset),
+                            int(start_offset),
+                            int(next_position),
+                            int(next_position),
+                            now,
+                            token.scope.key,
+                            str(topic),
+                            int(partition),
+                        ),
+                    )
+            conn.execute("DELETE FROM bootstrap_fetch_positions WHERE bootstrap_key = ?", (key,))
+            return len(rows)
+
     def consume_bootstrap_sparse(self, token: OwnershipToken, bootstrap_key: str) -> int:
-        """Atomically attach persisted bootstrap sparse evidence to a bound scope."""
+        """Attach persisted bootstrap sparse evidence only to validated partitions."""
         key = str(bootstrap_key)
         now = self._now()
         with self._tx() as conn:
@@ -1491,10 +1605,29 @@ class RecoveryLedger:
             ).fetchall()
             if not rows:
                 return 0
+            migrated = []
             for topic, partition, first, last in rows:
+                checkpoint = conn.execute(
+                    """
+                    SELECT 1 FROM checkpoints
+                    WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                    """,
+                    (token.scope.key, str(topic), int(partition)),
+                ).fetchone()
+                if checkpoint is None:
+                    continue
                 self._record_sparse_range_row(conn, token, str(topic), int(partition), int(first), int(last), now)
-            conn.execute("DELETE FROM bootstrap_sparse_ranges WHERE bootstrap_key = ?", (key,))
-            return len(rows)
+                migrated.append((str(topic), int(partition), int(first), int(last)))
+            for topic, partition, first, last in migrated:
+                conn.execute(
+                    """
+                    DELETE FROM bootstrap_sparse_ranges
+                    WHERE bootstrap_key = ? AND topic = ? AND partition_id = ?
+                      AND first_offset = ? AND last_offset = ?
+                    """,
+                    (key, topic, partition, first, last),
+                )
+            return len(migrated)
 
     def record_sparse(
         self,
@@ -2346,6 +2479,7 @@ class RecoveryController:
             action()
         bootstrap_key = self._bootstrap_key()
         if bootstrap_key is not None:
+            self.ledger.consume_bootstrap_fetch_positions(token, bootstrap_key)
             self.ledger.consume_bootstrap_sparse(token, bootstrap_key)
 
     def ensure_bound(self, sink: Any, batch_schema: Any = None) -> DestinationScope:
@@ -2570,6 +2704,16 @@ class RecoveryController:
         next_position: int,
     ) -> None:
         if self.token is None:
+            bootstrap_key = self._bootstrap_key()
+            if bootstrap_key is not None:
+                self.ledger.record_bootstrap_fetch_positions(
+                    bootstrap_key,
+                    topic,
+                    partition,
+                    start_offset=start_offset,
+                    next_position=next_position,
+                )
+                return
             self._buffered.append(
                 lambda: self.record_fetch_positions(
                     topic, partition, start_offset=start_offset, next_position=next_position
@@ -2579,6 +2723,15 @@ class RecoveryController:
         self.ledger.record_fetch_positions(
             self.token, topic, partition, start_offset=start_offset, next_position=next_position
         )
+
+    def consume_bootstrap_sparse(self) -> int:
+        """Attach deferred bootstrap sparse ranges once a validated checkpoint exists."""
+        if self.token is None:
+            return 0
+        bootstrap_key = self._bootstrap_key()
+        if bootstrap_key is None:
+            return 0
+        return self.ledger.consume_bootstrap_sparse(self.token, bootstrap_key)
 
     def initialize_checkpoint(self, topic: str, partition: int, *, start_offset: int) -> None:
         token = self._require_bound()

@@ -944,18 +944,30 @@ class _FlushHold:
         self._reason = reason
         self._until = now + self._recheck_s
 
-    def release(self, kafka, offsets: dict[tuple[str, int], tuple[int, int]], now: float) -> None:
+    def release(
+        self,
+        kafka,
+        offsets: dict[tuple[str, int], tuple[int, int]],
+        now: float,
+        *,
+        recovery_positions: dict[tuple[str, int], int] | None = None,
+    ) -> None:
         """The held flush was accepted (its offsets are committed): resume.
 
         `offsets` is the flush's own (topic, partition) -> (first, last)
-        map, read BEFORE the loop clears it."""
+        map, read BEFORE the loop clears it. In recovery mode,
+        `recovery_positions` carries the broker-validated next-fetch
+        position, which may be past tombstones not represented in
+        `offsets`."""
         if self._until is None:
             return
         if self._paused:
             kafka.resume(self._paused)
             for tp in self._paused:
                 key = (tp.topic, tp.partition)
-                if key in offsets:
+                if recovery_positions is not None and key in recovery_positions:
+                    target = recovery_positions[key]
+                elif key in offsets:
                     target = offsets[key][1] + 1
                 elif key in self._positions:
                     target = self._positions[key]
@@ -1422,7 +1434,7 @@ def _flush(
                 recovery.mark_submitted(_attempt)
 
             write_kwargs["on_commit_submit"] = mark_submitted
-    uncertain_submission = False
+    uncertain_submission = bool(attempt is not None and attempt.state == recovery_mod.STATE_UNCERTAIN)
 
     def note_write_failure(_exc):
         nonlocal uncertain_submission
@@ -1881,6 +1893,9 @@ def main():
         log.info("Kafka consumer created, partitions assigned")
         if recovery is not None:
             expected_offsets = _seed_recovery_checkpoints(recovery, kafka, cfg, lag_admin)
+            consume_bootstrap = getattr(recovery, "consume_bootstrap_sparse", None)
+            if callable(consume_bootstrap):
+                consume_bootstrap()
         backpressure.init(cfg.consume_batch_size)
 
         # Include-values source: what the filter reads each batch. In
@@ -1969,7 +1984,12 @@ def main():
                 else:
                     if table is not None and len(table) > 0:
                         append_staged(table, converted_deliveries)
-                    hold.release(kafka, offsets, now)
+                    hold.release(
+                        kafka,
+                        offsets,
+                        now,
+                        recovery_positions=expected_offsets if recovery is not None else None,
+                    )
 
             if msgs:
                 values = []
@@ -2114,7 +2134,12 @@ def main():
                         _update_lag_metrics(kafka, lag_admin, _held_lag_positions(offsets), cfg.auto_offset_reset)
                         last_lag_sample = now
                     continue
-                hold.release(kafka, offsets, time.monotonic())
+                hold.release(
+                    kafka,
+                    offsets,
+                    time.monotonic(),
+                    recovery_positions=expected_offsets if recovery is not None else None,
+                )
 
                 # Sample lag metrics periodically, not on every flush
                 now = time.monotonic()

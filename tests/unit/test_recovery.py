@@ -1706,6 +1706,43 @@ class TestMainFlushRecoveryPath:
         kafka.commit.assert_not_called()
         ctrl.close()
 
+    def test_flush_preserves_durable_uncertainty_across_hold_retry(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope, write_error=RuntimeError("definitive refusal"), definitive_refusal=True)
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        bound_scope = ctrl.ensure_bound(sink)
+        kafka = MagicMock()
+        table = pa.table({"a": [1]})
+        ranges = (("events", 0, 10, 10),)
+        planned = [_copy("events", 0, 10)]
+        key = sink.commit_key(bound_scope, ranges, planned_copies=planned)
+        attempt = ctrl.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
+        ctrl.mark_submitted(attempt)
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+            pytest.raises(RuntimeError, match="definitive refusal"),
+        ):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                table,
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10)],
+            )
+        pending = ledger.pending_flushes(scope)
+        assert [item.flush_id for item in pending] == [attempt.flush_id]
+        assert pending[0].state == "uncertain"
+        kafka.commit.assert_not_called()
+        ctrl.close()
+
     def test_flush_aborts_pending_attempt_on_pre_submit_failure(self, tmp_path):
         from millpond.sink import FlushHeld
 
@@ -2036,11 +2073,13 @@ class TestBootstrapSparseEvidence:
         state = tmp_path / "state.db"
         sink = _FakeSink(None)
         ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+        ctrl.record_fetch_positions("events", 0, start_offset=0, next_position=101)
         for offset in range(100):
             ctrl.record_sparse_range("events", 0, first_offset=offset, last_offset=offset, source_confirmed=True)
         assert ctrl.token is None
         assert ctrl._buffered == []
         assert ctrl.ledger.bootstrap_sparse_ranges("fake-bootstrap") == [("events", 0, 0, 99)]
+        assert ctrl.ledger.bootstrap_fetch_positions("fake-bootstrap") == [("events", 0, 0, 101)]
         ctrl.close()
 
         sink2 = _FakeSink(None)
@@ -2050,9 +2089,61 @@ class TestBootstrapSparseEvidence:
         sink2.scope = _scope()
         scope = ctrl2.ensure_bound(sink2)
         assert ctrl2.ledger.bootstrap_sparse_ranges("fake-bootstrap") == []
-        assert ctrl2.ledger.checkpoint(scope, "events", 0).committed_offset == 0
+        assert ctrl2.ledger.bootstrap_fetch_positions("fake-bootstrap") == []
+        checkpoint = ctrl2.ledger.checkpoint(scope, "events", 0)
+        assert checkpoint is not None
+        assert checkpoint.start_offset == 0
+        assert checkpoint.committed_offset == 0
+        assert checkpoint.next_position == 101
         assert ctrl2.advance_checkpoint("events", 0) == 101
         ctrl2.close()
+
+    def test_cold_start_crash_after_table_creation_does_not_skip_record_zero(self, tmp_path):
+        state = tmp_path / "state.db"
+        first = _FakeSink(None)
+        ctrl = RecoveryController.open(state, first, "w1", reconcile_wait_s=0)
+        ctrl.record_fetch_positions("events", 0, start_offset=0, next_position=2)
+        ctrl.record_sparse_range("events", 0, first_offset=1, last_offset=1, source_confirmed=True)
+        assert ctrl.ledger.bootstrap_fetch_positions("fake-bootstrap") == [("events", 0, 0, 2)]
+        assert ctrl.ledger.bootstrap_sparse_ranges("fake-bootstrap") == [("events", 0, 1, 1)]
+        # Crash after the table exists but before any unbound in-memory state binds.
+        ctrl.close()
+
+        restarted_sink = _FakeSink(_scope())
+        restarted = RecoveryController.open(state, restarted_sink, "w2", reconcile_wait_s=0)
+        scope = restarted.scope
+        assert scope is not None
+        checkpoint = restarted.checkpoint("events", 0)
+        assert checkpoint is not None
+        assert checkpoint.start_offset == 0
+        assert checkpoint.committed_offset == 0
+        assert checkpoint.next_position == 2
+        assert restarted.ledger.bootstrap_sparse_ranges("fake-bootstrap") == []
+        assert restarted.ledger.bootstrap_fetch_positions("fake-bootstrap") == []
+        assert restarted.advance_checkpoint("events", 0) == 0
+        assert not restarted.is_committed("events", 0, 0)
+        restarted.close()
+
+    def test_sparse_migration_defers_until_validated_start_exists(self, tmp_path):
+        state = tmp_path / "state.db"
+        first = _FakeSink(None)
+        ctrl = RecoveryController.open(state, first, "w1", reconcile_wait_s=0)
+        ctrl.record_sparse_range("events", 0, first_offset=1, last_offset=1, source_confirmed=True)
+        ctrl.close()
+
+        sink = _FakeSink(_scope())
+        restarted = RecoveryController.open(state, sink, "w2", reconcile_wait_s=0)
+        assert restarted.checkpoint("events", 0) is None
+        assert restarted.ledger.bootstrap_sparse_ranges("fake-bootstrap") == [("events", 0, 1, 1)]
+        restarted.record_fetch_positions("events", 0, start_offset=0, next_position=2)
+        assert restarted.consume_bootstrap_sparse() == 1
+        checkpoint = restarted.checkpoint("events", 0)
+        assert checkpoint is not None
+        assert checkpoint.start_offset == 0
+        assert checkpoint.committed_offset == 0
+        assert restarted.ledger.bootstrap_sparse_ranges("fake-bootstrap") == []
+        assert restarted.advance_checkpoint("events", 0) == 0
+        restarted.close()
 
     def test_batched_sparse_ranges_use_one_transaction(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
