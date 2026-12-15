@@ -2735,9 +2735,9 @@ class TestMainFlushRecoveryPath:
                 pending_deliveries=[("events", 0, 10), ("events", 0, 12)],
             )
         assert ctrl.checkpoint("events", 0).committed_offset == 13
-        # The interval touching the checkpoint boundary survives; the closed
-        # proof behind the sparse gap is pruned while the checkpoint still
-        # blocks overlap through coverage.
+        # The latest closed interval below the checkpoint boundary survives;
+        # older closed proofs are pruned while checkpoint coverage still
+        # blocks overlap.
         assert ledger.committed_intervals(scope, "events", 0) == [(12, 12)]
         assert not ledger.is_committed(scope, "events", 0, 10)
         assert ledger.is_committed(scope, "events", 0, 12)

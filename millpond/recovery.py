@@ -2562,8 +2562,8 @@ class RecoveryLedger:
         """Drop per-offset rows already covered by the checkpoint.
 
         Committed intervals that end before the checkpoint boundary are
-        closed and dropped; the single interval touching the boundary is
-        retained so a future contiguous commit can still merge with it.
+        closed; retain only the latest closed interval below the boundary
+        so sparse partitions stay bounded while keeping one recent proof.
         Deterministic copy proofs are recorded as compact ranges, and
         non-expired exclusion rows stay until their replay expiry.
         Deterministic and per-copy proofs below the checkpoint are dropped
@@ -2574,8 +2574,14 @@ class RecoveryLedger:
             """
             DELETE FROM committed_intervals
             WHERE scope_key = ? AND topic = ? AND partition_id = ? AND last_offset < ?
+              AND rowid NOT IN (
+                  SELECT rowid FROM committed_intervals
+                  WHERE scope_key = ? AND topic = ? AND partition_id = ? AND last_offset < ?
+                  ORDER BY last_offset DESC, first_offset DESC
+                  LIMIT 1
+              )
             """,
-            (scope_key, topic, partition, committed_offset - 1),
+            (scope_key, topic, partition, committed_offset, scope_key, topic, partition, committed_offset),
         )
         keep_sql = """
             SELECT offset_value FROM outcomes
