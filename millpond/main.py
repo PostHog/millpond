@@ -1290,10 +1290,11 @@ def _commit_sparse_progress(recovery, kafka, sparse_progress, offsets, *, verify
     if recovery is None or recovery.token is None or not sparse_progress:
         return []
     sparse_offsets = []
-    for topic, partition in sorted(sparse_progress):
-        if (topic, partition) in offsets:
-            continue
-        recovery.advance_checkpoint(topic, partition)
+    eligible = [pair for pair in sorted(sparse_progress) if pair not in offsets]
+    if not eligible:
+        return []
+    recovery.advance_checkpoints(eligible)
+    for topic, partition in eligible:
         checkpoint = recovery.checkpoint(topic, partition)
         if checkpoint is not None:
             sparse_offsets.append(TopicPartition(topic, partition, checkpoint.committed_offset))
@@ -1702,9 +1703,9 @@ def _flush(
                 "refusing to credit unproven copies"
             )
         recovery.commit_flush(attempt, published_copies=published)
+        recovery.advance_checkpoints(sorted(offsets))
         tp_offsets = []
         for topic, partition in sorted(offsets):
-            recovery.advance_checkpoint(topic, partition)
             checkpoint = recovery.checkpoint(topic, partition)
             last = offsets[(topic, partition)][1]
             if checkpoint is None or checkpoint.committed_offset < last + 1:
@@ -1925,9 +1926,11 @@ def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> dict[tu
                 f"recovery seed: committed() returned no result for {tp.topic} [{tp.partition}]; "
                 "cannot verify its starting position"
             )
-    for tp in assigned:
-        if recovery.checkpoint(tp.topic, tp.partition) is not None:
-            recovery.advance_checkpoint(tp.topic, tp.partition)
+    checkpointed = [
+        (tp.topic, tp.partition) for tp in assigned if recovery.checkpoint(tp.topic, tp.partition) is not None
+    ]
+    if checkpointed:
+        recovery.advance_checkpoints(checkpointed)
     ledger_offsets = recovery.checkpoint_offsets()
     to_commit = []
     to_seek = []
