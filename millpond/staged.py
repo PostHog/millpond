@@ -49,6 +49,8 @@ MAX_CANONICAL_NUMBER_BYTES = 64 * 1024
 MAX_SCAN_FAILURE_PARSE_BYTES = 64 * 1024
 MAX_STAGED_PROJECTED_FIELDS = 10_000
 MAX_STAGED_PROJECTED_CELLS = 2_000_000
+MAX_STAGED_DECODED_BYTES = 64 * 1024 * 1024
+MAX_STAGED_JSON_ALLOCATIONS = 1_000_000
 INSERTED_AT_COLUMN = "inserted_at"
 SOURCE_INSERTED_AT_VERSION_COLUMN = "_source_inserted_at_version"
 SINK_INSERTED_AT_COLUMN = "_inserted_at"
@@ -261,7 +263,7 @@ def _canonical_json_number(token: bytes) -> bytes:
     return f"{prefix}{''.join(str(digit) for digit in digits)}e{exponent}".encode("ascii")
 
 
-def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> tuple[str, bytes | None]:
+def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> tuple[str, bytes | None, int, int, int]:
     """Hash raw JSON bytes once while optionally capturing one top-level value."""
     digest = hashlib.sha256()
     captured: bytes | None = None
@@ -392,7 +394,7 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
         return index + 1
 
     scan_into(0, digest, top_level=True)
-    return digest.hexdigest(), captured
+    return digest.hexdigest(), captured, container_count, total_object_members, scalar_array_elements
 
 
 def _canonical_raw_source_payload(raw: bytes) -> str:
@@ -612,14 +614,20 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
     accepted_indices: list[int] = []
     rejections: list[str | None] = []
     raw_uuid_tokens: list[bytes | None] = []
+    decoded_bytes = 0
+    json_allocations = 0
     for raw in messages:
         raw_json = arrow_converter.decode_message_raw(raw)
         if raw_json is None:
             rejections.append(REASON_JSON_PARSE)
             continue
         scan_failed = False
+        allocations = 0
         try:
-            payload, raw_uuid_token = _scan_raw_source_payload(raw_json, capture_key=EVENT_UUID_COLUMN)
+            payload, raw_uuid_token, containers, object_members, scalar_elements = _scan_raw_source_payload(
+                raw_json, capture_key=EVENT_UUID_COLUMN
+            )
+            allocations = containers + object_members + scalar_elements
         except arrow_converter.DuplicateJSONKeyError:
             rejections.append(REASON_DUPLICATE_JSON_KEY)
             continue
@@ -636,6 +644,12 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
             scan_failed = True
             payload = ""
             raw_uuid_token = None
+        if not scan_failed and (
+            decoded_bytes + len(raw_json) > MAX_STAGED_DECODED_BYTES
+            or json_allocations + allocations > MAX_STAGED_JSON_ALLOCATIONS
+        ):
+            rejections.append(REASON_UNSUPPORTED_PAYLOAD)
+            continue
         parsed = arrow_converter.parse_message_raw(raw_json)
         if parsed is None:
             rejections.append(REASON_JSON_PARSE)
@@ -647,6 +661,8 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
         if reason is not None:
             rejections.append(reason)
             continue
+        decoded_bytes += len(raw_json)
+        json_allocations += allocations
         accepted_indices.append(len(rejections))
         records.append(parsed)
         payloads.append(payload)
@@ -1139,6 +1155,23 @@ class StagedSink:
             return self._accept_generation(generation)
         raise StagingGenerationHeld("destination sink did not report a table generation")
 
+    def _getter_only_generation(self) -> bool:
+        return (
+            callable(getattr(self._sink, "staged_generation", None))
+            and not callable(getattr(self._sink, "prepare_pinned_generation", None))
+            and not callable(getattr(self._sink, "prepare_staged_generation", None))
+        )
+
+    def _require_pinned_write_support(self) -> None:
+        try:
+            parameters = inspect.signature(self._sink.write).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if "expected_table_uuid" not in parameters:
+            raise StagingGenerationHeld(
+                "destination sink reports its generation dynamically but cannot pin publication to expected_table_uuid"
+            )
+
     def write(self, batch: pa.Table | StagedConversion, **write_kwargs) -> int:
         if isinstance(batch, StagedConversion):
             counts = batch.rejection_counts()
@@ -1166,6 +1199,9 @@ class StagedSink:
                 required[EVENT_UUID_COLUMN] = batch.schema.field(EVENT_UUID_COLUMN).type
             self._sink.require_columns(required)
         generation = self._resolve_generation(batch)
+        getter_only = self._getter_only_generation()
+        if getter_only:
+            self._require_pinned_write_support()
         row_keys = _row_keys(batch, generation)
         keys = _unique_receipt_keys(row_keys)
         plan = _plan_receipt_join(
@@ -1186,6 +1222,13 @@ class StagedSink:
             return 0
         drop = [name for name in _PRIVATE_COLUMNS if name in joined.ready.column_names]
         published = joined.ready.drop_columns(drop)
+        if getter_only:
+            live_generation = getattr(self._sink, "staged_generation")()
+            if live_generation != generation:
+                raise StagingGenerationHeld(
+                    f"destination table generation changed from {generation} to {live_generation!r}; "
+                    "refusing staged publication"
+                )
         staged_key_fn = getattr(self._sink, "staged_commit_key", None)
         if callable(staged_key_fn):
             identities = []
@@ -1201,6 +1244,7 @@ class StagedSink:
                 staged_key = staged_key_fn(generation, kafka_offsets, tuple(identities))
             if staged_key is not None:
                 write_kwargs["commit_key"] = staged_key
+        if callable(staged_key_fn) or getter_only:
             write_kwargs["expected_table_uuid"] = generation
         try:
             return self._sink.write(published, **write_kwargs)
