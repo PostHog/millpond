@@ -1295,6 +1295,9 @@ class TestStagedSink:
         assert inner.replayed == [offsets]
         assert lookup_calls == []
         assert inner.writes == []
+        assert sink.last_write_was_replay() is True
+        assert sink.last_write_was_pre_submit() is True
+        assert sink.last_write_was_definitive_refusal() is False
 
     def test_staged_sink_exposes_row_copy_ids_before_stripping_private_columns(self):
         inner = _FakeSink()
@@ -1345,6 +1348,59 @@ class TestStagedSink:
         assert sink.last_write_was_definitive_refusal() is True
         assert sink.last_write_was_replay() is True
 
+    def test_staged_sink_pre_submit_hold_does_not_inherit_stale_inner_flags(self):
+        inner = _FakeSink()
+        inner.last_write_was_pre_submit = lambda: False
+        inner.last_write_was_definitive_refusal = lambda: True
+        inner.last_write_was_replay = lambda: True
+        receipts = [_receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)]
+        sink = StagedSink(inner, receipt_lookup=lambda keys: receipts)
+        conversion = staged.convert([_message(source_id="s1", copy_id="c1")])
+        assert conversion.table is not None
+
+        assert sink.write(conversion.table) == 1
+        assert sink.last_write_was_pre_submit() is False
+        assert sink.last_write_was_definitive_refusal() is True
+        assert sink.last_write_was_replay() is True
+
+        receipts.clear()
+        with pytest.raises(StagingEvidenceHeld):
+            sink.write(conversion.table)
+
+        assert sink.last_write_was_pre_submit() is True
+        assert sink.last_write_was_definitive_refusal() is False
+        assert sink.last_write_was_replay() is False
+
+    def test_staged_sink_prepare_scope_strips_private_columns(self):
+        class _Scope:
+            def __init__(self, generation):
+                self.generation = generation
+
+        class _ScopeSink(_FakeSink):
+            def __init__(self):
+                super().__init__()
+                self.scope_schemas = []
+
+            def prepare_scope(self, schema):
+                self.scope_schemas.append(schema)
+                return _Scope(self.generation)
+
+        inner = _ScopeSink()
+        sink = StagedSink(inner, receipt_lookup=lambda keys: ())
+        conversion = staged.convert([_message(source_id="s1", copy_id="c1")])
+        assert conversion.table is not None
+
+        scope = sink.prepare_scope(conversion.table.schema)
+
+        assert scope.generation == inner.generation
+        prepared = inner.scope_schemas[0]
+        assert "inserted_at" in prepared.names
+        assert "_source_inserted_at_version" in prepared.names
+        assert SOURCE_ID_COLUMN not in prepared.names
+        assert COPY_ID_COLUMN not in prepared.names
+        assert staged.SOURCE_PAYLOAD_COLUMN not in prepared.names
+        assert staged.REJECTIONS_COLUMN not in prepared.names
+
     def test_staged_sink_delegates_sink_protocol_and_hooks(self):
         inner = _FakeSink()
         sink = StagedSink(inner, receipt_lookup=lambda keys: ())
@@ -1355,3 +1411,6 @@ class TestStagedSink:
         assert inner.reset_count == 1
         assert inner.closed is True
         assert sink.is_retryable(RuntimeError("x")) is False
+        assert sink.last_write_was_pre_submit() is True
+        assert sink.last_write_was_definitive_refusal() is False
+        assert sink.last_write_was_replay() is False

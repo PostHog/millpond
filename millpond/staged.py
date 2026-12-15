@@ -866,6 +866,8 @@ class StagedSink:
         )
         self._generation: str | None = None
         self._last_write_copy_ids: tuple[str, ...] = ()
+        self._inner_write_attempted = False
+        self._last_write_replayed = False
 
     @staticmethod
     def row_copy_ids(batch: pa.Table | StagedConversion) -> tuple[str, ...]:
@@ -896,6 +898,21 @@ class StagedSink:
         """Copy IDs of the last batch that reached receipt join and publication."""
         return self._last_write_copy_ids
 
+    def last_write_was_pre_submit(self) -> bool:
+        if not self._inner_write_attempted:
+            return True
+        return getattr(self._sink, "last_write_was_pre_submit", lambda: True)()
+
+    def last_write_was_definitive_refusal(self) -> bool:
+        if not self._inner_write_attempted:
+            return False
+        return getattr(self._sink, "last_write_was_definitive_refusal", lambda: False)()
+
+    def last_write_was_replay(self) -> bool:
+        if not self._inner_write_attempted:
+            return self._last_write_replayed
+        return getattr(self._sink, "last_write_was_replay", lambda: False)()
+
     def _accept_generation(self, generation: object) -> str:
         if not valid_receipt_id(generation):
             raise StagingGenerationHeld("destination sink did not return a valid table generation")
@@ -919,6 +936,8 @@ class StagedSink:
 
     def write(self, batch: pa.Table | StagedConversion, **write_kwargs) -> int:
         self._last_write_copy_ids = ()
+        self._inner_write_attempted = False
+        self._last_write_replayed = False
         if isinstance(batch, StagedConversion):
             counts = batch.rejection_counts()
             if counts:
@@ -949,6 +968,7 @@ class StagedSink:
         if reconcile is not None and kafka_offsets:
             replayed = reconcile(kafka_offsets)
             if replayed is not None:
+                self._last_write_replayed = True
                 return replayed
         generation = self._bind_generation(_published_schema(batch.schema))
         row_keys = _row_keys(batch, generation)
@@ -977,7 +997,19 @@ class StagedSink:
         self._last_write_copy_ids = tuple(joined.ready.column(COPY_ID_COLUMN).to_pylist())
         drop = [name for name in _PRIVATE_COLUMNS if name in joined.ready.column_names]
         published = joined.ready.drop_columns(drop)
+        self._inner_write_attempted = True
         return self._sink.write(published, **write_kwargs)
+
+    def prepare_scope(self, batch_schema: pa.Schema):
+        inner = getattr(self._sink, "prepare_scope", None)
+        if inner is None:
+            raise AttributeError("wrapped sink does not expose prepare_scope")
+        schema = _published_schema(batch_schema) if SOURCE_ID_COLUMN in batch_schema.names else batch_schema
+        scope = inner(schema)
+        generation = getattr(scope, "generation", None)
+        if generation is not None:
+            self._accept_generation(generation)
+        return scope
 
     def write_flush_deadline(self) -> tuple[float, float] | None:
         inner = getattr(self._sink, "write_flush_deadline", None)
