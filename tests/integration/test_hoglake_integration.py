@@ -5214,7 +5214,7 @@ class TestStagedRecoveryLive:
             fresh_inner.close()
 
     def test_staged_recovery_rejects_ordinary_publication_receipt(self, hog_stack, client, tmp_path):
-        from millpond.recovery import PublishedCopy, RecoveryController
+        from millpond.recovery import RecoveryController
 
         cfg = _fresh(sort_by=None)
         topic = cfg.topic
