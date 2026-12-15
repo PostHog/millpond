@@ -79,7 +79,7 @@ import random
 import threading
 import time
 import uuid
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -1877,6 +1877,7 @@ class HoglakeSink:
         # path for a column an operator never applied.
         self._held_schema: dict[str, str | None] = {}
         self._required_columns: frozenset[str] = frozenset()
+        self._required_column_types: dict[str, pa.DataType] = {}
         self._live_columns: dict[str, Column] = {}
         # The last `TableInfo` read for the destination — the columns AND
         # the specs the flush path builds against. Held here rather than
@@ -1976,9 +1977,14 @@ class HoglakeSink:
 
     # -- Sink protocol -----------------------------------------------------
 
-    def require_columns(self, columns: Iterable[str]) -> None:
-        """Declare batch columns that alignment must never drop."""
-        self._required_columns = frozenset(columns)
+    def require_columns(self, columns: Iterable[str] | Mapping[str, pa.DataType]) -> None:
+        """Declare batch columns that alignment must never drop or retype."""
+        if isinstance(columns, Mapping):
+            self._required_column_types = dict(columns)
+            self._required_columns = frozenset(columns)
+        else:
+            self._required_columns = frozenset(columns)
+            self._required_column_types = {}
 
     def write(
         self,
@@ -2027,11 +2033,7 @@ class HoglakeSink:
         arrow_bytes = batch.nbytes
         had_columns = batch.num_columns > 0
         batch = _drop_unwritable_columns(batch)
-        missing_required = sorted(name for name in self._required_columns if name not in batch.schema.names)
-        if missing_required:
-            raise HoglakeSinkError(
-                f"required column(s) {missing_required!r} missing or unwritable in batch; refusing to publish"
-            )
+        self._check_required_schema(batch.schema)
         if had_columns and batch.num_columns == 0:
             # Every field was unwritable (poison producer). These records
             # ARE lost; skip the flush rather than crash-looping the
@@ -2689,6 +2691,7 @@ class HoglakeSink:
         """
         info = self._table_info(table)
         target = columns_to_arrow_schema(info.columns, variant="json")
+        self._check_required_schema(target)
         report = VariantReport()
         # Null-fill against THESE columns, not the ones the caller
         # aligned to. `_evolve_and_align` filled against the schema it
@@ -2701,11 +2704,13 @@ class HoglakeSink:
         # before crashing the pod. Fill first, select second: the select
         # can then only ever narrow.
         batch = self._null_fill_missing(batch)
+        self._check_required_schema(batch.schema)
         # Cast to the strict schema in two steps when the object-prefix
         # column is NOT NULL: see `_grouping_schema`. The groups pyhoglake
         # receives carry `target` exactly, either way.
         grouping = _grouping_schema(target, info)
         aligned = batch.select(list(target.names)).cast(grouping)
+        self._check_required_schema(aligned.schema)
         groups, skipped = _skip_unplaceable_groups(_partition_groups(aligned, info), info)
         if grouping is not target:
             groups = [(values, part.cast(target)) for values, part in groups]
@@ -4603,18 +4608,41 @@ class HoglakeSink:
                 # would call transient.
                 batch = batch.set_column(index, pa.field(name, column.type, nullable=True), column)
 
-        missing_required = sorted(name for name in self._required_columns if name not in batch.schema.names)
-        if missing_required:
-            raise self._required_columns_held(missing_required)
+        self._check_required_schema(batch.schema)
         return self._null_fill_missing(batch)
+
+    def _check_required_schema(self, schema: pa.Schema) -> None:
+        missing = sorted(name for name in self._required_columns if name not in schema.names)
+        if missing:
+            raise self._required_columns_held(missing)
+        for name, expected in self._required_column_types.items():
+            actual = schema.field(name).type
+            if actual != expected:
+                raise self._required_columns_type_held(name, actual, expected)
 
     def _required_columns_held(self, missing: list[str]) -> RequiredColumnsRefusedError:
         self._held_schema.update({name: None for name in missing})
         cfg = self._cfg
         where = f"{cfg.hoglake_catalog}.{cfg.hoglake_namespace}.{cfg.hoglake_table}"
         return RequiredColumnsRefusedError(
-            f"required column(s) {', '.join(missing)} would be dropped from hoglake table {where}; "
+            f"required column(s) {', '.join(missing)} missing or would be dropped from hoglake table {where}; "
             "refusing to publish without them"
+        )
+
+    def _required_columns_type_held(
+        self, name: str, actual: pa.DataType, expected: pa.DataType
+    ) -> RequiredColumnsRefusedError:
+        try:
+            expected_coltype, _params = arrow_type_to_coltype(expected)
+        except UnsupportedTypeError:
+            expected_coltype = None
+        if expected_coltype is not None:
+            self._held_schema.update({name: expected_coltype})
+        cfg = self._cfg
+        where = f"{cfg.hoglake_catalog}.{cfg.hoglake_namespace}.{cfg.hoglake_table}"
+        return RequiredColumnsRefusedError(
+            f"required column {name!r} would be written as {actual} instead of {expected} on hoglake table {where}; "
+            "refusing to publish"
         )
 
     def _rewrite_column(self, batch: pa.Table, name: str, live_type: str, want: str) -> pa.Table:

@@ -14,8 +14,10 @@ from millpond.sink import FlushHeld
 from millpond.staged import (
     COPY_ID_COLUMN,
     INSERTED_AT_COLUMN,
+    INSERTED_AT_TYPE,
     SOURCE_ID_COLUMN,
     SOURCE_INSERTED_AT_VERSION_COLUMN,
+    SOURCE_INSERTED_AT_VERSION_TYPE,
     Receipt,
     ReceiptKey,
     StagedSink,
@@ -63,7 +65,7 @@ class _FakeSink:
         self.is_retryable = lambda exc: False
 
     def require_columns(self, columns):
-        self.required_columns = frozenset(columns)
+        self.required_columns = dict(columns) if isinstance(columns, dict) else frozenset(columns)
 
     def write(self, batch, **kwargs):
         self.writes.append((batch, kwargs))
@@ -208,6 +210,20 @@ class TestStagedConversion:
         result = staged.convert(messages)
 
         assert result.rejections == (staged.REASON_DUPLICATE_JSON_KEY,) * 3 + (None,)
+        assert result.table is not None
+        assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["ok"]
+
+    def test_malformed_json_variants_do_not_abort_valid_records(self):
+        messages = [
+            b'{"team_id":7,"source_id":"\\ud800","copy_id":"c"}',
+            b'{"team_id":7,"source_id":"s","copy_id":"c","x":' + b"[" * 1200 + b"0" + b"]" * 1200 + b"}",
+            b'{"team_id":7,"source_id":"s","copy_id":"c","n":' + b"1" * 5000 + b"}",
+            _message(source_id="ok", copy_id="c"),
+        ]
+
+        result = staged.convert(messages)
+
+        assert result.rejections == (staged.REASON_JSON_PARSE,) * 3 + (None,)
         assert result.table is not None
         assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["ok"]
 
@@ -732,7 +748,10 @@ class TestStagedSink:
 
         inner = _FakeSink()
         StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
-        assert inner.required_columns == frozenset({INSERTED_AT_COLUMN, SOURCE_INSERTED_AT_VERSION_COLUMN})
+        assert inner.required_columns == {
+            INSERTED_AT_COLUMN: INSERTED_AT_TYPE,
+            SOURCE_INSERTED_AT_VERSION_COLUMN: SOURCE_INSERTED_AT_VERSION_TYPE,
+        }
 
     def test_staged_sink_delegates_sink_protocol_and_hooks(self):
         inner = _FakeSink()

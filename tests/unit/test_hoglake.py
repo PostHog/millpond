@@ -7660,12 +7660,11 @@ class TestSchemaChangeRefusedOnTheMockStack:
 
 
 class TestRequiredColumns:
-    @patch("millpond.hoglake.metrics")
-    def test_required_column_add_failure_holds_instead_of_dropping(self, mock_metrics):
-        s, client, catalog, ns, table = _sink()
-        s.require_columns(("inserted_at", "_source_inserted_at_version"))
-        table.alter.side_effect = ValidationError("nope", status_code=422)
-        batch = pa.table(
+    _TYPES = {"inserted_at": pa.timestamp("us", tz="UTC"), "_source_inserted_at_version": pa.int16()}
+
+    @staticmethod
+    def _evidence_batch() -> pa.Table:
+        return pa.table(
             {
                 "uuid": ["a"],
                 "inserted_at": pa.array([datetime(2026, 1, 1, tzinfo=UTC)], type=pa.timestamp("us", tz="UTC")),
@@ -7673,8 +7672,14 @@ class TestRequiredColumns:
             }
         )
 
+    @patch("millpond.hoglake.metrics")
+    def test_required_column_add_failure_holds_instead_of_dropping(self, mock_metrics):
+        s, client, catalog, ns, table = _sink()
+        s.require_columns(self._TYPES)
+        table.alter.side_effect = ValidationError("nope", status_code=422)
+
         with pytest.raises(hoglake.RequiredColumnsRefusedError) as held:
-            s.write(batch)
+            s.write(self._evidence_batch())
 
         assert "inserted_at" in str(held.value)
         assert "would be dropped" in str(held.value)
@@ -7684,12 +7689,51 @@ class TestRequiredColumns:
 
     def test_required_column_missing_from_batch_refuses_before_prepare(self):
         s, client, catalog, ns, table = _sink()
-        s.require_columns(("inserted_at", "_source_inserted_at_version"))
+        s.require_columns(self._TYPES)
 
         with pytest.raises(hoglake.HoglakeSinkError, match="required column"):
             s.write(_batch())
 
         table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+    @patch("millpond.hoglake.metrics")
+    def test_required_evidence_column_variant_rewrite_refuses_before_prepare(self, mock_metrics):
+        columns = [
+            *_EVENTS_COLUMNS,
+            _col("inserted_at", "variant", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        s, client, catalog, ns, table = _sink(_cfg(hoglake_allow_python_variant_codec=True), columns=columns)
+        s.require_columns(self._TYPES)
+
+        with pytest.raises(hoglake.RequiredColumnsRefusedError, match="would be written as"):
+            s.write(self._evidence_batch())
+
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+    @patch("millpond.hoglake.metrics")
+    def test_alignment_retry_refreshed_schema_missing_evidence_refuses_before_upload(self, mock_metrics):
+        columns = [
+            *_EVENTS_COLUMNS,
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        s, client, catalog, ns, table = _sink(columns=columns)
+        s.require_columns(self._TYPES)
+        _set_info_sequence(
+            table,
+            [_FakeInfo(columns=tuple(columns)), _FakeInfo(columns=tuple(_EVENTS_COLUMNS))],
+        )
+        table.prepare_append_tables.side_effect = ValidationError(
+            "prepared Parquet columns differ from destination", status_code=422
+        )
+
+        with pytest.raises(hoglake.RequiredColumnsRefusedError, match="missing or would be dropped"):
+            s.write(self._evidence_batch())
+
+        assert table.prepare_append_tables.call_count == 1
         catalog.commit_prepared.assert_not_called()
 
 

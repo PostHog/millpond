@@ -666,7 +666,7 @@ class DuplicateJSONKeyError(ValueError):
     """A JSON object repeats a top-level key."""
 
 
-def _loads_unique_top_level(raw: bytes) -> object:
+def _has_duplicate_top_level_key(raw: bytes) -> bool:
     duplicate_flags: list[bool] = []
 
     def pairs_hook(pairs: list[tuple[str, object]]) -> dict:
@@ -674,10 +674,8 @@ def _loads_unique_top_level(raw: bytes) -> object:
         duplicate_flags.append(len(keys) != len(set(keys)))
         return dict(pairs)
 
-    parsed = json.loads(raw, object_pairs_hook=pairs_hook)
-    if isinstance(parsed, dict) and duplicate_flags and duplicate_flags[-1]:
-        raise DuplicateJSONKeyError("duplicate top-level JSON key")
-    return parsed
+    json.loads(raw, object_pairs_hook=pairs_hook)
+    return bool(duplicate_flags and duplicate_flags[-1])
 
 
 def decode_message(raw: bytes, *, reject_duplicate_keys: bool = False) -> dict | None:
@@ -689,7 +687,7 @@ def decode_message(raw: bytes, *, reject_duplicate_keys: bool = False) -> dict |
     need per-message outcomes (rather than just a table) use this directly and
     then `convert_records`. With ``reject_duplicate_keys`` a repeated top-level
     key raises ``DuplicateJSONKeyError`` instead of collapsing to the last
-    value.
+    value; orjson remains the strict decoder for malformed input.
     """
     try:
         raw = _decode_value(raw)
@@ -698,20 +696,19 @@ def decode_message(raw: bytes, *, reject_duplicate_keys: bool = False) -> dict |
         # reason=json_parse): the caller counts every value convert drops.
         log.warning("Skipping undecodable LZ4-framed value (%d bytes): %s", len(raw), e)
         return None
+    try:
+        parsed = orjson.loads(raw)
+    except orjson.JSONDecodeError:
+        log.warning("Skipping malformed JSON value (%d bytes)", len(raw))
+        return None
     if reject_duplicate_keys:
         try:
-            parsed = _loads_unique_top_level(raw)
-        except DuplicateJSONKeyError:
-            raise
-        except (json.JSONDecodeError, UnicodeDecodeError):
+            has_duplicate = _has_duplicate_top_level_key(raw)
+        except Exception:
             log.warning("Skipping malformed JSON value (%d bytes)", len(raw))
             return None
-    else:
-        try:
-            parsed = orjson.loads(raw)
-        except orjson.JSONDecodeError:
-            log.warning("Skipping malformed JSON value (%d bytes)", len(raw))
-            return None
+        if has_duplicate:
+            raise DuplicateJSONKeyError("duplicate top-level JSON key")
     if not isinstance(parsed, dict):
         log.warning("Skipping non-dict JSON value: %s", type(parsed).__name__)
         return None

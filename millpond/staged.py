@@ -428,7 +428,9 @@ class StagedSink:
         require_columns = getattr(sink, "require_columns", None)
         if require_columns is None:
             raise TypeError("StagedSink requires a sink that supports require_columns()")
-        require_columns((INSERTED_AT_COLUMN, SOURCE_INSERTED_AT_VERSION_COLUMN))
+        require_columns(
+            {INSERTED_AT_COLUMN: INSERTED_AT_TYPE, SOURCE_INSERTED_AT_VERSION_COLUMN: SOURCE_INSERTED_AT_VERSION_TYPE}
+        )
         self._sink = sink
         self._target_generation = target_generation
         self._receipt_lookup = receipt_lookup
