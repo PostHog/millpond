@@ -73,14 +73,16 @@ matters at 3am:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import random
 import threading
 import time
 import uuid
-from collections.abc import Generator, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 import httpx
@@ -124,6 +126,13 @@ from millpond.config import (
     variant_codec_backend,
 )
 from millpond.config import hoglake_flush_deadline as config_hoglake_flush_deadline
+from millpond.recovery import (
+    DestinationChangedError,
+    DestinationScope,
+    FencedError,
+    UnsupportedRecoveryTransformError,
+    derive_commit_key,
+)
 from millpond.sink import SAFE_IDENTIFIER, FlushHeld, check_reserved_collision
 
 log = logging.getLogger(__name__)
@@ -999,6 +1008,8 @@ def is_retryable(exc: BaseException) -> bool:
     # This sink's own refusals, first: they carry their own verdict.
     if isinstance(exc, HoglakeSinkError):
         return exc.retryable
+    if isinstance(exc, DestinationChangedError | UnsupportedRecoveryTransformError | FencedError):
+        return False
     # Retryable subclasses first — both are 409s, and the generic 4xx
     # rule below would otherwise swallow them.
     if isinstance(exc, CommitConflictError | IncarnationChangedError):
@@ -1411,6 +1422,69 @@ def _skip_unplaceable_groups(
     return kept, skipped
 
 
+def _object_prefix_exactness_problem(batch: pa.Table, info) -> str | None:
+    """Why a batch cannot place every row under ``info``'s object prefix.
+
+    The normal write path skips unplaceable partition groups and commits
+    the offsets over them.  A recovery-ledger flush must prove every
+    delivered copy was published instead, so it validates every placement
+    key before the write and fails closed on the first unplaceable one.
+    This mirrors ``_skip_unplaceable_groups`` exactly: the value is the
+    identity transform's wire string for the live column, parsed by
+    ``object_prefix.parse_value``.  It also mirrors the alignment gates
+    that could remove the field before placement (unwritable names,
+    unsupported batch types, missing columns), because any of those makes
+    every row's placement key null and would otherwise be skipped.
+    """
+    field = getattr(info, "object_prefix_field", None)
+    if field is None:
+        return None
+    column = next((c for c in (getattr(info, "columns", None) or ()) if getattr(c, "name", None) == field), None)
+    if column is None:
+        return f"object-prefix field {field!r} is not a live column; cannot prove placement"
+    if column.type not in object_prefix.MAX_VALUE:
+        return f"object-prefix field {field!r} has live type {column.type!r}, which cannot name a prefix"
+    if (
+        field.lower().startswith(_HOG_RESERVED_PREFIX)
+        or not SAFE_IDENTIFIER.match(field)
+        or len(field) > _MAX_COLUMN_NAME_LEN
+    ):
+        return f"object-prefix field {field!r} would be dropped as an unwritable column name"
+    if field not in batch.schema.names:
+        return f"object-prefix field {field!r} is missing from the batch; null-filled rows would be skipped"
+    batch_field = batch.schema.field(field)
+    try:
+        batch_type, _ = arrow_type_to_coltype(batch_field.type)
+    except UnsupportedTypeError:
+        return (
+            f"object-prefix field {field!r} has unsupported batch type {batch_field.type}; "
+            "the column would be dropped and rows skipped"
+        )
+    effective_type = _PROMOTIONS.get((column.type, batch_type), column.type)
+    if effective_type not in object_prefix.MAX_VALUE:
+        return f"object-prefix field {field!r} would have type {effective_type!r}, which cannot name a prefix"
+    target_column = replace(column, type=effective_type)
+    try:
+        target_arrow_type = column_to_arrow_field(target_column, variant="json").type
+        values = batch.column(field)
+        if values.type != target_arrow_type:
+            values = values.cast(target_arrow_type)
+        strings = transforms.transform_strings("identity", None, values, effective_type, column.type_params)
+    except Exception as exc:  # noqa: BLE001 - any refusal is a failed placement validation
+        return f"object-prefix field {field!r} cannot be aligned for placement: {exc}"
+    if strings.null_count:
+        return f"object-prefix field {field!r} contains null placement key(s); rows would be skipped"
+    try:
+        unique = pc.unique(strings)
+        bad = [raw for raw in unique.to_pylist() if object_prefix.parse_value(raw, effective_type) is None]
+    except Exception as exc:  # noqa: BLE001 - fail closed on a validation error
+        return f"object-prefix field {field!r} placement keys could not be validated: {exc}"
+    if bad:
+        shown = ", ".join(repr(value) for value in bad[:3])
+        return f"object-prefix field {field!r} has unplaceable placement key(s) {shown}; rows would be skipped"
+    return None
+
+
 def _grouping_schema(target: pa.Schema, info) -> pa.Schema:
     """`target` with the object-prefix field made nullable, when the table
     has one and the column is NOT NULL; otherwise `target` itself.
@@ -1749,7 +1823,7 @@ class HoglakeSink:
     pod shutdown.
     """
 
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, *, stream_identity: str | None = None):
         # Explicit guards rather than assert: `python -O` strips asserts
         # and would surface as a cryptic httpx/pyarrow failure instead of
         # a clear startup error. config.load() enforces these already;
@@ -1778,6 +1852,9 @@ class HoglakeSink:
                 "should have enforced this"
             )
         self._cfg = cfg
+        self._stream_identity = stream_identity
+        self._last_write_pre_submit = True
+        self._last_write_definitively_refused = False
         self._credential_source = _STATIC_KEYS if cfg.hoglake_s3_access_key is not None else _DEFAULT_CHAIN
         # ONE credential object for both clients: a ClientCredentials
         # caches its token, so sharing it means one mint per lifetime,
@@ -2178,6 +2255,10 @@ class HoglakeSink:
         *,
         kafka_offsets: tuple[tuple[str, int, int, int], ...] | None = None,
         trigger: str | None = None,
+        commit_key: str | None = None,
+        expected_table_uuid: str | None = None,
+        require_all_rows: bool = False,
+        on_commit_submit: Callable[[], None] | None = None,
     ) -> int:
         """Publish `batch` as ONE idempotent commit.
 
@@ -2202,6 +2283,9 @@ class HoglakeSink:
         this process published nothing and `records_written_total` must
         not claim otherwise.
         """
+        self._last_write_replayed = False
+        self._last_write_pre_submit = True
+        self._last_write_definitively_refused = False
         check_reserved_collision(batch.schema, RESERVED_COLUMNS, "Hoglake")
         # The batch AS HANDED IN, before the unwritable columns go and
         # before `_inserted_at` is stamped on, so a poison producer key
@@ -2221,6 +2305,10 @@ class HoglakeSink:
         batch = _drop_unwritable_columns(batch)
         self._check_required_schema(batch.schema)
         if had_columns and batch.num_columns == 0:
+            if require_all_rows:
+                raise UnsupportedRecoveryTransformError(
+                    "every column would be dropped as unwritable; recovery requires every row to be published"
+                )
             # Every field was unwritable (poison producer). These records
             # ARE lost; skip the flush rather than crash-looping the
             # partition on the same batch forever.
@@ -2231,6 +2319,10 @@ class HoglakeSink:
             metrics.records_skipped_total.labels(reason="unsafe_field_name").inc(batch.num_rows)
             return 0
         if batch.num_rows == 0:
+            if require_all_rows:
+                raise UnsupportedRecoveryTransformError(
+                    "zero-row batch has no published copies to prove; recovery refuses it"
+                )
             # The Sink contract says this never happens (main.py gates on
             # pending_records > 0) — but a commit must register at least
             # one file with at least one row, so a zero-row batch would be
@@ -2248,7 +2340,21 @@ class HoglakeSink:
             # payload's name onto a table it was not prepared for. The
             # payload carries its own `expected_table_uuid`; the commit
             # is where that gets judged.
-            return self._commit_prepared()
+            if expected_table_uuid is not None:
+                prepared_for = (self._prepared.get("appends") or [{}])[0].get("expected_table_uuid")
+                if prepared_for != expected_table_uuid:
+                    raise DestinationChangedError(
+                        f"prepared payload targets table_uuid {prepared_for}, but the recovery ledger "
+                        f"pins generation {expected_table_uuid}; refusing to replay the predecessor's key"
+                    )
+            if commit_key is not None:
+                prepared_key = self._prepared.get("idempotency_key")
+                if prepared_key != commit_key:
+                    raise HoglakeSinkError(
+                        f"prepared payload was keyed by {prepared_key!r}, but this flush requested "
+                        f"commit key {commit_key!r}; refusing to replay the predecessor's key"
+                    )
+            return self._commit_prepared(on_commit_submit=on_commit_submit)
         # Anything still held at this point belongs to a flush that never
         # resolved and never will — a different offset range, or an
         # anonymous batch, which has no identity to replay under. Its
@@ -2256,8 +2362,16 @@ class HoglakeSink:
         self._discard_prepared("superseded by a new flush", reason="superseded")
 
         batch = self._stamp_inserted_at(batch)
-        table = self._ensure_table(batch.schema)
-        key = self._flush_key(self._table_uuid, kafka_offsets)
+        if expected_table_uuid is not None:
+            table = self._ensure_pinned_table(expected_table_uuid)
+        else:
+            table = self._ensure_table(batch.schema)
+        if expected_table_uuid is not None and self._table_uuid != expected_table_uuid:
+            raise DestinationChangedError(
+                f"destination table generation changed to {self._table_uuid}, but the recovery ledger "
+                f"pins {expected_table_uuid}; refusing to prepare or commit under the predecessor's key"
+            )
+        key = commit_key or self._flush_key(self._table_uuid, kafka_offsets)
         batch = self._evolve_and_align(table, batch)
         # `_evolve_and_align` holds the flush while any change it was held
         # for is not live; past it, every one is in the table.
@@ -2270,10 +2384,21 @@ class HoglakeSink:
         # lower bound on the next, which is the right direction to err.
         prepare_started = self._monotonic()
         try:
-            payload = self._prepare_with_self_heal(table, batch, key, facts)
+            payload = self._prepare_with_self_heal(
+                table,
+                batch,
+                key,
+                facts,
+                expected_table_uuid=expected_table_uuid,
+                require_all_rows=require_all_rows,
+            )
         finally:
             self._last_prepare_s = self._monotonic() - prepare_started
         if payload is None:
+            if require_all_rows:
+                raise UnsupportedRecoveryTransformError(
+                    "prepare produced no publishable groups; recovery requires every row to be published"
+                )
             # Every group's object-prefix value was unplaceable (D3):
             # `_prepare` booked and logged the rows, nothing was uploaded,
             # and a commit must register at least one row — so there is
@@ -2286,15 +2411,31 @@ class HoglakeSink:
         # payload and must not be in `records_written_total`.
         self._prepared_offsets = identity
         self._prepared_sends = 0
-        return self._commit_prepared()
+        return self._commit_prepared(on_commit_submit=on_commit_submit)
 
-    def _prepare_with_self_heal(self, table, batch: pa.Table, key: str, facts: _FlushFacts) -> dict | None:
+    def _prepare_with_self_heal(
+        self,
+        table,
+        batch: pa.Table,
+        key: str,
+        facts: _FlushFacts,
+        *,
+        expected_table_uuid: str | None = None,
+        require_all_rows: bool = False,
+    ) -> dict | None:
         """`_prepare`, retried ONCE after an alignment refusal against a
         fresh read of the destination. Split out of `write()` so the
         whole of an attempt's local work — both prepares, when there are
         two — is timed as one for `write_flush_deadline`."""
         try:
-            return self._prepare(table, batch, key, facts)
+            return self._prepare(
+                table,
+                batch,
+                key,
+                facts,
+                expected_table_uuid=expected_table_uuid,
+                require_all_rows=require_all_rows,
+            )
         except ValidationError as e:
             # Concurrent-DDL race (found by the live integration suite):
             # another writer's add_column can land between this sink's
@@ -2318,8 +2459,20 @@ class HoglakeSink:
             # over every live file row of the table (~15M on prod-us).
             # This sink has never read one.
             self._adopt_info(table.info(totals=False))
+            if expected_table_uuid is not None and self._live_info.table_uuid != expected_table_uuid:
+                raise DestinationChangedError(
+                    f"destination table generation changed to {self._live_info.table_uuid}, but the recovery "
+                    f"ledger pins {expected_table_uuid}; refusing to prepare under the predecessor's key"
+                )
             batch = self._null_fill_missing(batch)
-            return self._prepare(table, batch, key, facts)
+            return self._prepare(
+                table,
+                batch,
+                key,
+                facts,
+                expected_table_uuid=expected_table_uuid,
+                require_all_rows=require_all_rows,
+            )
 
     def reset_caches(self) -> None:
         """Drop the resolved table/schema handles so the next attempt
@@ -2390,6 +2543,240 @@ class HoglakeSink:
         self._discard_prepared("the sink closed before its commit resolved", reason="shutdown")
         self._client.close()
         self._peek_client.close()
+
+    # -- recovery seam ------------------------------------------------------
+
+    def _resolve_existing_table(self, *, expected_table_uuid: str | None = None, reconcile: bool = True):
+        """Resolve an existing table and adopt its live shape without creating it."""
+        if self._table is not None and self._handle_needs_refresh:
+            self._refresh_handle()
+        if self._table is not None:
+            if expected_table_uuid is not None and self._table_uuid != expected_table_uuid:
+                raise DestinationChangedError(
+                    f"destination table generation changed to {self._table_uuid}, but the recovery ledger "
+                    f"pins {expected_table_uuid}; refusing metadata changes on the replacement table"
+                )
+            return self._table
+        cfg = self._cfg
+        table = _namespace_handle(self._catalog, cfg.hoglake_namespace).table(cfg.hoglake_table)
+        if expected_table_uuid is not None and table.table_uuid != expected_table_uuid:
+            raise DestinationChangedError(
+                f"destination table generation changed to {table.table_uuid}, but the recovery ledger "
+                f"pins {expected_table_uuid}; refusing metadata changes on the replacement table"
+            )
+        log.info("Hoglake table %s.%s already exists", cfg.hoglake_namespace, cfg.hoglake_table)
+        if expected_table_uuid is not None:
+            info = table.info(totals=False)
+            if info.table_uuid != expected_table_uuid:
+                raise DestinationChangedError(
+                    f"destination table generation changed to {info.table_uuid}, but the recovery ledger "
+                    f"pins {expected_table_uuid}; refusing metadata changes on the replacement table"
+                )
+            self._adopt_info(info)
+            if reconcile:
+                self._reconcile_specs(table, info)
+        else:
+            self._adopt_columns(table.columns)
+            if reconcile:
+                self._reconcile_specs(table)
+        self._table = table
+        self._table_uuid = table.table_uuid
+        return table
+
+    def _ensure_pinned_table(self, expected_table_uuid: str):
+        """Resolve and verify a pinned existing table without creating or altering a replacement."""
+        if self._table is not None and self._handle_needs_refresh:
+            self._refresh_handle()
+        if self._table is not None:
+            if self._table_uuid != expected_table_uuid:
+                raise DestinationChangedError(
+                    f"destination table generation changed to {self._table_uuid}, but the recovery ledger "
+                    f"pins {expected_table_uuid}; refusing to prepare or commit under the predecessor's key"
+                )
+            return self._table
+        try:
+            return self._resolve_existing_table(expected_table_uuid=expected_table_uuid)
+        except NotFoundError as e:
+            raise DestinationChangedError(
+                f"destination table {self._cfg.hoglake_namespace}.{self._cfg.hoglake_table} is missing, "
+                f"but the recovery ledger pins generation {expected_table_uuid}; refusing to recreate it"
+            ) from e
+
+    def destination_scope(self) -> DestinationScope | None:
+        """Resolve the live table's destination scope without creating anything."""
+        cfg = self._cfg
+        if self._table is None or self._handle_needs_refresh:
+            try:
+                self._resolve_existing_table()
+            except NotFoundError:
+                return None
+        table_uuid = self._table_uuid
+        if table_uuid is None:
+            return None
+        return DestinationScope(
+            catalog=f"hoglake:{cfg.hoglake_catalog}:{cfg.hoglake_namespace}:{cfg.hoglake_table}",
+            table_id=table_uuid,
+            generation=table_uuid,
+            stream=cfg.topic,
+            stream_identity=self._stream_identity,
+        )
+
+    def recovery_bootstrap_key(self) -> str:
+        """Stable identity for durable sparse evidence recorded before the table exists."""
+        cfg = self._cfg
+        identity = [
+            cfg.hoglake_catalog,
+            cfg.hoglake_namespace,
+            cfg.hoglake_table,
+            cfg.topic,
+            self._stream_identity,
+        ]
+        raw = json.dumps(identity, separators=(",", ":"), ensure_ascii=True)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def require_recovery_capabilities(self) -> None:
+        """Refuse recovery mode when the catalog cannot serve commit receipts."""
+        caps = tuple(getattr(getattr(self._catalog, "info", None), "capabilities", ()) or ())
+        if "idempotent-append-v1" not in caps:
+            raise HoglakeSinkError(
+                "writer recovery requires the destination catalog to advertise "
+                "idempotent-append-v1 so uncertain commits can be reconciled from durable receipts"
+            )
+
+    def resolve_recovery_scope(self, batch_schema: pa.Schema) -> DestinationScope | None:
+        """Resolve the existing table's scope for a recovery-bound writer.
+
+        Unlike ``prepare_scope`` this never creates a table: a destination
+        that vanished must surface as a changed scope so the recovery
+        controller refuses to continue under the old ownership.  It adopts
+        the live shape on a fresh sink so the recovery row-exactness check
+        works after a restart against an existing table.
+        """
+        expected_uuid = self._table_uuid
+        if self._table is not None and self._handle_needs_refresh:
+            self._refresh_handle()
+        if self._table is None:
+            try:
+                table = self._resolve_existing_table(expected_table_uuid=expected_uuid, reconcile=False)
+            except NotFoundError:
+                return None
+        else:
+            table = self._table
+            if expected_uuid is not None and self._table_uuid != expected_uuid:
+                raise DestinationChangedError(
+                    f"destination table generation changed to {self._table_uuid}, but the recovery ledger "
+                    f"pins {expected_uuid}; refusing metadata changes on the replacement table"
+                )
+        self._table_info(table, expected_table_uuid=expected_uuid, reconcile=False)
+        return self.destination_scope()
+
+    def prepare_scope(self, batch_schema: pa.Schema) -> DestinationScope:
+        """Ensure namespace/table exists and return its destination scope."""
+        table = self._ensure_table(batch_schema)
+        if self._live_info is None:
+            # A freshly created table with no partition/sort specs skips
+            # the spec-declaration read; adopt its shape so the row
+            # exactness check can see object-prefix options and columns.
+            self._adopt_info(table.info(totals=False))
+        scope = self.destination_scope()
+        if scope is None:
+            raise HoglakeSinkError("could not resolve hoglake table scope after ensure")
+        return scope
+
+    def commit_key(
+        self,
+        scope: DestinationScope,
+        kafka_offsets: tuple[tuple[str, int, int, int], ...] | None,
+        planned_copies: Sequence[object] | None = None,
+    ) -> str | None:
+        if not kafka_offsets:
+            return None
+        if planned_copies is not None:
+            return derive_commit_key(scope, kafka_offsets, planned_copies=planned_copies)
+        return self._flush_key(scope.generation, kafka_offsets)
+
+    def last_write_was_replay(self) -> bool:
+        """True when the last write resolved from a receipt rather than appending."""
+        return bool(getattr(self, "_last_write_replayed", False))
+
+    def last_write_was_pre_submit(self) -> bool:
+        """True when the last write failed before any commit was submitted."""
+        return bool(getattr(self, "_last_write_pre_submit", True))
+
+    def last_write_was_definitive_refusal(self) -> bool:
+        """True when the last commit was answered by the server and refused."""
+        return bool(getattr(self, "_last_write_definitively_refused", False))
+
+    def row_exactness_problem(self, batch: pa.Table) -> str | None:
+        """Return why a write cannot prove every batch row was published.
+
+        The recovery ledger credits only copies the sink can prove it
+        published.  A native Hoglake table with no row-dropping transform
+        preserves every row; an empty/poison batch is refused, and an
+        object-prefix table is accepted only after every placement key in
+        the batch is validated as placeable, because the normal write path
+        would otherwise skip unplaceable row groups and the checkpoint
+        must fail closed instead of crediting filtered or skipped
+        deliveries.
+        """
+        if batch.num_rows == 0:
+            return "zero-row batch has no published copies to prove"
+        had_columns = batch.num_columns > 0
+        if had_columns:
+            kept = [
+                name
+                for name in batch.schema.names
+                if not name.lower().startswith(_HOG_RESERVED_PREFIX)
+                and SAFE_IDENTIFIER.match(name)
+                and len(name) <= _MAX_COLUMN_NAME_LEN
+            ]
+            if not kept:
+                return "every column would be dropped as unwritable"
+        info = self._live_info
+        if info is None:
+            return "table shape is not resolved; cannot prove row-preserving writes"
+        return _object_prefix_exactness_problem(batch, info)
+
+    def reconcile_commit(self, scope: DestinationScope, attempt) -> str:
+        """Look up a durable hoglake commit receipt for an outstanding flush.
+
+        Only a valid 200 receipt proves the commit landed. A 404 is
+        ambiguous: the original request may still be in flight or its
+        receipt may have expired under catalog retention, so it is
+        reported as ``unknown`` and the replacement writer waits rather
+        than marking the attempt aborted. A server without
+        ``idempotent-append-v1`` cannot answer, so its outcome is unknown
+        too, and a malformed 200 response fails closed the same way.
+        """
+        key = attempt.commit_key
+        if key is None:
+            return "unknown"
+        caps = tuple(getattr(getattr(self._catalog, "info", None), "capabilities", ()) or ())
+        if "idempotent-append-v1" not in caps:
+            return "unknown"
+        from urllib.parse import quote
+
+        path = f"/catalogs/{quote(self._cfg.hoglake_catalog, safe='')}/commit/receipts/{quote(key, safe='')}"
+        try:
+            receipt = self._client._request("GET", path)
+            if not validate_commit_receipt(receipt, expected_operation_id=key):
+                log.warning(
+                    "Commit receipt for idempotency key %s is malformed or belongs to another operation; "
+                    "refusing to credit it",
+                    key,
+                )
+                return "unknown"
+            return "committed"
+        except NotFoundError:
+            log.warning(
+                "No commit receipt for idempotency key %s; outcome is unknown (in flight or receipt expired)",
+                key,
+            )
+            return "unknown"
+        except HoglakeError as e:
+            if e.status_code in (400,):
+                raise
+            return "unknown"
 
     # -- retry policy (read by main._write_with_retry) ---------------------
 
@@ -2751,7 +3138,16 @@ class HoglakeSink:
         )
         return str(uuid.uuid5(_IDEMPOTENCY_NAMESPACE, name))
 
-    def _prepare(self, table, batch: pa.Table, key: str, facts: _FlushFacts) -> dict | None:
+    def _prepare(
+        self,
+        table,
+        batch: pa.Table,
+        key: str,
+        facts: _FlushFacts,
+        *,
+        expected_table_uuid: str | None = None,
+        require_all_rows: bool = False,
+    ) -> dict | None:
         """Encode the batch's parquet, upload it, and return the commit
         request — WITHOUT publishing it. None when every partition group
         was unplaceable under the table's object prefix (D3): nothing was
@@ -2875,7 +3271,7 @@ class HoglakeSink:
         directories as it has values, which is one more reason
         `_count_orphans` names uris and not a prefix.
         """
-        info = self._table_info(table)
+        info = self._table_info(table, expected_table_uuid=expected_table_uuid)
         target = columns_to_arrow_schema(info.columns, variant="json")
         self._check_required_schema(target)
         report = VariantReport()
@@ -2899,6 +3295,14 @@ class HoglakeSink:
         aligned = batch.select(list(target.names)).cast(grouping)
         self._check_required_schema(aligned.schema)
         groups, skipped = _skip_unplaceable_groups(_partition_groups(aligned, info), info)
+        if require_all_rows and skipped:
+            rows = sum(skipped.values())
+            values = sorted(skipped, key=lambda v: (v is not None, v or ""))
+            listed = ", ".join("null" if v is None else repr(v) for v in values[:10])
+            raise UnsupportedRecoveryTransformError(
+                f"recovery requires every row to be published, but {rows} row(s) in "
+                f"{len(skipped)} partition group(s) have unplaceable object-prefix values: {listed}"
+            )
         if skipped and self._require_row_exact:
             rows = sum(skipped.values())
             field = info.object_prefix_field or "<field>"
@@ -3305,7 +3709,7 @@ class HoglakeSink:
         except Exception as e:  # noqa: BLE001 - a log line, never a failure
             return f"row {row} of its partition group (uuid not located: {e})"
 
-    def _commit_prepared(self) -> int:
+    def _commit_prepared(self, *, on_commit_submit: Callable[[], None] | None = None) -> int:
         """Publish the prepared request, or recognize that it is already
         published.
 
@@ -3333,6 +3737,9 @@ class HoglakeSink:
         files = payload["appends"][0]["files"]
         self._prepared_sends += 1
         replayed = self._prepared_sends > 1
+        if on_commit_submit is not None:
+            on_commit_submit()
+        self._last_write_pre_submit = False
         # For `hoglake_commit_seconds`: the server's registration round
         # trip, observed only when it answered 200. Semantics on the
         # metric in metrics.py.
@@ -3390,13 +3797,16 @@ class HoglakeSink:
             if isinstance(e, ValidationError) and _REUSED_KEY_MARKER in _error_text(e):
                 return self._accept_already_published(payload, files)
             if isinstance(e, _DESTINATION_MOVED):
+                self._last_write_definitively_refused = True
                 raise self._destination_moved(e) from e
             if isinstance(e, ObjectPrefixViolationError):
                 # Before the generic 422 arm: a `ValidationError` by
                 # class, but the server's `retry: re-prepare` on it is
                 # the rebuild recovery, once. See `_object_prefix_refused`.
+                self._last_write_definitively_refused = True
                 raise self._object_prefix_refused(e) from e
             if _is_answered_refusal(e):
+                self._last_write_definitively_refused = True
                 self._discard_prepared(f"the server refused the commit with a {e.status_code}", reason="commit_refused")
             raise
         # Guarded: the commit LANDED. A raise from here would leave the
@@ -3705,6 +4115,7 @@ class HoglakeSink:
         offsets advance over whichever publication landed first, and the
         warning below names the key so it can be traced.
         """
+        self._last_write_replayed = True
         log.warning(
             "Kafka offsets for this flush were already published to %s.%s under a different "
             "registration (idempotency key %s); this process publishes nothing and orphans %d "
@@ -3933,9 +4344,7 @@ class HoglakeSink:
             # in a namespace that does not exist is the same 404 as a
             # missing table, so existence is only proven, by the listing,
             # on the way to creating something.
-            table = _namespace_handle(catalog, cfg.hoglake_namespace).table(cfg.hoglake_table)
-            log.info("Hoglake table %s.%s already exists", cfg.hoglake_namespace, cfg.hoglake_table)
-            self._adopt_columns(table.columns)
+            table = self._resolve_existing_table()
             # Read through the handle just resolved, HOWEVER FRESH the
             # cached shape is. The only way a shape is cached here with no
             # handle is the peek (`_peek_live_shape`), which read through
@@ -3949,7 +4358,6 @@ class HoglakeSink:
             # with no `info` reads and adopts, so the spec it checks, the
             # one the fanout uses and the one pyhoglake holds are one read.
             # One `info(totals=False)` per resolve, not per flush.
-            self._reconcile_specs(table)
         except NotFoundError:
             try:
                 table = self._create_table(self._ensure_namespace(catalog), batch_schema)
@@ -4582,7 +4990,7 @@ class HoglakeSink:
             return False
         return self._monotonic() - self._live_info_read_at < self._live_info_ttl_s()
 
-    def _table_info(self, table):
+    def _table_info(self, table, *, expected_table_uuid: str | None = None, reconcile: bool = True):
         """The destination's live shape, from this sink's cached copy,
         re-reading only on a cold cache or past `_live_info_ttl_s`.
 
@@ -4683,7 +5091,12 @@ class HoglakeSink:
         peek saw before the writer did.
         """
         if self._live_info_is_fresh() and not self._write_handle_behind:
-            if _spec_identity(self._live_info) != self._reconciled_specs:
+            if expected_table_uuid is not None and self._live_info.table_uuid != expected_table_uuid:
+                raise DestinationChangedError(
+                    f"destination table generation changed to {self._live_info.table_uuid}, but the recovery "
+                    f"ledger pins {expected_table_uuid}; refusing metadata changes on the replacement table"
+                )
+            if reconcile and _spec_identity(self._live_info) != self._reconciled_specs:
                 # A FRESH SHAPE IS NOT NECESSARILY A RECONCILED ONE, and
                 # the early return above used to assume it was.
                 # `_adopt_info` is reached from schema evolution
@@ -4703,10 +5116,16 @@ class HoglakeSink:
                 self._reconcile_specs(table, self._live_info)
             return self._live_info
         info = self._adopt_info(table.info(totals=False))
+        if expected_table_uuid is not None and info.table_uuid != expected_table_uuid:
+            raise DestinationChangedError(
+                f"destination table generation changed to {info.table_uuid}, but the recovery ledger "
+                f"pins {expected_table_uuid}; refusing metadata changes on the replacement table"
+            )
         # Against the info just read, so this costs no second request —
         # and AFTER the adopt, because the comparison resolves config
         # column names through `self._live_columns`.
-        self._reconcile_specs(table, info)
+        if reconcile:
+            self._reconcile_specs(table, info)
         # `_reconcile_specs` may declare a missing spec, which re-adopts
         # a post-alter info; return the field rather than the local.
         return self._live_info

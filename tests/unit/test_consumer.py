@@ -1,4 +1,5 @@
 import json
+import uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -11,10 +12,88 @@ from millpond.consumer import (
     _on_stats,
     _recover_stale_committed_offsets,
     _seed_startup_gauges,
+    _uuid_text,
     compute_assignment,
     create,
     discover_partition_count,
+    resolve_stream_identity,
 )
+
+
+class TestStreamIdentity:
+    def test_uuid_text_formats_kafka_uuid_bits(self):
+        class _Bits:
+            def get_most_significant_bits(self):
+                return 0x0123456789ABCDEF
+
+            def get_least_significant_bits(self):
+                return 0x0FEDCBA987654321
+
+        assert _uuid_text(_Bits()) == "01234567-89ab-cdef-0fed-cba987654321"
+        assert _uuid_text("01234567-89AB-CDEF-0FED-CBA987654321") == "01234567-89ab-cdef-0fed-cba987654321"
+        assert _uuid_text("{01234567-89ab-cdef-0fed-cba987654321}") == "01234567-89ab-cdef-0fed-cba987654321"
+        assert _uuid_text("00000000-0000-0000-0000-000000000000") is None
+        assert _uuid_text("{00000000-0000-0000-0000-000000000000}") is None
+        assert _uuid_text(uuid.UUID(int=0)) is None
+        assert _uuid_text(b"\x00" * 16) is None
+
+        class _NilBits:
+            def get_most_significant_bits(self):
+                return 0
+
+            def get_least_significant_bits(self):
+                return 0
+
+        assert _uuid_text(_NilBits()) is None
+        assert _uuid_text(None) is None
+
+    def test_resolve_stream_identity_uses_cluster_and_topic_incarnation(self):
+        class _Future:
+            def __init__(self, value):
+                self._value = value
+
+            def result(self, timeout=None):
+                return self._value
+
+        class _Uuid:
+            def get_most_significant_bits(self):
+                return 1
+
+            def get_least_significant_bits(self):
+                return 2
+
+        cluster = MagicMock(cluster_id="cluster-A")
+        topic = MagicMock(error=None, topic_id=_Uuid())
+        admin = MagicMock()
+        admin.describe_cluster.return_value = _Future(cluster)
+        admin.describe_topics.return_value = {"events": _Future(topic)}
+        identity = resolve_stream_identity(admin, "events")
+        assert identity == "kafka:cluster-A:events:00000000-0000-0001-0000-000000000002"
+        admin.describe_cluster.assert_called_once()
+        admin.describe_topics.assert_called_once()
+
+    def test_resolve_stream_identity_fails_closed_without_incarnation(self):
+        class _Future:
+            def __init__(self, value):
+                self._value = value
+
+            def result(self, timeout=None):
+                return self._value
+
+        admin = MagicMock()
+        admin.describe_cluster.return_value = _Future(MagicMock(cluster_id="cluster-A"))
+        admin.describe_topics.return_value = {"events": _Future(MagicMock(error=None, topic_id=None))}
+        with pytest.raises(RuntimeError, match="stable topic id"):
+            resolve_stream_identity(admin, "events")
+
+        admin.describe_cluster.return_value = _Future(MagicMock(cluster_id=None))
+        with pytest.raises(RuntimeError, match="cluster id"):
+            resolve_stream_identity(admin, "events")
+
+        admin.describe_cluster.return_value = _Future(MagicMock(cluster_id="cluster-A"))
+        admin.describe_topics.return_value = {"events": _Future(MagicMock(error="topic missing", topic_id="x"))}
+        with pytest.raises(RuntimeError, match="topic description"):
+            resolve_stream_identity(admin, "events")
 
 
 class TestComputeAssignment:
@@ -406,6 +485,20 @@ class TestCreate:
 
         consumer_config = mock_consumer_cls.call_args[0][0]
         assert consumer_config["auto.offset.reset"] == "latest"
+
+    @patch("millpond.consumer._recover_stale_committed_offsets")
+    @patch("millpond.consumer.Consumer")
+    @patch("millpond.consumer.discover_partition_count", return_value=8)
+    def test_recovery_ledger_disables_automatic_offset_reset(self, mock_discover, mock_consumer_cls, mock_recover):
+        """Recovery validates every partition position before fetch; librdkafka must not auto-reset."""
+        cfg = _make_cfg(auto_offset_reset="latest", recovery_state_path="/var/lib/millpond/recovery.db")
+        create(cfg)
+
+        consumer_config = mock_consumer_cls.call_args[0][0]
+        assert consumer_config["auto.offset.reset"] == "error"
+        assigned = mock_consumer_cls.return_value.assign.call_args[0][0]
+        assert all(tp.offset == 0 for tp in assigned)
+        mock_recover.assert_not_called()
 
     @patch("millpond.consumer.Consumer")
     @patch("millpond.consumer.discover_partition_count", return_value=2)

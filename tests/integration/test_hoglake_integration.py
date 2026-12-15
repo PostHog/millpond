@@ -1012,8 +1012,8 @@ class TestSpecChangeUnderAPreparedPayload:
         sink = Sink(cfg)
         original = Sink._prepare
 
-        def prepare_then_respec(self, table, batch, key, facts):
-            payload = original(self, table, batch, key, facts)
+        def prepare_then_respec(self, table, batch, key, facts, **kwargs):
+            payload = original(self, table, batch, key, facts, **kwargs)
             # Another operator re-specs the table while the upload is in
             # flight. Same arity, so the server's commit-side validation
             # (which checks arity and nothing else) would accept it.
@@ -2654,6 +2654,7 @@ class TestObjectPrefixViolationLive:
             assert first.value.retryable is True
             assert isinstance(first.value.__cause__, ObjectPrefixViolationError)
             assert first.value.__cause__.status_code == 422
+            assert sink.last_write_was_definitive_refusal() is True
             assert sink._prepared is None
             assert _registry_sum(metrics._hoglake_orphaned_files_total, "_total") == orphans_before + 1
             assert metrics.hoglake_orphaned_files_total.labels(reason="object_prefix_violation")._value.get() >= 1
@@ -2663,6 +2664,7 @@ class TestObjectPrefixViolationLive:
             assert second.value.retryable is False
             assert is_retryable(second.value) is False
             assert isinstance(second.value.__cause__, ObjectPrefixViolationError)
+            assert sink.last_write_was_definitive_refusal() is True
             assert _registry_sum(metrics._hoglake_orphaned_files_total, "_total") == orphans_before + 2
             assert _table(client, cfg).files() == []
             # With placement back, the same flush lands: the marker is
@@ -2670,6 +2672,7 @@ class TestObjectPrefixViolationLive:
             monkeypatch.undo()
             sink.reset_caches()
             assert sink.write(batch, kafka_offsets=offsets) == 4
+            assert sink.last_write_was_definitive_refusal() is False
             assert sink._object_prefix_rebuilt_for is None
             files = _table(client, cfg).files()
             assert len(files) == 1
@@ -2733,6 +2736,616 @@ class TestObjectPrefixNotNullLive:
         objects = [o for o in _list_objects(DATA_PATH, cfg) if o.endswith(".parquet")]
         assert len(objects) == 2
         assert _registry_sum(metrics._hoglake_orphaned_files_total, "_total") == orphans_before
+
+
+class TestRecoveryLedgerLive:
+    """The writer-recovery seam against the real hoglake commit receipt API."""
+
+    def test_object_prefix_placement_is_validated_before_recovery_flush(self, hog_stack, client, tmp_path):
+        from unittest.mock import MagicMock
+
+        from millpond.main import _flush
+        from millpond.recovery import RecoveryController, UnsupportedRecoveryTransformError
+
+        cfg = _variant_cfg(hoglake_deferred_stats=True)
+        sink = HoglakeSink(cfg)
+        good = _whale_rows(4, team=5, month="2026-09")
+        bad = _whale_rows_unplaceable(8, team=5, month="2026-09", start=10)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        kafka = MagicMock()
+        try:
+            _precreate_variant_table(client, cfg, object_prefix=True)
+            scope = sink.prepare_scope(good.schema)
+            assert scope.generation == _table(client, cfg).info().table_uuid
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            assert sink.row_exactness_problem(good) is None
+            problem = sink.row_exactness_problem(bad)
+            assert problem is not None and "object-prefix" in problem
+            # An unplaceable placement key fails closed before the recovery
+            # flush records deliveries, starts an attempt or writes a row.
+            with pytest.raises(UnsupportedRecoveryTransformError, match="object-prefix"):
+                _flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    bad,
+                    bad.nbytes,
+                    len(bad),
+                    {(topic, 0): (20, 27)},
+                    1.0,
+                    "size",
+                    recovery=ctrl,
+                    pending_deliveries=[(topic, 0, offset) for offset in range(20, 28)],
+                )
+            assert ctrl.ledger.pending_flushes(scope) == []
+            assert _record_count(client, cfg) == 0
+            kafka.commit.assert_not_called()
+            # Every placement key is placeable: the same sink/recovery path
+            # publishes, resolves the receipt and advances the checkpoint.
+            offsets = {(topic, 0): (10, 13)}
+            _flush(
+                sink,
+                cfg,
+                kafka,
+                good,
+                good.nbytes,
+                len(good),
+                offsets,
+                1.0,
+                "size",
+                recovery=ctrl,
+                pending_deliveries=[(topic, 0, offset) for offset in (10, 11, 12, 13)],
+            )
+            assert sink.last_write_was_replay() is False
+            assert ctrl.checkpoint(topic, 0).committed_offset == 14
+            assert _record_count(client, cfg) == 4
+            files = _table(client, cfg).files()
+            assert files and all(f.path.startswith(f"{_prefix_root(cfg)}{_PREFIX_FIELD}=5/") for f in files)
+            committed = kafka.commit.call_args.kwargs["offsets"]
+            assert [(tp.topic, tp.partition, tp.offset) for tp in committed] == [(topic, 0, 14)]
+            ctrl.close()
+        finally:
+            sink.close()
+
+    def test_receipt_lookup_and_checkpoint_round_trip(self, hog_stack, client, tmp_path):
+        from millpond.recovery import PublishedCopy, RecoveryController
+
+        cfg = _fresh()
+        sink = HoglakeSink(cfg)
+        batch = _batch(3)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            assert ctrl.scope is None
+            ctrl.record_deliveries([(topic, 0, offset) for offset in (10, 11, 12)])
+            scope = ctrl.ensure_bound(sink, batch.schema)
+            assert scope.generation == _table(client, cfg).info().table_uuid
+            assert sink.row_exactness_problem(batch) is None
+            ranges = ((topic, 0, 10, 12),)
+            planned = [PublishedCopy(topic, 0, offset, f"{topic}:0:{offset}") for offset in (10, 11, 12)]
+            key = sink.commit_key(scope, ranges, planned_copies=planned)
+            attempt = ctrl.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
+            # Real 404 before commit is ambiguous, not proof of abort.
+            assert sink.reconcile_commit(scope, attempt) == "unknown"
+            assert (
+                sink.write(
+                    batch,
+                    kafka_offsets=ranges,
+                    commit_key=key,
+                    expected_table_uuid=scope.generation,
+                    require_all_rows=True,
+                    on_commit_submit=lambda: ctrl.mark_submitted(attempt),
+                )
+                == 3
+            )
+            assert sink.last_write_was_replay() is False
+            assert _record_count(client, cfg) == 3
+            # Real 200 receipt lookup by idempotency key.
+            assert sink.reconcile_commit(scope, attempt) == "committed"
+            ctrl.commit_flush(attempt, published_copies=planned)
+            assert ctrl.advance_checkpoint(topic, 0) == 13
+            assert ctrl.uncommitted_ranges(topic, 0, 10, 15) == [(13, 15)]
+        finally:
+            sink.close()
+        # A rebuilt payload over the same range resolves from the receipt
+        # (reused-key branch) and reports replay rather than a second append.
+        retry = HoglakeSink(_fresh(hoglake_table=cfg.hoglake_table))
+        try:
+            assert retry.write(batch, kafka_offsets=ranges, commit_key=key) == 0
+            assert retry.last_write_was_replay() is True
+        finally:
+            retry.close()
+        assert _record_count(client, cfg) == 3
+
+    def test_missing_receipt_blocks_replacement_without_aborting(self, hog_stack, client, tmp_path):
+        from millpond.recovery import PublishedCopy, ReconciliationPending, RecoveryController, RecoveryLedger
+
+        cfg = _fresh()
+        sink = HoglakeSink(cfg)
+        batch = _batch(2)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            ctrl.record_deliveries([(topic, 0, 20), (topic, 0, 21)])
+            scope = ctrl.ensure_bound(sink, batch.schema)
+            ranges = ((topic, 0, 20, 21),)
+            planned = [PublishedCopy(topic, 0, 20, f"{topic}:0:20"), PublishedCopy(topic, 0, 21, f"{topic}:0:21")]
+            key = sink.commit_key(scope, ranges, planned_copies=planned)
+            attempt = ctrl.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
+            ctrl.mark_submitted(attempt)
+            # No commit reached the server: a real 404 cannot prove abort.
+            assert sink.reconcile_commit(scope, attempt) == "unknown"
+        finally:
+            sink.close()
+        with pytest.raises(ReconciliationPending):
+            RecoveryController.open(state, HoglakeSink(cfg), "w2", reconcile_wait_s=0)
+        ledger = RecoveryLedger(state)
+        assert len(ledger.pending_flushes(scope)) == 1
+        ledger.close()
+
+    def test_malformed_receipt_blocks_replacement_without_checkpoint_advance(self, hog_stack, client, tmp_path):
+        from unittest.mock import patch
+
+        from millpond.recovery import PublishedCopy, ReconciliationPending, RecoveryController, RecoveryLedger
+
+        cfg = _fresh()
+        batch = _batch(2)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        sink = HoglakeSink(cfg)
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            ctrl.record_deliveries([(topic, 0, 0), (topic, 0, 1)])
+            scope = ctrl.ensure_bound(sink, batch.schema)
+            ranges = ((topic, 0, 0, 1),)
+            planned = [PublishedCopy(topic, 0, offset, f"{topic}:0:{offset}") for offset in (0, 1)]
+            key = sink.commit_key(scope, ranges, planned_copies=planned)
+            attempt = ctrl.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
+            ctrl.mark_submitted(attempt)
+            assert ctrl.checkpoint(topic, 0).committed_offset == 0
+        finally:
+            sink.close()
+
+        replacement = HoglakeSink(cfg)
+        original_request = replacement._client._request
+
+        def malformed_receipt_request(method, path, *args, **kwargs):
+            if "/commit/receipts/" in path:
+                return {}
+            return original_request(method, path, *args, **kwargs)
+
+        try:
+            with patch.object(replacement._client, "_request", side_effect=malformed_receipt_request):
+                with pytest.raises(ReconciliationPending):
+                    RecoveryController.open(state, replacement, "w2", reconcile_wait_s=0)
+        finally:
+            replacement.close()
+        ledger = RecoveryLedger(state)
+        try:
+            assert [a.state for a in ledger.pending_flushes(scope)] == ["uncertain"]
+            assert ledger.checkpoint(scope, topic, 0).committed_offset == 0
+            assert not ledger.is_committed(scope, topic, 0, 0)
+            assert not ledger.is_committed(scope, topic, 0, 1)
+        finally:
+            ledger.close()
+        assert _record_count(client, cfg) == 0
+
+    def test_restart_after_hard_stop_during_preparation_aborts_and_retries(self, hog_stack, client, tmp_path):
+        from millpond.recovery import PublishedCopy, RecoveryController
+
+        cfg = _fresh()
+        batch = _batch(2)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        sink = HoglakeSink(cfg)
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            ctrl.record_deliveries([(topic, 0, 0), (topic, 0, 1)])
+            scope = ctrl.ensure_bound(sink, batch.schema)
+            ranges = ((topic, 0, 0, 1),)
+            planned = [PublishedCopy(topic, 0, offset, f"{topic}:0:{offset}") for offset in (0, 1)]
+            key = sink.commit_key(scope, ranges, planned_copies=planned)
+            attempt = ctrl.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
+            assert attempt.state == "preparing"
+            # Hard stop during preparation: no catalog commit was submitted.
+            ctrl.close()
+            assert _record_count(client, cfg) == 0
+
+            replacement = HoglakeSink(cfg)
+            try:
+                ctrl2 = RecoveryController.open(state, replacement, "w2", reconcile_wait_s=0)
+                assert ctrl2.ledger.pending_flushes(scope) == []
+                retry = ctrl2.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
+                assert retry.state == "preparing"
+                assert (
+                    replacement.write(
+                        batch,
+                        kafka_offsets=ranges,
+                        commit_key=key,
+                        expected_table_uuid=scope.generation,
+                        require_all_rows=True,
+                        on_commit_submit=lambda: ctrl2.mark_submitted(retry),
+                    )
+                    == 2
+                )
+                ctrl2.commit_flush(retry, published_copies=planned)
+                assert ctrl2.advance_checkpoint(topic, 0) == 2
+                assert _record_count(client, cfg) == 2
+                ctrl2.close()
+            finally:
+                replacement.close()
+        finally:
+            sink.close()
+
+    def test_cold_start_tombstones_persist_before_table_bind_and_advance(self, hog_stack, client, tmp_path):
+        from millpond.recovery import RecoveryController
+
+        cfg = _fresh()
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        sink = HoglakeSink(cfg)
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            assert ctrl.scope is None
+            for offset in range(5):
+                ctrl.record_sparse_range(topic, 0, first_offset=offset, last_offset=offset, source_confirmed=True)
+            bootstrap_key = sink.recovery_bootstrap_key()
+            assert ctrl.ledger.bootstrap_sparse_ranges(bootstrap_key) == [(topic, 0, 0, 4)]
+            assert ctrl._buffered == []
+            ctrl.close()
+
+            replacement = HoglakeSink(cfg)
+            try:
+                ctrl2 = RecoveryController.open(state, replacement, "w2", reconcile_wait_s=0)
+                assert ctrl2.scope is None
+                ctrl2.record_sparse_range(topic, 0, first_offset=5, last_offset=5, source_confirmed=True)
+                assert ctrl2.ledger.bootstrap_sparse_ranges(bootstrap_key) == [(topic, 0, 0, 5)]
+                batch = _batch(1)
+                kafka = MagicMock()
+                _flush(
+                    replacement,
+                    cfg,
+                    kafka,
+                    batch,
+                    batch.nbytes,
+                    1,
+                    {(topic, 0): (0, 6)},
+                    1.0,
+                    "size",
+                    recovery=ctrl2,
+                    pending_deliveries=[(topic, 0, 6)],
+                )
+                assert ctrl2.checkpoint(topic, 0).committed_offset == 7
+                assert ctrl2.ledger.bootstrap_sparse_ranges(bootstrap_key) == []
+                assert _record_count(client, cfg) == 1
+                ctrl2.close()
+            finally:
+                replacement.close()
+        finally:
+            sink.close()
+
+    def test_flush_after_success_aborts_on_reserved_column_refusal(self, hog_stack, client, tmp_path):
+        from millpond.recovery import RecoveryController
+
+        cfg = _fresh()
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        sink = HoglakeSink(cfg)
+        ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+        kafka = MagicMock()
+        try:
+            good = _batch(1)
+            _flush(
+                sink,
+                cfg,
+                kafka,
+                good,
+                good.nbytes,
+                1,
+                {(topic, 0): (0, 0)},
+                1.0,
+                "size",
+                recovery=ctrl,
+                pending_deliveries=[(topic, 0, 0)],
+            )
+            assert ctrl.checkpoint(topic, 0).committed_offset == 1
+            bad = _batch(1, extra_cols={"_inserted_at": [datetime.now(UTC)]})
+            with pytest.raises(ValueError, match="Hoglake-reserved"):
+                _flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    bad,
+                    bad.nbytes,
+                    1,
+                    {(topic, 0): (1, 1)},
+                    1.0,
+                    "size",
+                    recovery=ctrl,
+                    pending_deliveries=[(topic, 0, 1)],
+                )
+            assert ctrl.ledger.pending_flushes(ctrl.scope) == []
+            assert ctrl.checkpoint(topic, 0).committed_offset == 1
+            assert sink.last_write_was_pre_submit() is True
+            assert _record_count(client, cfg) == 1
+        finally:
+            ctrl.close()
+            sink.close()
+
+    def test_recreated_table_scope_does_not_credit_predecessor(self, hog_stack, client, tmp_path):
+        from millpond.recovery import PublishedCopy, RecoveryController, RecoveryLedger
+
+        cfg = _fresh()
+        batch = _batch(3)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        sink = HoglakeSink(cfg)
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            ctrl.record_deliveries([(topic, 0, offset) for offset in (30, 31, 32)])
+            old_scope = ctrl.ensure_bound(sink, batch.schema)
+            ranges = ((topic, 0, 30, 32),)
+            planned = [PublishedCopy(topic, 0, offset, f"{topic}:0:{offset}") for offset in (30, 31, 32)]
+            old_key = sink.commit_key(old_scope, ranges, planned_copies=planned)
+            old_attempt = ctrl.begin_flush(ranges, commit_key=old_key, planned_copies=planned, exact=True)
+            assert (
+                sink.write(
+                    batch,
+                    kafka_offsets=ranges,
+                    commit_key=old_key,
+                    on_commit_submit=lambda: ctrl.mark_submitted(old_attempt),
+                )
+                == 3
+            )
+            assert _record_count(client, cfg) == 3
+            # Crash after commit, before the ledger recorded it; then the
+            # table is dropped and recreated under the same name.
+            _table(client, cfg).drop(**_EXTERNAL_DROP)
+            new_sink = HoglakeSink(cfg)
+            try:
+                new_scope = new_sink.prepare_scope(batch.schema)
+                assert new_scope.generation != old_scope.generation
+                new_ctrl = RecoveryController.open(state, new_sink, "w2", reconcile_wait_s=0)
+                assert new_ctrl.scope.key == new_scope.key
+                assert new_ctrl.checkpoint(topic, 0) is None
+                assert new_ctrl.uncommitted_ranges(topic, 0, 30, 32) == [(30, 32)]
+                # The old receipt still answers for the old scope, but the
+                # replacement generation is not credited with it.
+                assert sink.reconcile_commit(old_scope, old_attempt) == "committed"
+                new_ctrl.record_deliveries([(topic, 0, offset) for offset in (30, 31, 32)])
+                new_ranges = ((topic, 0, 30, 32),)
+                new_planned = [PublishedCopy(topic, 0, offset, f"{topic}:0:{offset}") for offset in (30, 31, 32)]
+                new_key = new_sink.commit_key(new_scope, new_ranges, planned_copies=new_planned)
+                assert new_key != old_key
+                new_attempt = new_ctrl.begin_flush(
+                    new_ranges, commit_key=new_key, planned_copies=new_planned, exact=True
+                )
+                assert (
+                    new_sink.write(
+                        batch,
+                        kafka_offsets=new_ranges,
+                        commit_key=new_key,
+                        on_commit_submit=lambda: new_ctrl.mark_submitted(new_attempt),
+                    )
+                    == 3
+                )
+                new_ctrl.commit_flush(new_attempt, published_copies=new_planned)
+                assert new_ctrl.advance_checkpoint(topic, 0) == 33
+                assert _record_count(client, cfg) == 3
+                new_ctrl.close()
+            finally:
+                new_sink.close()
+            ctrl.close()
+        finally:
+            sink.close()
+        ledger = RecoveryLedger(state)
+        # The old scope's pending attempt is still outstanding; the new
+        # generation's checkpoint and committed interval are independent.
+        assert len(ledger.pending_flushes(old_scope)) == 1
+        assert ledger.committed_intervals(new_scope, topic, 0) == [(30, 32)]
+        assert ledger.committed_intervals(old_scope, topic, 0) == []
+        ledger.close()
+
+    def test_cold_start_existing_table_restart_flushes_through_recovery(self, hog_stack, client, tmp_path):
+        """A fresh sink on an existing table must bind and flush without
+        prepare_scope(): open() resolves the live shape so row exactness can
+        prove the restarted write."""
+        from millpond.recovery import RecoveryController
+
+        cfg = _fresh()
+        batch = _batch(3)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        first = HoglakeSink(cfg)
+        try:
+            ctrl = RecoveryController.open(state, first, "w1", reconcile_wait_s=0)
+            assert ctrl.scope is None
+            kafka = MagicMock()
+            _flush(
+                first,
+                cfg,
+                kafka,
+                batch,
+                batch.nbytes,
+                len(batch),
+                {(topic, 0): (0, 2)},
+                1.0,
+                "size",
+                recovery=ctrl,
+                pending_deliveries=[(topic, 0, offset) for offset in (0, 1, 2)],
+            )
+            assert ctrl.checkpoint(topic, 0).committed_offset == 3
+            ctrl.close()
+        finally:
+            first.close()
+        assert _record_count(client, cfg) == 3
+
+        # Fresh process/sink: table exists, no prepare_scope() shortcut.
+        restarted = HoglakeSink(cfg)
+        try:
+            ctrl2 = RecoveryController.open(state, restarted, "w2", reconcile_wait_s=0)
+            assert ctrl2.scope is not None
+            ctrl2.ensure_bound(restarted, batch.schema)
+            assert restarted.row_exactness_problem(batch) is None
+            batch2 = _batch(3)
+            kafka2 = MagicMock()
+            _flush(
+                restarted,
+                cfg,
+                kafka2,
+                batch2,
+                batch2.nbytes,
+                len(batch2),
+                {(topic, 0): (3, 5)},
+                1.0,
+                "size",
+                recovery=ctrl2,
+                pending_deliveries=[(topic, 0, offset) for offset in (3, 4, 5)],
+            )
+            assert ctrl2.checkpoint(topic, 0).committed_offset == 6
+            assert _record_count(client, cfg) == 6
+            assert restarted.last_write_was_replay() is False
+            ctrl2.close()
+        finally:
+            restarted.close()
+
+    def test_generation_pin_refuses_table_recreate_during_flush(self, hog_stack, client, tmp_path):
+        """A retry that resolves the replacement table under the predecessor's
+        ledger key must stop before preparing or uploading."""
+        from millpond.recovery import (
+            DestinationChangedError,
+            PublishedCopy,
+            RecoveryController,
+        )
+
+        cfg = _fresh()
+        batch = _batch(2)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        sink = HoglakeSink(cfg)
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            ctrl.record_deliveries([(topic, 0, 10), (topic, 0, 11)])
+            old_scope = ctrl.ensure_bound(sink, batch.schema)
+            ranges = ((topic, 0, 10, 11),)
+            planned = [PublishedCopy(topic, 0, offset, f"{topic}:0:{offset}") for offset in (10, 11)]
+            old_key = sink.commit_key(old_scope, ranges, planned_copies=planned)
+            ctrl.begin_flush(ranges, commit_key=old_key, planned_copies=planned, exact=True)
+            _table(client, cfg).drop(**_EXTERNAL_DROP)
+            replacement = HoglakeSink(cfg)
+            try:
+                replacement.prepare_scope(batch.schema)
+            finally:
+                replacement.close()
+            assert _table(client, cfg).info().table_uuid != old_scope.generation
+            sink.reset_caches()
+            with pytest.raises(DestinationChangedError, match="generation changed"):
+                sink.write(
+                    batch,
+                    kafka_offsets=ranges,
+                    commit_key=old_key,
+                    expected_table_uuid=old_scope.generation,
+                    require_all_rows=True,
+                )
+            assert sink.last_write_was_pre_submit() is True
+            assert _record_count(client, cfg) == 0
+            ctrl.close()
+        finally:
+            sink.close()
+
+    def test_pinned_write_does_not_recreate_a_dropped_table(self, hog_stack, client, tmp_path):
+        from millpond.recovery import DestinationChangedError, RecoveryController
+
+        cfg = _fresh()
+        batch = _batch(2)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        sink = HoglakeSink(cfg)
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            scope = ctrl.ensure_bound(sink, batch.schema)
+            _table(client, cfg).drop(**_EXTERNAL_DROP)
+            sink.reset_caches()
+            with pytest.raises(DestinationChangedError, match="is missing"):
+                sink.write(
+                    batch,
+                    kafka_offsets=((topic, 0, 0, 1),),
+                    commit_key="pinned-missing",
+                    expected_table_uuid=scope.generation,
+                    require_all_rows=True,
+                )
+            with pytest.raises(NotFoundError):
+                _table(client, cfg)
+            ctrl.close()
+        finally:
+            sink.close()
+
+    def test_pinned_write_does_not_alter_a_replacement_table(self, hog_stack, client, tmp_path):
+        from millpond.recovery import DestinationChangedError, RecoveryController
+
+        cfg = _fresh(hoglake_partition_by=(("team_id", "identity", None),))
+        batch = _batch(2)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        sink = HoglakeSink(cfg)
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            scope = ctrl.ensure_bound(sink, batch.schema)
+            assert _table(client, cfg).info().partition_spec is not None
+            _table(client, cfg).drop(**_EXTERNAL_DROP)
+            ns = client.catalog(cfg.hoglake_catalog).namespace(cfg.hoglake_namespace)
+            replacement = ns.create_table(cfg.hoglake_table, table_schema_for_batch(batch.schema))
+            assert replacement.table_uuid != scope.generation
+            replacement_info = replacement.info()
+            assert replacement_info.partition_spec is None or not replacement_info.partition_spec.fields
+            sink.reset_caches()
+            with pytest.raises(DestinationChangedError):
+                ctrl.ensure_bound(sink, batch.schema)
+            live = _table(client, cfg).info()
+            assert live.table_uuid == replacement.table_uuid
+            assert live.partition_spec is None or not live.partition_spec.fields
+            sink.reset_caches()
+            with pytest.raises(DestinationChangedError, match="generation changed"):
+                sink.write(
+                    batch,
+                    kafka_offsets=((topic, 0, 0, 1),),
+                    commit_key="pinned-replacement",
+                    expected_table_uuid=scope.generation,
+                    require_all_rows=True,
+                )
+            live = _table(client, cfg).info()
+            assert live.table_uuid == replacement.table_uuid
+            assert live.partition_spec is None or not live.partition_spec.fields
+            assert _record_count(client, cfg) == 0
+            ctrl.close()
+        finally:
+            sink.close()
+
+    def test_strict_payload_refuses_skipped_groups_before_upload(self, hog_stack, client):
+        """require_all_rows is enforced on the actual aligned/groups payload,
+        so a table that acquired an object prefix cannot silently drop rows."""
+        from millpond.recovery import UnsupportedRecoveryTransformError
+
+        cfg = _variant_cfg(hoglake_deferred_stats=True)
+        table = _precreate_variant_table(client, cfg, object_prefix=False)
+        table.alter([_set_prefix_op(_PREFIX_FIELD)], author="setup", message="enable prefix before strict write")
+        sink = HoglakeSink(cfg)
+        mixed = _whale_rows_unplaceable(12, team=2, month="2026-09", start=0)
+        try:
+            with pytest.raises(UnsupportedRecoveryTransformError, match="requires every row"):
+                sink.write(
+                    mixed,
+                    kafka_offsets=(("strict-prefix", 0, 0, 11),),
+                    require_all_rows=True,
+                )
+            assert sink._prepared is None
+            assert _table(client, cfg).files() == []
+            assert not [o for o in _list_objects(DATA_PATH, cfg) if o.endswith(".parquet")]
+        finally:
+            sink.close()
 
 
 class _MainMessage:
@@ -3620,4 +4233,227 @@ class TestStagedSink:
             assert lookup_generations == [{old_uuid}]
             assert _record_count(client, cfg) == 0
         finally:
+            inner.close()
+
+
+class TestStagedRecoveryLive:
+    """Staged receipt publication and destination-scoped recovery together."""
+
+    @staticmethod
+    def _conversion(copy_ids=("copy-a", "copy-b")):
+        messages = [
+            orjson.dumps(
+                {
+                    "uuid": f"event-{index}",
+                    "event": f"event-{index}",
+                    "team_id": 7,
+                    "source_id": f"source-{index}",
+                    "copy_id": copy_id,
+                }
+            )
+            for index, copy_id in enumerate(copy_ids)
+        ]
+        conversion = staged.convert(messages)
+        assert conversion.table is not None
+        return conversion.table
+
+    @staticmethod
+    def _sink(inner, clock):
+        def lookup(keys):
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
+        return staged.StagedSink(inner, receipt_lookup=lookup)
+
+    def test_staged_recovery_replays_lost_commit_response_without_duplicate(
+        self, hog_stack, client, tmp_path, monkeypatch
+    ):
+        from millpond.recovery import RecoveryController
+
+        cfg = _fresh(sort_by=None)
+        topic = cfg.topic
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        inner = HoglakeSink(cfg)
+        table = self._conversion(("copy-b", "copy-a"))
+        sink = self._sink(inner, clock)
+        ctrl = RecoveryController.open(
+            tmp_path / "recovery.db",
+            sink,
+            "w1",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        kafka = MagicMock()
+        http = inner._client._http
+        real = http.request
+        state = {"posts": 0, "dropped": False}
+
+        def request(method, url, **kwargs):
+            response = real(method, url, **kwargs)
+            if method == "POST" and "/commit" in str(url):
+                state["posts"] += 1
+                if not state["dropped"]:
+                    state["dropped"] = True
+                    raise httpx.ReadTimeout("response lost in transit", request=response.request)
+            return response
+
+        http.request = request
+        monkeypatch.setattr(main_module.time, "sleep", lambda _seconds: None)
+        try:
+            _flush(
+                sink,
+                cfg,
+                kafka,
+                table,
+                table.nbytes,
+                len(table),
+                {(topic, 0): (0, 1)},
+                1.0,
+                "size",
+                recovery=ctrl,
+                pending_deliveries=[
+                    (topic, 0, 0, "copy-b"),
+                    (topic, 0, 1, "copy-a"),
+                ],
+            )
+            assert state == {"posts": 1, "dropped": True}
+            assert ctrl.checkpoint(topic, 0).committed_offset == 2
+            assert ctrl.is_committed(topic, 0, 0)
+            assert ctrl.is_committed(topic, 0, 1)
+            committed = kafka.commit.call_args.kwargs["offsets"]
+            assert [(tp.topic, tp.partition, tp.offset) for tp in committed] == [(topic, 0, 2)]
+            assert _record_count(client, cfg) == 2
+            assert len(_snapshots(client, cfg)) == 1
+            rows = _read_all(client, cfg)
+            assert sorted(rows.column("event").to_pylist()) == ["event-0", "event-1"]
+            assert "copy_id" not in rows.column_names
+            assert "source_id" not in rows.column_names
+        finally:
+            ctrl.close()
+            inner.close()
+
+    def test_staged_recovery_rejects_reordered_copy_ids_without_checkpoint_advance(self, hog_stack, client, tmp_path):
+        from millpond.recovery import RecoveryController, UnsupportedRecoveryTransformError
+
+        cfg = _fresh(sort_by=None)
+        topic = cfg.topic
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        inner = HoglakeSink(cfg)
+        table = self._conversion(("copy-a", "copy-b"))
+        sink = self._sink(inner, clock)
+        ctrl = RecoveryController.open(
+            tmp_path / "recovery.db",
+            sink,
+            "w1",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        kafka = MagicMock()
+        try:
+            with pytest.raises(UnsupportedRecoveryTransformError, match="do not match the delivered copy IDs in order"):
+                _flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    table,
+                    table.nbytes,
+                    len(table),
+                    {(topic, 0): (0, 1)},
+                    1.0,
+                    "size",
+                    recovery=ctrl,
+                    pending_deliveries=[
+                        (topic, 0, 0, "copy-b"),
+                        (topic, 0, 1, "copy-a"),
+                    ],
+                )
+            assert ctrl.scope is not None
+            assert ctrl.ledger.pending_flushes(ctrl.scope) == []
+            assert ctrl.checkpoint(topic, 0) is None
+            assert ctrl.is_committed(topic, 0, 0) is False
+            assert _record_count(client, cfg) == 0
+            kafka.commit.assert_not_called()
+
+            with pytest.raises(UnsupportedRecoveryTransformError, match="refusing deterministic copy IDs"):
+                _flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    table,
+                    table.nbytes,
+                    len(table),
+                    {(topic, 0): (0, 1)},
+                    1.0,
+                    "size",
+                    recovery=ctrl,
+                    pending_deliveries=[(topic, 0, 0), (topic, 0, 1)],
+                )
+            assert ctrl.checkpoint(topic, 0) is None
+            assert _record_count(client, cfg) == 0
+            kafka.commit.assert_not_called()
+        finally:
+            ctrl.close()
+            inner.close()
+
+    def test_staged_recovery_rejects_mismatched_published_copy_ids_without_checkpoint_advance(
+        self, hog_stack, client, tmp_path
+    ):
+        from millpond.recovery import RecoveryController, UnsupportedRecoveryTransformError
+
+        class _ReorderedPublishedCopyIds(staged.StagedSink):
+            @property
+            def last_write_copy_ids(self):
+                return tuple(reversed(super().last_write_copy_ids))
+
+        cfg = _fresh(sort_by=None)
+        topic = cfg.topic
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        inner = HoglakeSink(cfg)
+        table = self._conversion(("copy-a", "copy-b"))
+
+        def lookup(keys):
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
+        sink = _ReorderedPublishedCopyIds(inner, receipt_lookup=lookup)
+        ctrl = RecoveryController.open(
+            tmp_path / "recovery.db",
+            sink,
+            "w1",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        kafka = MagicMock()
+        try:
+            with pytest.raises(UnsupportedRecoveryTransformError, match="published staged copy IDs do not match"):
+                _flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    table,
+                    table.nbytes,
+                    len(table),
+                    {(topic, 0): (0, 1)},
+                    1.0,
+                    "size",
+                    recovery=ctrl,
+                    pending_deliveries=[
+                        (topic, 0, 0, "copy-a"),
+                        (topic, 0, 1, "copy-b"),
+                    ],
+                )
+            assert ctrl.scope is not None
+            assert ctrl.ledger.pending_flushes(ctrl.scope) == []
+            checkpoint = ctrl.checkpoint(topic, 0)
+            assert checkpoint is not None
+            assert checkpoint.committed_offset == 0
+            assert ctrl.is_committed(topic, 0, 0) is False
+            assert _record_count(client, cfg) == 2
+            kafka.commit.assert_not_called()
+        finally:
+            ctrl.close()
             inner.close()

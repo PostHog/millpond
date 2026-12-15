@@ -1756,6 +1756,31 @@ class TestHoglakePartitionBy:
             load()
 
 
+class TestRecoveryConfig:
+    @pytest.fixture(autouse=True)
+    def _env(self, monkeypatch):
+        monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+        monkeypatch.setenv("KAFKA_TOPIC", "test-topic")
+        monkeypatch.setenv("REPLICA_COUNT", "1")
+        monkeypatch.setenv("POD_NAME", "millpond-events-0")
+        monkeypatch.setenv("MILLPOND_DESTINATION", "hoglake")
+        monkeypatch.setenv("HOGLAKE_URL", "http://localhost:28080")
+        monkeypatch.setenv("HOGLAKE_CATALOG", "millpond")
+        monkeypatch.setenv("HOGLAKE_NAMESPACE", "analytics")
+        monkeypatch.setenv("HOGLAKE_TABLE", "events")
+
+    def test_recovery_accepts_single_replica(self, monkeypatch):
+        monkeypatch.setenv("MILLPOND_RECOVERY_STATE_PATH", "/var/lib/millpond/recovery.db")
+        cfg = load()
+        assert cfg.recovery_state_path == "/var/lib/millpond/recovery.db"
+
+    def test_recovery_rejects_multiple_replicas(self, monkeypatch):
+        monkeypatch.setenv("REPLICA_COUNT", "2")
+        monkeypatch.setenv("MILLPOND_RECOVERY_STATE_PATH", "/var/lib/millpond/recovery.db")
+        with pytest.raises(RuntimeError, match="REPLICA_COUNT=1"):
+            load()
+
+
 class TestHoglakeAuthConfig:
     """HOGLAKE_AUTH_*: how millpond authenticates to the catalog. One
     source or none; the credential trio is all-or-nothing; a file must be
