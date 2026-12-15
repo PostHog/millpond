@@ -79,7 +79,7 @@ import random
 import threading
 import time
 import uuid
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -1667,6 +1667,13 @@ class SchemaChangeRefusedError(HoglakeSinkError, FlushHeld):
         self.columns = tuple(columns)
 
 
+class RequiredColumnsRefusedError(HoglakeSinkError, FlushHeld):
+    """A required batch column would be dropped during schema alignment."""
+
+    errors_total_type = "hoglake_required_columns"
+    hold_reason = "hoglake_required_columns"
+
+
 def _is_authorization_refusal(exc: BaseException) -> bool:
     """403: the server authenticated the credential and refused it this
     operation (hoglake's `forbidden` / `insufficient_scope`, and
@@ -1869,6 +1876,7 @@ class HoglakeSink:
         # was, so a 5xx on the retry cannot take the old drop-and-publish
         # path for a column an operator never applied.
         self._held_schema: dict[str, str | None] = {}
+        self._required_columns: frozenset[str] = frozenset()
         self._live_columns: dict[str, Column] = {}
         # The last `TableInfo` read for the destination — the columns AND
         # the specs the flush path builds against. Held here rather than
@@ -1968,6 +1976,10 @@ class HoglakeSink:
 
     # -- Sink protocol -----------------------------------------------------
 
+    def require_columns(self, columns: Iterable[str]) -> None:
+        """Declare batch columns that alignment must never drop."""
+        self._required_columns = frozenset(columns)
+
     def write(
         self,
         batch: pa.Table,
@@ -2015,6 +2027,11 @@ class HoglakeSink:
         arrow_bytes = batch.nbytes
         had_columns = batch.num_columns > 0
         batch = _drop_unwritable_columns(batch)
+        missing_required = sorted(name for name in self._required_columns if name not in batch.schema.names)
+        if missing_required:
+            raise HoglakeSinkError(
+                f"required column(s) {missing_required!r} missing or unwritable in batch; refusing to publish"
+            )
         if had_columns and batch.num_columns == 0:
             # Every field was unwritable (poison producer). These records
             # ARE lost; skip the flush rather than crash-looping the
@@ -4569,6 +4586,9 @@ class HoglakeSink:
                 # DuckLake's INSERT-side cast).
 
         self._check_held_schema()
+        required_failed = sorted(name for name in self._required_columns if name in failed)
+        if required_failed:
+            raise self._required_columns_held(required_failed)
         if failed:
             batch = batch.drop_columns(failed)
         for name, live_type, want in rewrites:
@@ -4583,7 +4603,19 @@ class HoglakeSink:
                 # would call transient.
                 batch = batch.set_column(index, pa.field(name, column.type, nullable=True), column)
 
+        missing_required = sorted(name for name in self._required_columns if name not in batch.schema.names)
+        if missing_required:
+            raise self._required_columns_held(missing_required)
         return self._null_fill_missing(batch)
+
+    def _required_columns_held(self, missing: list[str]) -> RequiredColumnsRefusedError:
+        self._held_schema.update({name: None for name in missing})
+        cfg = self._cfg
+        where = f"{cfg.hoglake_catalog}.{cfg.hoglake_namespace}.{cfg.hoglake_table}"
+        return RequiredColumnsRefusedError(
+            f"required column(s) {', '.join(missing)} would be dropped from hoglake table {where}; "
+            "refusing to publish without them"
+        )
 
     def _rewrite_column(self, batch: pa.Table, name: str, live_type: str, want: str) -> pa.Table:
         """Convert a batch column between uuid bytes and uuid text, whichever

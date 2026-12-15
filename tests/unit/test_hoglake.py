@@ -7659,6 +7659,40 @@ class TestSchemaChangeRefusedOnTheMockStack:
             s.write(_batch())
 
 
+class TestRequiredColumns:
+    @patch("millpond.hoglake.metrics")
+    def test_required_column_add_failure_holds_instead_of_dropping(self, mock_metrics):
+        s, client, catalog, ns, table = _sink()
+        s.require_columns(("inserted_at", "_source_inserted_at_version"))
+        table.alter.side_effect = ValidationError("nope", status_code=422)
+        batch = pa.table(
+            {
+                "uuid": ["a"],
+                "inserted_at": pa.array([datetime(2026, 1, 1, tzinfo=UTC)], type=pa.timestamp("us", tz="UTC")),
+                "_source_inserted_at_version": pa.array([1], type=pa.int16()),
+            }
+        )
+
+        with pytest.raises(hoglake.RequiredColumnsRefusedError) as held:
+            s.write(batch)
+
+        assert "inserted_at" in str(held.value)
+        assert "would be dropped" in str(held.value)
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+        assert set(s._held_schema) == {"inserted_at", "_source_inserted_at_version"}
+
+    def test_required_column_missing_from_batch_refuses_before_prepare(self):
+        s, client, catalog, ns, table = _sink()
+        s.require_columns(("inserted_at", "_source_inserted_at_version"))
+
+        with pytest.raises(hoglake.HoglakeSinkError, match="required column"):
+            s.write(_batch())
+
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+
 class TestClientCredentialsAuth:
     """The client-credentials grant against the issuer's token endpoint:
     15-minute tokens refreshed before they expire, one retry on a 401,

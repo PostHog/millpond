@@ -38,6 +38,7 @@ _IDENTITY_COLUMNS = frozenset({SOURCE_ID_COLUMN, COPY_ID_COLUMN, TEAM_ID_COLUMN}
 _IDENTITY_BY_FOLDED = {name.casefold(): name for name in _IDENTITY_COLUMNS}
 
 REASON_JSON_PARSE = "json_parse"
+REASON_DUPLICATE_JSON_KEY = "duplicate_json_key"
 REASON_INVALID_SOURCE_ID = "invalid_source_id"
 REASON_INVALID_COPY_ID = "invalid_copy_id"
 REASON_MISSING_TEAM_ID = "missing_team_id"
@@ -176,9 +177,12 @@ def _normalize_inserted_at(value: object) -> tuple[bool, datetime | None]:
         return True, None
     if not isinstance(value, datetime):
         return False, None
-    if value.tzinfo is None or value.utcoffset() is None:
+    try:
+        if value.tzinfo is None or value.utcoffset() is None:
+            return False, None
+        return True, value.astimezone(UTC)
+    except (OverflowError, ValueError):
         return False, None
-    return True, value.astimezone(UTC)
 
 
 def _validate_source_record(record: dict) -> str | None:
@@ -214,7 +218,11 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
     records: list[dict] = []
     rejections: list[str | None] = []
     for raw in messages:
-        parsed = arrow_converter.decode_message(raw)
+        try:
+            parsed = arrow_converter.decode_message(raw, reject_duplicate_keys=True)
+        except arrow_converter.DuplicateJSONKeyError:
+            rejections.append(REASON_DUPLICATE_JSON_KEY)
+            continue
         if parsed is None:
             rejections.append(REASON_JSON_PARSE)
             continue
@@ -335,6 +343,7 @@ def join_receipts(
         if key.target_generation != target_generation:
             continue
         by_key.setdefault(key, []).append(receipt.evidence())
+    resolved = {key: _resolve_evidence(outcomes) for key, outcomes in by_key.items()}
 
     ready_clock: dict[int, datetime | None] = {}
     ready_keys: dict[int, ReceiptKey] = {}
@@ -343,11 +352,11 @@ def join_receipts(
         if key is None:
             blocked_reason[index] = reason or REASON_INVALID_IDENTITY
             continue
-        outcomes = by_key.get(key)
-        if not outcomes:
+        outcome = resolved.get(key)
+        if outcome is None:
             blocked_reason[index] = REASON_MISSING_RECEIPT
             continue
-        reason, inserted_at = _resolve_evidence(outcomes)
+        reason, inserted_at = outcome
         if reason is not None:
             blocked_reason[index] = reason
             continue
@@ -416,6 +425,10 @@ class StagedSink:
     ) -> None:
         if not isinstance(target_generation, str) or target_generation == "":
             raise ValueError("target_generation must be a non-empty string")
+        require_columns = getattr(sink, "require_columns", None)
+        if require_columns is None:
+            raise TypeError("StagedSink requires a sink that supports require_columns()")
+        require_columns((INSERTED_AT_COLUMN, SOURCE_INSERTED_AT_VERSION_COLUMN))
         self._sink = sink
         self._target_generation = target_generation
         self._receipt_lookup = receipt_lookup

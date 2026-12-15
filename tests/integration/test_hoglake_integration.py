@@ -42,7 +42,13 @@ from pyhoglake import (
 from pyhoglake.types import columns_to_arrow_schema
 
 from millpond import staged
-from millpond.hoglake import HoglakeSink, HoglakeSinkError, is_retryable, table_schema_for_batch
+from millpond.hoglake import (
+    HoglakeSink,
+    HoglakeSinkError,
+    RequiredColumnsRefusedError,
+    is_retryable,
+    table_schema_for_batch,
+)
 from millpond.main import _flush
 from tests.hoglake_stack import stack
 
@@ -2792,3 +2798,40 @@ class TestStagedSink:
         assert rows["late"]["inserted_at"] == clock_b
         assert rows["null-clock"]["inserted_at"] is None
         assert [row["_source_inserted_at_version"] for row in rows.values()] == [1, 1, 1]
+
+    def test_required_evidence_columns_are_not_dropped_on_ddl_fallback(self, hog_stack, client, monkeypatch):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        try:
+            assert inner.write(pa.table({"uuid": ["base"], "event": ["base"], "team_id": [7]})) == 1
+            conversion = staged.convert(
+                [
+                    orjson.dumps(
+                        {
+                            "uuid": "new",
+                            "event": "new",
+                            "team_id": 7,
+                            "source_id": "s1",
+                            "copy_id": "c1",
+                        }
+                    )
+                ]
+            )
+            assert conversion.table is not None
+            receipt = staged.Receipt(7, "events-v1", "s1", "c1", datetime(2026, 3, 1, tzinfo=UTC), 1)
+            sink = staged.StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: [receipt])
+
+            def drop_evidence(self, table, fields):
+                names = {field.name for field in fields}
+                return [name for name in ("inserted_at", "_source_inserted_at_version") if name in names]
+
+            monkeypatch.setattr(HoglakeSink, "_add_columns", drop_evidence)
+            with pytest.raises(RequiredColumnsRefusedError):
+                sink.write(conversion.table, kafka_offsets=(("events_json", 0, 0, 0),), trigger="size")
+        finally:
+            inner.close()
+
+        rows = _read_all(client, cfg)
+        assert rows.num_rows == 1
+        assert rows.column("uuid").to_pylist() == ["base"]
+        assert "inserted_at" not in rows.column_names

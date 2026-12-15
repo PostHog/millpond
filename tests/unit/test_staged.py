@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta, timezone
+from unittest.mock import patch
 
 import orjson
 import pyarrow as pa
@@ -58,7 +59,11 @@ class _FakeSink:
         self.writes = []
         self.reset_count = 0
         self.closed = False
+        self.required_columns = frozenset()
         self.is_retryable = lambda exc: False
+
+    def require_columns(self, columns):
+        self.required_columns = frozenset(columns)
 
     def write(self, batch, **kwargs):
         self.writes.append((batch, kwargs))
@@ -191,6 +196,38 @@ class TestStagedConversion:
         assert result.table is not None
         assert result.table.num_rows == 1
         assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["ok"]
+
+    def test_duplicate_top_level_json_keys_are_rejected(self):
+        messages = [
+            b'{"uuid":"a","event":"e","team_id":7,"source_id":"first","source_id":"second","copy_id":"c1"}',
+            b'{"uuid":"b","event":"e","team_id":7,"source_id":"s2","copy_id":"c2","copy_id":"c3"}',
+            b'{"uuid":"c","event":"e","team_id":7,"source_id":"s3","copy_id":"c3","team_id":8}',
+            _message(source_id="ok", copy_id="c4"),
+        ]
+
+        result = staged.convert(messages)
+
+        assert result.rejections == (staged.REASON_DUPLICATE_JSON_KEY,) * 3 + (None,)
+        assert result.table is not None
+        assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["ok"]
+
+    def test_nested_duplicate_json_keys_do_not_change_identity_validation(self):
+        messages = [
+            orjson.dumps(
+                {
+                    "team_id": 7,
+                    "source_id": "s1",
+                    "copy_id": "c1",
+                    "properties": {"k": "v"},
+                }
+            ).replace(b'{"k":"v"}', b'{"k":"v","k":"w"}')
+        ]
+
+        result = staged.convert(messages)
+
+        assert result.rejections == (None,)
+        assert result.table is not None
+        assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["s1"]
 
     def test_valid_records_match_normal_conversion(self):
         messages = [
@@ -388,6 +425,39 @@ class TestReceiptJoin:
             staged.REASON_INVALID_INSERTED_AT,
             staged.REASON_INVALID_INSERTED_AT,
         )
+
+    def test_unrepresentable_utc_clock_is_invalid_evidence(self):
+        overflow = datetime(1, 1, 1, 0, 0, 0, tzinfo=timezone(timedelta(hours=1)))
+        conversion = staged.convert([_message(source_id="s1", copy_id="c1")])
+        assert conversion.table is not None
+
+        result = join_receipts(
+            conversion.table,
+            [_receipt(source_id="s1", copy_id="c1", inserted_at=overflow)],
+            target_generation="events-v1",
+        )
+
+        assert result.ready is None
+        assert result.blocked is not None
+        assert result.reasons == (staged.REASON_INVALID_INSERTED_AT,)
+
+    def test_duplicate_rows_and_receipts_resolve_evidence_once(self):
+        conversion = staged.convert(
+            [
+                _message(source_id="s1", copy_id="c1"),
+                _message(source_id="s1", copy_id="c1"),
+                _message(source_id="s1", copy_id="c1"),
+            ]
+        )
+        assert conversion.table is not None
+        receipts = [_receipt(source_id="s1", copy_id="c1"), _receipt(source_id="s1", copy_id="c1")]
+
+        with patch.object(staged, "_resolve_evidence", wraps=staged._resolve_evidence) as resolve:
+            result = join_receipts(conversion.table, receipts, target_generation="events-v1")
+
+        assert resolve.call_count == 1
+        assert result.ready is not None
+        assert result.ready.num_rows == 1
 
     def test_conflicting_receipts_block(self):
         conversion = staged.convert(
@@ -655,6 +725,14 @@ class TestStagedSink:
         assert sink.write(conversion.table) == 1
         published, _kwargs = inner.writes[0]
         assert published.num_rows == 1
+
+    def test_staged_sink_requires_sink_to_preserve_evidence_columns(self):
+        with pytest.raises(TypeError, match="require_columns"):
+            StagedSink(object(), target_generation="events-v1", receipt_lookup=lambda keys: ())
+
+        inner = _FakeSink()
+        StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        assert inner.required_columns == frozenset({INSERTED_AT_COLUMN, SOURCE_INSERTED_AT_VERSION_COLUMN})
 
     def test_staged_sink_delegates_sink_protocol_and_hooks(self):
         inner = _FakeSink()
