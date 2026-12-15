@@ -616,7 +616,7 @@ def _run_staged_main(monkeypatch, polls, *, shutdown_on_call, flush_size):
     monkeypatch.setattr(main_module, "consumer", consumer)
     monkeypatch.setattr(main_module, "backpressure", MagicMock())
     monkeypatch.setattr(main_module, "include_values", MagicMock())
-    monkeypatch.setattr(main_module, "_build_sink", lambda cfg: sink)
+    monkeypatch.setattr(main_module, "_build_sink", lambda cfg, *, stream_identity=None: sink)
     monkeypatch.setattr(main_module, "_update_lag_metrics", lambda *args, **kwargs: None)
     monkeypatch.setattr(signal, "signal", capture_signal)
 
@@ -747,11 +747,12 @@ class TestStagedMainWiring:
         cfg = MagicMock(clock_receipts_dsn="postgresql://readonly")
 
         with (
-            patch("millpond.main.sink_mod.make_sink", return_value=inner),
+            patch("millpond.main.sink_mod.make_sink", return_value=inner) as make_sink,
             patch("millpond.clock_receipts.PostgresClockReceipts") as receipts,
         ):
-            wrapped = _build_sink(cfg)
+            wrapped = _build_sink(cfg, stream_identity="stream-1")
 
+        make_sink.assert_called_once_with(cfg, stream_identity="stream-1")
         assert isinstance(wrapped, staged.StagedSink)
         inner.require_columns.assert_called_once_with(
             {
@@ -828,6 +829,31 @@ class TestStagedMainWiring:
         assert inner.writes == []
         assert "Flush held (reason=staging_conversion)" in caplog.text
         assert "Final flush held" in caplog.text
+
+    def test_main_clean_poll_then_fully_rejected_poll_skips_final_flush(self, monkeypatch, caplog):
+        poll1 = [
+            _StagedMessage(
+                "events_json",
+                0,
+                0,
+                b'{"uuid":"a","event":"e","team_id":7,"source_id":"s1","copy_id":"c1"}',
+            )
+        ]
+        poll2 = [_StagedMessage("events_json", 0, 1, b"not json")]
+
+        with caplog.at_level(logging.WARNING):
+            kafka, inner = _run_staged_main(
+                monkeypatch,
+                [poll1, poll2],
+                shutdown_on_call=2,
+                flush_size=10**9,
+            )
+
+        assert kafka.calls == 2
+        assert kafka.commits == []
+        assert inner.writes == []
+        assert "held in conversion" in caplog.text
+        assert "Skipping final flush" in caplog.text
 
     def test_main_final_flush_holds_incompatible_poll_schemas_without_commit(self, monkeypatch, caplog):
         poll1 = [
@@ -1003,6 +1029,27 @@ class TestCoerceColumns:
         # Short-circuit: same object, no coercion.
         assert result is table
         assert result.schema.field("timestamp").type == pa.string()
+
+    def test_staged_marker_named_user_columns_are_coerced_on_default_path(self):
+        from millpond.arrow_converter import column_default
+        from millpond.main import _coerce_columns
+
+        table = pa.table({"_source_payload_digest": ["7"], "_staged_rejections": ["8"]})
+        cfg = self._cfg(
+            typed_columns=(
+                ("_source_payload_digest", "bigint"),
+                ("_staged_rejections", "bigint"),
+            ),
+            column_defaults=(("_source_payload_digest", column_default("5", "bigint")),),
+        )
+
+        result = _coerce_columns(table, cfg)
+
+        assert result.column_names == ["_source_payload_digest", "_staged_rejections"]
+        assert result.schema.field("_source_payload_digest").type == pa.int64()
+        assert result.schema.field("_staged_rejections").type == pa.int64()
+        assert result.column("_source_payload_digest").to_pylist() == [7]
+        assert result.column("_staged_rejections").to_pylist() == [8]
 
     def test_coerces_when_configured(self):
         from millpond.main import _coerce_columns

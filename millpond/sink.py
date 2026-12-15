@@ -171,7 +171,7 @@ class Sink(Protocol):
         ...
 
 
-def make_sink(cfg: Config) -> Sink:
+def make_sink(cfg: Config, *, stream_identity=None) -> Sink:
     """Dispatch on `cfg.destination`. Imports the backend module lazily so we
     don't pay the import cost of an unused backend.
 

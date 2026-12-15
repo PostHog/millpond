@@ -114,6 +114,43 @@ def test_lookup_reads_exact_active_receipts_from_postgres(pg, catalog_db):
     assert all(receipt.source_inserted_at_version == 1 for receipt in receipts)
 
 
+def test_default_connection_sets_statement_timeout_and_reads_receipts(pg, catalog_db):
+    pg.execute(
+        """
+        CREATE TABLE clock_receipts (
+            team_id bigint NOT NULL,
+            target_generation text NOT NULL,
+            source_id text NOT NULL,
+            copy_id text NOT NULL,
+            inserted_at timestamptz(6),
+            _source_inserted_at_version smallint NOT NULL,
+            recorded_at timestamptz NOT NULL,
+            expires_at timestamptz NOT NULL,
+            PRIMARY KEY (team_id, target_generation, source_id, copy_id)
+        )
+        """
+    )
+    now = datetime(2026, 3, 1, 12, 0, 0, tzinfo=UTC)
+    clock = datetime(2026, 3, 1, 11, 59, 59, 123456, tzinfo=UTC)
+    pg.execute(
+        """
+        INSERT INTO clock_receipts
+            (team_id, target_generation, source_id, copy_id, inserted_at,
+             _source_inserted_at_version, recorded_at, expires_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        """,
+        (7, GENERATION, "s1", "c1", clock, 1, now, now + timedelta(days=1)),
+    )
+
+    receipts = PostgresClockReceipts(_conninfo(catalog_db), now=lambda: now).lookup(
+        [ReceiptKey("7", GENERATION, "s1", "c1")]
+    )
+
+    assert len(receipts) == 1
+    assert receipts[0].source_id == "s1"
+    assert receipts[0].inserted_at == clock
+
+
 def test_lookup_rechecks_expiry_against_fresh_clock_after_final_query(pg, catalog_db):
     pg.execute(
         """

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta, timezone
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import orjson
@@ -77,7 +76,6 @@ class _FakeSink:
         self.closed = False
         self.generation = generation
         self.prepared_schemas = []
-        self.reconciled = []
         self.required_columns = frozenset()
         self.required_when_present = frozenset()
         self.is_retryable = lambda exc: False
@@ -94,17 +92,6 @@ class _FakeSink:
 
     def staged_generation(self):
         return self.generation
-
-    def row_exactness_problem(self, batch):
-        return None
-
-    def prepare_scope(self, schema):
-        self.prepared_schemas.append(schema)
-        return SimpleNamespace(generation=self.generation)
-
-    def reconcile_commit(self, scope, attempt):
-        self.reconciled.append((scope, attempt))
-        return "reconciled"
 
     def write(self, batch, **kwargs):
         self.writes.append((batch, kwargs))
@@ -908,10 +895,21 @@ class TestReceiptJoin:
         for call in (
             lambda: receipt_keys(conversion.table, target_generation=over_limit),
             lambda: join_receipts(conversion.table, [], target_generation=over_limit),
-            lambda: StagedSink(_FakeSink(), target_generation=over_limit, receipt_lookup=lambda keys: ()),
         ):
             with pytest.raises(ValueError, match="target_generation"):
                 call()
+
+    def test_destination_generation_must_fit_receipt_id_byte_limit(self):
+        conversion = staged.convert([_message()])
+        assert conversion.table is not None
+        over_limit = "é" * 257
+        inner = _FakeSink(generation=over_limit)
+        sink = StagedSink(inner, receipt_lookup=lambda keys: ())
+
+        with pytest.raises(staged.StagingGenerationHeld, match="valid table generation"):
+            sink.write(conversion.table)
+
+        assert inner.writes == []
 
     def test_join_handles_none_and_empty_table(self):
         assert join_receipts(None, [], target_generation="events-v1") == staged.ReceiptJoin(None, None, ())
@@ -1116,7 +1114,7 @@ class TestStagedSink:
         monkeypatch.setattr(staged, "_row_keys", counting)
         inner = _FakeSink()
         receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)
-        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: [receipt])
+        sink = StagedSink(inner, receipt_lookup=lambda keys: [receipt])
         conversion = staged.convert([_message(source_id="s1", copy_id="c1")])
         assert conversion.table is not None
 
@@ -1251,26 +1249,59 @@ class TestStagedSink:
         assert len(lookup_calls) == 1
         assert len(inner.writes) == 1
 
-    def test_staged_sink_checks_generation_on_recovery_scope_and_reconcile(self):
-        generation_a = "0e0b6c8e-0000-0000-0000-000000000001"
-        generation_b = "0e0b6c8e-0000-0000-0000-000000000002"
-        inner = _FakeSink(generation=generation_a)
-        sink = StagedSink(inner, receipt_lookup=lambda keys: ())
+    def test_staged_sink_replays_prepared_commit_before_receipt_lookup(self):
+        class _ReplaySink(_FakeSink):
+            def __init__(self):
+                super().__init__()
+                self.replayed = []
+
+            def reconcile_prepared(self, offsets):
+                self.replayed.append(offsets)
+                return 3
+
+        inner = _ReplaySink()
+        lookup_calls = []
+
+        def lookup(keys):
+            lookup_calls.append(tuple(keys))
+            raise AssertionError("expired evidence must not block prepared replay")
+
+        sink = StagedSink(inner, receipt_lookup=lookup)
+        conversion = staged.convert([_message(source_id="s1", copy_id="c1")])
+        assert conversion.table is not None
+        offsets = (("events", 0, 0, 2),)
+
+        assert sink.write(conversion.table, kafka_offsets=offsets) == 3
+
+        assert inner.replayed == [offsets]
+        assert lookup_calls == []
+        assert inner.writes == []
+
+    def test_staged_sink_forwards_recovery_write_kwargs_and_delegates_flags(self):
+        inner = _FakeSink()
+        inner.last_write_was_pre_submit = lambda: False
+        inner.last_write_was_definitive_refusal = lambda: True
+        inner.last_write_was_replay = lambda: True
+        receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)
+        sink = StagedSink(inner, receipt_lookup=lambda keys: [receipt])
         conversion = staged.convert([_message(source_id="s1", copy_id="c1")])
         assert conversion.table is not None
 
-        scope = sink.prepare_scope(conversion.table.schema)
+        assert (
+            sink.write(
+                conversion.table,
+                kafka_offsets=(("events", 0, 0, 0),),
+                expected_table_uuid="0e0b6c8e-0000-0000-0000-000000000001",
+                require_all_rows=True,
+            )
+            == 1
+        )
 
-        assert scope.generation == generation_a
-        prepared = inner.prepared_schemas[0]
-        assert "inserted_at" in prepared.names
-        assert SOURCE_ID_COLUMN not in prepared.names
-        assert sink.reconcile_commit(scope, "attempt") == "reconciled"
-        assert len(inner.reconciled) == 1
-
-        with pytest.raises(staged.StagingGenerationHeld):
-            sink.reconcile_commit(SimpleNamespace(generation=generation_b), "attempt")
-        assert len(inner.reconciled) == 1
+        assert inner.writes[0][1]["expected_table_uuid"] == "0e0b6c8e-0000-0000-0000-000000000001"
+        assert inner.writes[0][1]["require_all_rows"] is True
+        assert sink.last_write_was_pre_submit() is False
+        assert sink.last_write_was_definitive_refusal() is True
+        assert sink.last_write_was_replay() is True
 
     def test_staged_sink_delegates_sink_protocol_and_hooks(self):
         inner = _FakeSink()

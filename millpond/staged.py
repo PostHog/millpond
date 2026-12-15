@@ -759,10 +759,19 @@ class StagedSink:
             require_row_exact()
         self._sink = sink
         self._receipt_lookup = receipt_lookup
+        owner = getattr(receipt_lookup, "__self__", None)
+        timeout_s = getattr(receipt_lookup, "timeout_s", None)
+        if timeout_s is None:
+            timeout_s = getattr(owner, "timeout_s", None)
+        self._receipt_lookup_timeout_s = (
+            float(timeout_s)
+            if isinstance(timeout_s, int | float) and not isinstance(timeout_s, bool) and timeout_s > 0
+            else 0.0
+        )
         self._generation: str | None = None
 
     def _accept_generation(self, generation: object) -> str:
-        if not isinstance(generation, str) or generation == "":
+        if not valid_receipt_id(generation):
             raise StagingGenerationHeld("destination sink did not return a valid table generation")
         if self._generation is None:
             self._generation = generation
@@ -808,15 +817,26 @@ class StagedSink:
             if EVENT_UUID_COLUMN in batch.column_names:
                 required[EVENT_UUID_COLUMN] = batch.schema.field(EVENT_UUID_COLUMN).type
             self._sink.require_columns(required)
+        kafka_offsets = write_kwargs.get("kafka_offsets")
+        reconcile = getattr(self._sink, "reconcile_prepared", None)
+        if reconcile is not None and kafka_offsets:
+            replayed = reconcile(kafka_offsets)
+            if replayed is not None:
+                return replayed
         generation = self._bind_generation(_published_schema(batch.schema))
         row_keys = _row_keys(batch, generation)
         keys = _unique_receipt_keys(row_keys)
-        plan = _plan_receipt_join(
-            batch,
-            self._receipt_lookup(keys),
-            target_generation=generation,
-            row_keys=row_keys,
-        )
+        try:
+            plan = _plan_receipt_join(
+                batch,
+                self._receipt_lookup(keys),
+                target_generation=generation,
+                row_keys=row_keys,
+            )
+        except TimeoutError as exc:
+            raise StagingEvidenceHeld(
+                f"holding flush of {batch.num_rows} row(s): receipt lookup timed out ({exc})"
+            ) from None
         if plan.blocked_reason:
             counts = Counter(plan.blocked_reason.values())
             summary = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
@@ -831,49 +851,12 @@ class StagedSink:
         published = joined.ready.drop_columns(drop)
         return self._sink.write(published, **write_kwargs)
 
-    def prepare_scope(self, batch_schema: pa.Schema):
-        inner = getattr(self._sink, "prepare_scope", None)
+    def write_flush_deadline(self) -> tuple[float, float] | None:
+        inner = getattr(self._sink, "write_flush_deadline", None)
         if inner is None:
-            raise AttributeError("wrapped sink does not expose prepare_scope")
-        schema = _published_schema(batch_schema) if SOURCE_ID_COLUMN in batch_schema.names else batch_schema
-        scope = inner(schema)
-        generation = getattr(scope, "generation", None)
-        if generation is not None:
-            self._accept_generation(generation)
-        return scope
-
-    def reconcile_commit(self, scope, attempt):
-        inner = getattr(self._sink, "reconcile_commit", None)
-        if inner is None:
-            raise AttributeError("wrapped sink does not expose reconcile_commit")
-        generation = getattr(scope, "generation", None)
-        if generation is not None:
-            self._accept_generation(generation)
-        return inner(scope, attempt)
-
-    def row_exactness_problem(self, batch: pa.Table) -> str | None:
-        summary = _rejection_summary_from_table(batch)
-        if summary is not None:
-            return f"staged conversion rejected messages ({summary})"
-        inner = getattr(self._sink, "row_exactness_problem", None)
-        if inner is None:
-            raise AttributeError("wrapped sink does not expose row_exactness_problem")
-        problem = inner(batch)
-        if problem is not None:
-            return problem
-        generation = self._generation
-        if generation is None:
-            getter = getattr(self._sink, "staged_generation", None)
-            generation = getter() if getter is not None else None
-        if generation is None:
-            return "destination table generation is not resolved"
-        try:
-            generation = self._accept_generation(generation)
-        except StagingGenerationHeld as held:
-            return str(held)
-        if len(receipt_keys(batch, target_generation=generation)) != batch.num_rows:
-            return "staged batch contains duplicate source/copy identities"
-        return None
+            return None
+        budget_s, attempt_s = inner()
+        return budget_s, attempt_s + self._receipt_lookup_timeout_s
 
     def reset_caches(self) -> None:
         self._sink.reset_caches()

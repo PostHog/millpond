@@ -38,7 +38,7 @@ from pyhoglake import (
 from pyhoglake.auth import BearerToken
 from pyhoglake.models import SortField, SortSpec
 
-from millpond import hoglake
+from millpond import hoglake, staged
 from millpond.arrow_converter import coerce_typed_columns
 
 # ---------------------------------------------------------------------------
@@ -7981,6 +7981,24 @@ class TestRequiredColumns:
         catalog.commit_prepared.assert_not_called()
 
     @patch("millpond.hoglake.metrics")
+    def test_prepare_staged_generation_drops_unwritable_columns_before_create(self, mock_metrics):
+        s, client, catalog, ns, table = _sink()
+        ns.table.side_effect = NotFoundError("not found", status_code=404)
+        schema = pa.schema(
+            [
+                pa.field("team_id", pa.int64()),
+                pa.field("_hog_internal", pa.string()),
+                pa.field("x" * 129, pa.string()),
+                pa.field("ok", pa.string()),
+            ]
+        )
+
+        assert s.prepare_staged_generation(schema) == TABLE_UUID
+
+        created_schema = ns.create_table.call_args.args[1]
+        assert created_schema.names == ["team_id", "ok", "_inserted_at"]
+
+    @patch("millpond.hoglake.metrics")
     def test_alignment_retry_refreshed_schema_missing_evidence_refuses_before_upload(self, mock_metrics):
         columns = [
             *_EVENTS_COLUMNS,
@@ -8002,6 +8020,49 @@ class TestRequiredColumns:
 
         assert table.prepare_append_tables.call_count == 1
         catalog.commit_prepared.assert_not_called()
+
+
+class TestStagedPreparedReconciliation:
+    @patch("millpond.hoglake.metrics")
+    def test_lost_response_then_expired_receipt_replays_prepared_commit(self, mock_metrics):
+        columns = [
+            _col("uuid", "string", 1, 1),
+            _col("event", "string", 2, 2),
+            _col("team_id", "long", 3, 3),
+            _col("properties", "string", 4, 4),
+            _col("_inserted_at", "timestamptz", 5, 5),
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        inner, client, catalog, ns, table = _sink(columns=columns)
+        catalog.commit_prepared.side_effect = [
+            httpx.ReadTimeout("response lost"),
+            MagicMock(snapshot_id=7, schema_version=1),
+        ]
+        conversion = staged.convert([b'{"uuid":"a","event":"e","team_id":7,"source_id":"s1","copy_id":"c1"}'])
+        assert conversion.table is not None
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        lookup_calls = []
+
+        def lookup(keys):
+            lookup_calls.append(tuple(keys))
+            if len(lookup_calls) > 1:
+                return ()
+            return [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        offsets = (("events_json", 0, 0, 0),)
+
+        with pytest.raises(httpx.ReadTimeout):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        assert inner._prepared is not None
+
+        assert sink.write(conversion.table, kafka_offsets=offsets) == 1
+
+        assert len(lookup_calls) == 1
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 2
+        assert inner._prepared is None
 
 
 class TestClientCredentialsAuth:

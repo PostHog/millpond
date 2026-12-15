@@ -183,7 +183,7 @@ def _convert_staged_buffer(
     if table is not None:
         raw_uuid = table.column(staged.EVENT_UUID_COLUMN) if staged.EVENT_UUID_COLUMN in table.column_names else None
         try:
-            coerced = _coerce_columns(table, cfg)
+            coerced = _coerce_staged_columns(table, cfg)
         except Exception as exc:
             raise staged.StagingConversionHeld(
                 f"holding staged conversion of {len(buffer.values)} message(s): {type(exc).__name__}"
@@ -205,31 +205,14 @@ def _convert_staged_buffer(
     return table
 
 
-def _consolidate_staged_pending(
-    buffer: staged.StagedConversionBuffer,
-    pending_records: int,
-) -> pa.Table:
-    """Consolidate buffered staged tables, holding incompatible schemas."""
-    conversion = buffer.consolidate()
-    counts = conversion.rejection_counts()
-    if counts:
-        summary = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
-        raise staged.StagingConversionHeld(
-            f"holding flush of {pending_records} row(s): staged conversion rejected messages ({summary})"
-        )
-    if conversion.table is None:
-        raise staged.StagingConversionHeld(f"holding flush of {pending_records} row(s): staged buffer has no rows")
-    return conversion.table
-
-
 def _staged_receipts_dsn(cfg) -> str | None:
     dsn = getattr(cfg, "clock_receipts_dsn", None)
     return dsn if isinstance(dsn, str) and dsn else None
 
 
-def _build_sink(cfg: config.Config):
+def _build_sink(cfg: config.Config, *, stream_identity=None):
     """Build the destination sink, wrapping it for staged receipts when configured."""
-    sink = sink_mod.make_sink(cfg)
+    sink = sink_mod.make_sink(cfg, stream_identity=stream_identity)
     dsn = _staged_receipts_dsn(cfg)
     if dsn is None:
         return sink
@@ -258,17 +241,25 @@ def _coerce_columns(table: pa.Table, cfg: config.Config) -> pa.Table:
     """
     if cfg.typed_columns is None:
         return table
+    if cfg.column_defaults is not None:
+        table = arrow_converter.normalize_default_names(table, [name for name, _ in cfg.column_defaults])
+    coerced = arrow_converter.coerce_typed_columns(table, cfg.typed_columns)
+    if cfg.column_defaults is not None:
+        coerced = arrow_converter.fill_column_defaults(coerced, table, cfg.column_defaults)
+    return coerced
+
+
+def _coerce_staged_columns(table: pa.Table, cfg: config.Config) -> pa.Table:
+    """Coerce staged batches while preserving private marker columns."""
+    if cfg.typed_columns is None:
+        return table
     staged_columns = []
     for name in (staged.SOURCE_PAYLOAD_COLUMN, staged.REJECTIONS_COLUMN):
         if name in table.column_names:
             index = table.schema.get_field_index(name)
             staged_columns.append((table.schema.field(index), table.column(index)))
             table = table.drop_columns([name])
-    if cfg.column_defaults is not None:
-        table = arrow_converter.normalize_default_names(table, [name for name, _ in cfg.column_defaults])
-    coerced = arrow_converter.coerce_typed_columns(table, cfg.typed_columns)
-    if cfg.column_defaults is not None:
-        coerced = arrow_converter.fill_column_defaults(coerced, table, cfg.column_defaults)
+    coerced = _coerce_columns(table, cfg)
     for field, column in staged_columns:
         coerced = coerced.append_column(field, column)
     return coerced
@@ -1293,7 +1284,14 @@ def main():
         # No connection recovery logic — if the destination fails, the pod
         # crashes and K8s restarts it. Reconnection adds complexity for no
         # benefit when the restart path already handles offset replay correctly.
-        sink = _build_sink(cfg)
+        stream_identity = None
+        recovery_state_path = getattr(cfg, "recovery_state_path", None)
+        if isinstance(recovery_state_path, str) and recovery_state_path:
+            identity_admin = consumer.make_admin_client(cfg)
+            resolve_identity = getattr(consumer, "resolve_stream_identity", None)
+            if resolve_identity is not None:
+                stream_identity = resolve_identity(identity_admin, cfg.topic)
+        sink = _build_sink(cfg, stream_identity=stream_identity)
         log.info("Sink ready: destination=%s table=%s", cfg.destination, cfg.table_label)
         kafka = consumer.create(cfg)
         lag_admin = consumer.make_admin_client(cfg)
@@ -1441,7 +1439,7 @@ def main():
                     getattr(sink, "refresh_for_held_retry", sink.reset_caches)()
                 try:
                     if staged_mode:
-                        consolidated = _consolidate_staged_pending(staged_pending, pending_records)
+                        consolidated = staged_pending.consolidate()
                     else:
                         consolidated = pa.concat_tables(pending, promote_options="default")
                     _flush(
@@ -1503,7 +1501,13 @@ def main():
         # Final flush only makes sense if both sink and kafka were created;
         # if startup failed earlier, there's no consumed data to flush.
         decision = _final_flush_decision(pending_records, loop_error, sink is not None and kafka is not None)
-        if decision == "skip":
+        if decision == "flush" and staged_mode and staged_buffer.held:
+            log.error(
+                "Skipping final flush: %d staged message(s) are held in conversion; "
+                "offsets not committed, it replays from Kafka on restart",
+                len(staged_buffer.values),
+            )
+        elif decision == "skip":
             log.error(
                 "Skipping final flush: the pending batch (%d records) failed permanently; "
                 "offsets not committed, it replays from Kafka on restart",
@@ -1512,11 +1516,13 @@ def main():
         elif decision == "flush":
             try:
                 if staged_mode:
-                    consolidated = _consolidate_staged_pending(staged_pending, pending_records)
+                    consolidated = staged_pending.consolidate()
+                    record_count = len(consolidated.table) if consolidated.table is not None else 0
                 else:
                     consolidated = pa.concat_tables(pending, promote_options="default")
+                    record_count = len(consolidated)
                 elapsed = time.monotonic() - last_flush
-                log.info("Final flush: %d records, %d bytes", len(consolidated), pending_bytes)
+                log.info("Final flush: %d records, %d bytes", record_count, pending_bytes)
                 # `final`, not the "time" default: this flush is the one
                 # SIGTERM caused, and it is the flush an operator looks
                 # for when reconciling what a pod wrote before it went

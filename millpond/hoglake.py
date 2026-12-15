@@ -1240,6 +1240,25 @@ def table_schema_for_batch(batch_schema: pa.Schema) -> pa.Schema:
     return batch_schema.append(pa.field(_INSERTED_AT, _INSERTED_AT_TYPE, nullable=True))
 
 
+def _unwritable_column_names(schema: pa.Schema) -> list[str]:
+    drop = []
+    for name in schema.names:
+        if name.lower().startswith(_HOG_RESERVED_PREFIX):
+            drop.append(name)
+        elif not SAFE_IDENTIFIER.match(name):
+            drop.append(name)
+        elif len(name) > _MAX_COLUMN_NAME_LEN:
+            drop.append(name)
+    return drop
+
+
+def _drop_unwritable_schema(schema: pa.Schema) -> pa.Schema:
+    drop = set(_unwritable_column_names(schema))
+    if not drop:
+        return schema
+    return pa.schema([field for field in schema if field.name not in drop], metadata=schema.metadata)
+
+
 def _drop_unwritable_columns(batch: pa.Table) -> pa.Table:
     """Drop columns whose names the hoglake DDL surface would refuse.
 
@@ -1252,23 +1271,20 @@ def _drop_unwritable_columns(batch: pa.Table) -> pa.Table:
       * the server-reserved `_hog` prefix — a 422 at append time would
         otherwise wedge the partition on one poison key.
     """
-    drop = []
-    for name in batch.schema.names:
+    drop = _unwritable_column_names(batch.schema)
+    for name in drop:
         if name.lower().startswith(_HOG_RESERVED_PREFIX):
             log.warning("Skipping hoglake-reserved field name: %r (the _hog prefix is server-reserved)", name)
         elif not SAFE_IDENTIFIER.match(name):
             log.warning("Skipping unsafe field name: %r", name)
-        elif len(name) > _MAX_COLUMN_NAME_LEN:
+        else:
             log.warning(
                 "Skipping over-long field name (%d chars, hoglake allows %d): %r",
                 len(name),
                 _MAX_COLUMN_NAME_LEN,
                 name,
             )
-        else:
-            continue
         metrics.records_skipped_total.labels(reason="unsafe_field_name").inc()
-        drop.append(name)
     return batch.drop_columns(drop) if drop else batch
 
 
@@ -2024,12 +2040,19 @@ class HoglakeSink:
 
     def prepare_staged_generation(self, batch_schema: pa.Schema) -> str:
         """Ensure the destination table exists for the published schema and return its UUID."""
-        table = self._ensure_table(batch_schema)
+        table = self._ensure_table(_drop_unwritable_schema(batch_schema))
         if self._live_info is None:
             self._adopt_info(table.info(totals=False))
         if not isinstance(self._table_uuid, str) or not self._table_uuid:
             raise HoglakeSinkError("could not resolve hoglake table uuid after ensure")
         return self._table_uuid
+
+    def reconcile_prepared(self, kafka_offsets: tuple[tuple[str, int, int, int], ...] | None = None) -> int | None:
+        """Replay a held prepared commit for this exact Kafka identity, if one exists."""
+        identity = tuple(kafka_offsets) if kafka_offsets else None
+        if identity is None or self._prepared is None or self._prepared_offsets != identity:
+            return None
+        return self._commit_prepared()
 
     def write(
         self,

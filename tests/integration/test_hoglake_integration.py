@@ -3004,7 +3004,7 @@ class TestStagedSink:
         consolidated = buffer.consolidate()
         assert consolidated.table is None
 
-        sink = staged.StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        sink = staged.StagedSink(inner, receipt_lookup=lambda keys: ())
         kafka = MagicMock()
         try:
             with pytest.raises(staged.StagingConversionHeld) as held:
@@ -3055,7 +3055,7 @@ class TestStagedSink:
                 for key in keys
             ]
 
-        sink = staged.StagedSink(inner, target_generation="events-v1", receipt_lookup=lookup)
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
         kafka = MagicMock()
         try:
             _flush(
@@ -3342,6 +3342,60 @@ class TestStagedSink:
         assert rows.column("uuid").to_pylist() == ["base"]
         assert "team_id" not in rows.column_names
         assert "inserted_at" not in rows.column_names
+
+    def test_lost_commit_response_replays_after_receipt_lookup_is_empty(self, hog_stack, client):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        conversion = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-1",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                )
+            ]
+        )
+        assert conversion.table is not None
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        lookup_calls = []
+
+        def lookup(keys):
+            lookup_calls.append(tuple(keys))
+            if len(lookup_calls) > 1:
+                return ()
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        offsets = (("events_json", 0, 0, 0),)
+        http = inner._client._http
+        real = http.request
+        state = {"dropped": False}
+
+        def request(method, url, **kwargs):
+            response = real(method, url, **kwargs)
+            if not state["dropped"] and method == "POST" and "/commit" in str(url):
+                state["dropped"] = True
+                raise httpx.ReadTimeout("response lost in transit", request=response.request)
+            return response
+
+        http.request = request
+        try:
+            with pytest.raises(httpx.ReadTimeout):
+                sink.write(conversion.table, kafka_offsets=offsets, trigger="size")
+            assert sink.write(conversion.table, kafka_offsets=offsets, trigger="size") == 1
+        finally:
+            inner.close()
+
+        assert state["dropped"] is True
+        assert len(lookup_calls) == 1
+        assert _record_count(client, cfg) == 1
 
     def test_recreated_destination_table_fails_closed_before_publication(self, hog_stack, client):
         cfg = _fresh()
