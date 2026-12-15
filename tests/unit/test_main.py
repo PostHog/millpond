@@ -644,6 +644,8 @@ class _StagedKafka:
 
 
 class _RecordingSink:
+    generation = "0e0b6c8e-0000-0000-0000-000000000001"
+
     def __init__(self):
         self.writes = []
         self.closed = False
@@ -655,10 +657,24 @@ class _RecordingSink:
         pass
 
     def prepare_staged_generation(self, schema):
-        return "0e0b6c8e-0000-0000-0000-000000000001"
+        return self.generation
 
     def staged_generation(self):
-        return "0e0b6c8e-0000-0000-0000-000000000001"
+        return self.generation
+
+    def live_staged_generation(self):
+        return self.generation
+
+    def reconcile_staged_receipt(self, commit_key, *, expected_table_uuid=None):
+        return False
+
+    def staged_commit_key(self, table_uuid, kafka_offsets, identities, *, stream_identity=None):
+        return f"recording:{table_uuid}:{stream_identity}:{kafka_offsets}:{identities}"
+
+    def destination_scope(self):
+        from millpond.recovery import DestinationScope
+
+        return DestinationScope("catalog", self.generation, self.generation, "events_json")
 
     def row_exactness_problem(self, batch):
         return None
@@ -672,26 +688,6 @@ class _RecordingSink:
 
     def close(self):
         self.closed = True
-
-
-class _FakeStagedRecovery:
-    scope = None
-    token = None
-
-    def consume_bootstrap_sparse(self):
-        pass
-
-    def record_fetch_positions(self, *args, **kwargs):
-        pass
-
-    def record_sparse_ranges(self, *args, **kwargs):
-        pass
-
-    def record_sparse_range(self, *args, **kwargs):
-        pass
-
-    def close(self):
-        pass
 
 
 def _run_staged_main(
@@ -741,6 +737,7 @@ def _run_staged_main(
     consumer = MagicMock()
     consumer.create.return_value = kafka
     consumer.make_admin_client.return_value = MagicMock()
+    consumer.resolve_stream_identity.return_value = "stream-test"
     monkeypatch.setattr(main_module, "config", MagicMock(load=MagicMock(return_value=cfg)))
     monkeypatch.setattr(main_module, "metrics", MagicMock())
     monkeypatch.setattr(main_module, "logging_config", MagicMock())
@@ -757,8 +754,12 @@ def _run_staged_main(
             )
 
         monkeypatch.setattr(main_module, "_flush", capture_flush)
-    recovery = _FakeStagedRecovery()
-    monkeypatch.setattr(main_module.recovery_mod.RecoveryController, "open", lambda *args, **kwargs: recovery)
+    real_open = main_module.recovery_mod.RecoveryController.open
+
+    def open_recovery(_state_path, sink_arg, owner_id, **kwargs):
+        return real_open(":memory:", sink_arg, owner_id, reconcile_wait_s=0, **kwargs)
+
+    monkeypatch.setattr(main_module.recovery_mod.RecoveryController, "open", open_recovery)
 
     def seed_offsets(_recovery, _kafka, _cfg, _admin):
         positions = {}
@@ -1078,6 +1079,45 @@ class TestStagedMainWiring:
         assert inner.writes == []
         assert "Flush held (reason=staging_conversion)" in caplog.text
         assert "Final flush held" in caplog.text
+
+    def test_main_flushes_before_projection_budget_exceeds_on_sustained_schema(self, monkeypatch):
+        from datetime import UTC, datetime
+
+        monkeypatch.setattr(main_module.staged, "MAX_STAGED_PROJECTED_CELLS", 1000)
+
+        def make_poll(start):
+            return [
+                _StagedMessage(
+                    "events_json",
+                    0,
+                    start + i,
+                    (
+                        f'{{"uuid":"u{start + i}","event":"e","team_id":7,'
+                        f'"source_id":"s{start + i}","copy_id":"c{start + i}",'
+                        '"a":1,"b":2,"c":3,"d":4}'
+                    ).encode(),
+                )
+                for i in range(100)
+            ]
+
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+
+        def lookup(keys):
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
+        kafka, inner = _run_staged_main(
+            monkeypatch,
+            [make_poll(0), make_poll(100), make_poll(200)],
+            shutdown_on_call=4,
+            flush_size=10**9,
+            receipt_lookup=lookup,
+        )
+
+        assert [len(batch) for batch, _ in inner.writes] == [100, 100, 100]
+        assert len(kafka.commits) == 3
 
     def test_main_clean_poll_then_fully_rejected_poll_skips_final_flush(self, monkeypatch, caplog):
         poll1 = [

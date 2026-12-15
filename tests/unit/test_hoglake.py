@@ -6491,6 +6491,19 @@ class TestObjectPrefixUnplaceableGroups:
         assert s._prepared is None and s._prepared_skipped is None
 
     @patch("millpond.hoglake.metrics")
+    def test_require_all_rows_uses_staged_hold_for_unplaceable_groups(self, mock_metrics):
+        s, client, catalog, ns, table = _prefixed_sink()
+        s.require_row_exact_writes()
+        batch = pa.table({"uuid": ["a", "b"], "team_id": [1, None]})
+
+        with pytest.raises(hoglake.StagedRowsSkippedError) as held:
+            s.write(batch, kafka_offsets=self.OFFSETS, require_all_rows=True)
+
+        assert held.value.hold_reason == "hoglake_staged_rows_skipped"
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+    @patch("millpond.hoglake.metrics")
     def test_only_placeable_groups_reach_prepare_and_the_rest_are_counted(self, mock_metrics, caplog):
         s, client, catalog, ns, table = _prefixed_sink()
         # 2**63 does not fit the `long` column (pyarrow refuses the cast),
@@ -7398,6 +7411,20 @@ class TestAppendOnlyTableToken:
         # it answers with an assumed retention (a contract gap: options is
         # not in the `tab` allowlist).
         assert {route for _method, route in server.refused} <= {"/v1/catalogs/{catalog}/options"}
+
+    def test_staged_publication_refuses_append_only_token_without_receipt_read_permission(self, tab_server):
+        server = _TabCallerHoglake(columns=_TAB_COLUMNS)
+        inner = tab_server(server, _cfg(hoglake_auth_token="append-token", hoglake_auth_source="token"))
+        conversion = staged.convert([b'{"uuid":"u1","event":"$pageview","team_id":1,"source_id":"s1","copy_id":"c1"}'])
+        assert conversion.table is not None
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: (_ for _ in ()).throw(AssertionError("source lookup must not run")),
+        )
+        with pytest.raises(hoglake.HoglakeSinkError, match="receipt"):
+            sink.write(conversion.table, kafka_offsets=_OFFSETS)
+        assert server.commits == []
+        assert tab_server.uploads == []
 
     def test_the_commit_carries_what_the_append_check_requires(self, tab_server):
         server = _TabCallerHoglake(columns=_TAB_COLUMNS)
@@ -9340,12 +9367,42 @@ class TestStagedCommitKeyCompatibility:
             "namespace": namespace,
             "table": table,
             "table_uuid": table_uuid,
-            "stream_identity": stream_identity,
             "kafka_offsets": [list(item) for item in sorted(normalized_offsets)],
             "identities": normalized_identities,
         }
+        if stream_identity is not None:
+            payload["stream_identity"] = stream_identity
         name = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         return str(uuid.uuid5(hoglake._IDEMPOTENCY_NAMESPACE, name))
+
+    def test_staged_key_without_stream_identity_matches_base_v2_encoding(self):
+        payload = {
+            "version": hoglake.STAGED_COMMIT_KEY_VERSION,
+            "catalog": "cat",
+            "namespace": "ns",
+            "table": "tbl",
+            "table_uuid": "0e0b6c8e-0000-0000-0000-000000000001",
+            "kafka_offsets": [["topic", 0, 0, 1]],
+            "identities": [["7", "s1", "c1"]],
+        }
+        expected = str(
+            uuid.uuid5(
+                hoglake._IDEMPOTENCY_NAMESPACE,
+                json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True),
+            )
+        )
+        assert (
+            hoglake.derive_staged_commit_key(
+                catalog="cat",
+                namespace="ns",
+                table="tbl",
+                table_uuid="0e0b6c8e-0000-0000-0000-000000000001",
+                kafka_offsets=[("topic", 0, 0, 1)],
+                identities=[["7", "s1", "c1"]],
+                stream_identity=None,
+            )
+            == expected
+        )
 
     def test_staged_key_preserves_legacy_encoding_with_stream_and_escapes(self):
         identities = [
