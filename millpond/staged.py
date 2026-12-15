@@ -40,6 +40,8 @@ MAX_CANONICAL_CONTAINERS = 100_000
 MAX_CANONICAL_SCALAR_ELEMENTS = 100_000
 MAX_CANONICAL_NUMBER_BYTES = 64 * 1024
 MAX_SCAN_FAILURE_PARSE_BYTES = 64 * 1024
+MAX_STAGED_PROJECTED_FIELDS = 10_000
+MAX_STAGED_PROJECTED_CELLS = 2_000_000
 INSERTED_AT_COLUMN = "inserted_at"
 SOURCE_INSERTED_AT_VERSION_COLUMN = "_source_inserted_at_version"
 SINK_INSERTED_AT_COLUMN = "_inserted_at"
@@ -496,6 +498,20 @@ def _filter_unpreserved_uuids(
     return table.take(pa.array(keep, type=pa.int64())), [payloads[i] for i in keep]
 
 
+def _projected_conversion_exceeds_budget(records: list[dict]) -> bool:
+    """Refuse a sparse batch whose dense Arrow projection would be too large."""
+    if not records:
+        return False
+    max_fields = min(MAX_STAGED_PROJECTED_FIELDS, MAX_STAGED_PROJECTED_CELLS // len(records))
+    fields: set[str] = set()
+    for record in records:
+        for key in record:
+            fields.add(key)
+            if len(fields) > max_fields:
+                return True
+    return False
+
+
 def _convert_accepted_records(
     records: list[dict],
     payloads: list[str],
@@ -504,6 +520,10 @@ def _convert_accepted_records(
     rejections: list[str | None],
     raw_uuid_tokens: list[bytes | None],
 ) -> tuple[pa.Table | None, list[str]]:
+    if _projected_conversion_exceeds_budget(records):
+        for index in accepted_indices:
+            rejections[index] = REASON_UNSUPPORTED_PAYLOAD
+        return None, []
     try:
         table = arrow_converter.convert_records(records, json_text_columns=json_text_columns)
     except Exception:
@@ -522,6 +542,10 @@ def _convert_accepted_records(
             good_indices.append(index)
             good_tokens.append(raw_token)
         if not good_records:
+            return None, []
+        if _projected_conversion_exceeds_budget(good_records):
+            for index in good_indices:
+                rejections[index] = REASON_UNSUPPORTED_PAYLOAD
             return None, []
         try:
             table = arrow_converter.convert_records(good_records, json_text_columns=json_text_columns)
@@ -929,6 +953,13 @@ class StagingConversionHeld(FlushHeld):
     errors_total_type = "staging_conversion"
 
 
+class StagingGenerationHeld(FlushHeld):
+    """The destination incarnation changed while a staged flush was pending."""
+
+    hold_reason = "staging_generation"
+    errors_total_type = "staging_generation"
+
+
 def _rejection_summary_from_table(table: pa.Table) -> str | None:
     summaries: list[str] = []
     metadata = table.schema.metadata or {}
@@ -956,6 +987,14 @@ def _rejection_summary_from_table(table: pa.Table) -> str | None:
     return "; ".join(unique) if unique else None
 
 
+def _published_schema(schema: pa.Schema) -> pa.Schema:
+    """Schema of the rows a staged batch will publish, before receipt evidence."""
+    fields = [schema.field(i) for i, name in enumerate(schema.names) if name not in _PRIVATE_COLUMNS]
+    fields.append(pa.field(INSERTED_AT_COLUMN, INSERTED_AT_TYPE, nullable=True))
+    fields.append(pa.field(SOURCE_INSERTED_AT_VERSION_COLUMN, SOURCE_INSERTED_AT_VERSION_TYPE, nullable=False))
+    return pa.schema(fields)
+
+
 class StagedSink:
     """Sink wrapper that joins staged rows to receipts before publication.
 
@@ -969,10 +1008,17 @@ class StagedSink:
         self,
         sink,
         *,
-        target_generation: str,
+        target_generation: str | None = None,
         receipt_lookup: Callable[[Iterable[ReceiptKey]], Iterable[Receipt | Mapping[str, object]]],
     ) -> None:
-        _validate_target_generation(target_generation)
+        if target_generation is not None:
+            _validate_target_generation(target_generation)
+        if (
+            getattr(sink, "prepare_staged_generation", None) is None
+            and getattr(sink, "staged_generation", None) is None
+            and target_generation is None
+        ):
+            raise TypeError("StagedSink requires target_generation or a sink that reports its destination generation")
         require_columns = getattr(sink, "require_columns", None)
         if require_columns is None:
             raise TypeError("StagedSink requires a sink that supports require_columns()")
@@ -991,6 +1037,33 @@ class StagedSink:
         self._sink = sink
         self._target_generation = target_generation
         self._receipt_lookup = receipt_lookup
+        self._generation: str | None = None
+
+    def _accept_generation(self, generation: object) -> str:
+        if not valid_receipt_id(generation):
+            raise StagingGenerationHeld("destination sink did not return a valid table generation")
+        if self._generation is None:
+            self._generation = generation
+        elif generation != self._generation:
+            raise StagingGenerationHeld(
+                f"destination table generation changed from {self._generation} to {generation}; "
+                "refusing staged publication against a recreated destination"
+            )
+        return self._generation
+
+    def _resolve_generation(self, batch: pa.Table) -> str:
+        prepare = getattr(self._sink, "prepare_staged_generation", None)
+        if callable(prepare):
+            return self._accept_generation(prepare(_published_schema(batch.schema)))
+        live = getattr(self._sink, "staged_generation", None)
+        if callable(live):
+            generation = live()
+            if generation is None:
+                raise StagingGenerationHeld("live destination table is missing; refusing staged publication")
+            return self._accept_generation(generation)
+        if self._target_generation is None:
+            raise StagingGenerationHeld("destination sink did not report a table generation")
+        return self._target_generation
 
     def write(self, batch: pa.Table | StagedConversion, **write_kwargs) -> int:
         if isinstance(batch, StagedConversion):
@@ -1018,12 +1091,13 @@ class StagedSink:
             if EVENT_UUID_COLUMN in batch.column_names:
                 required[EVENT_UUID_COLUMN] = batch.schema.field(EVENT_UUID_COLUMN).type
             self._sink.require_columns(required)
-        row_keys = _row_keys(batch, self._target_generation)
+        generation = self._resolve_generation(batch)
+        row_keys = _row_keys(batch, generation)
         keys = _unique_receipt_keys(row_keys)
         plan = _plan_receipt_join(
             batch,
             self._receipt_lookup(keys),
-            target_generation=self._target_generation,
+            target_generation=generation,
             row_keys=row_keys,
         )
         if plan.blocked_reason:
@@ -1038,6 +1112,22 @@ class StagedSink:
             return 0
         drop = [name for name in _PRIVATE_COLUMNS if name in joined.ready.column_names]
         published = joined.ready.drop_columns(drop)
+        staged_key_fn = getattr(self._sink, "staged_commit_key", None)
+        if callable(staged_key_fn):
+            identities = []
+            for key, reason in row_keys:
+                if key is None or reason is not None:
+                    identities = None
+                    break
+                identities.append((key.team_id, key.source_id, key.copy_id))
+            kafka_offsets = write_kwargs.get("kafka_offsets")
+            staged_key = None
+            if identities is not None and kafka_offsets:
+                identities.sort()
+                staged_key = staged_key_fn(generation, kafka_offsets, tuple(identities))
+            if staged_key is not None:
+                write_kwargs["commit_key"] = staged_key
+            write_kwargs["expected_table_uuid"] = generation
         return self._sink.write(published, **write_kwargs)
 
     def reset_caches(self) -> None:

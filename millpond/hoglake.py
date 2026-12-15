@@ -73,6 +73,7 @@ matters at 3am:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import random
@@ -82,6 +83,7 @@ import uuid
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from urllib.parse import quote
 
 import httpx
 import pyarrow as pa
@@ -443,6 +445,51 @@ _WRITE_BASE_DELAY_S = 1.0
 # Never change it: doing so re-randomizes every in-flight flush's
 # identity and reopens the duplicate window for exactly one restart.
 _IDEMPOTENCY_NAMESPACE = uuid.UUID("6f1b6d2e-4c5a-5f3e-9b7a-2d8c1e0a4f77")
+STAGED_COMMIT_KEY_VERSION = "staged-v2"
+
+
+def derive_staged_commit_key(
+    *,
+    catalog: str,
+    namespace: str,
+    table: str,
+    table_uuid: str | None,
+    kafka_offsets: Iterable[Iterable[object]] | None,
+    identities: Iterable[Iterable[object]] | None = None,
+) -> str | None:
+    """Derive a staged-only commit key from the table generation and delivered copies."""
+    if not isinstance(table_uuid, str) or not table_uuid or not kafka_offsets:
+        return None
+    normalized_offsets: list[tuple[str, int, int, int]] = []
+    for item in kafka_offsets:
+        to_wire = getattr(item, "to_wire", None)
+        if callable(to_wire):
+            item = to_wire()
+        elif all(hasattr(item, attr) for attr in ("topic", "partition", "first", "last")):
+            item = (item.topic, item.partition, item.first, item.last)
+        topic, partition, first, last = item
+        normalized_offsets.append((str(topic), int(partition), int(first), int(last)))
+    offsets = sorted(normalized_offsets)
+    normalized_identities: list[list[object]] = []
+    for item in identities or ():
+        normalized_identities.append(
+            [part if isinstance(part, (str, int)) and not isinstance(part, bool) else str(part) for part in item]
+        )
+    normalized_identities.sort(
+        key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    )
+    payload = {
+        "version": STAGED_COMMIT_KEY_VERSION,
+        "catalog": catalog,
+        "namespace": namespace,
+        "table": table,
+        "table_uuid": table_uuid,
+        "kafka_offsets": [list(item) for item in offsets],
+        "identities": normalized_identities,
+    }
+    name = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return str(uuid.uuid5(_IDEMPOTENCY_NAMESPACE, name))
+
 
 # The server's 422 when a key is replayed with a payload that is not the
 # one the receipt was written for: "idempotency_key reused with a
@@ -1240,6 +1287,20 @@ def table_schema_for_batch(batch_schema: pa.Schema) -> pa.Schema:
     return batch_schema.append(pa.field(_INSERTED_AT, _INSERTED_AT_TYPE, nullable=True))
 
 
+def _drop_unwritable_schema(schema: pa.Schema) -> pa.Schema:
+    """Drop schema fields the hoglake DDL surface would refuse."""
+    drop = {
+        name
+        for name in schema.names
+        if name.lower().startswith(_HOG_RESERVED_PREFIX)
+        or not SAFE_IDENTIFIER.match(name)
+        or len(name) > _MAX_COLUMN_NAME_LEN
+    }
+    if not drop:
+        return schema
+    return pa.schema([field for field in schema if field.name not in drop], metadata=schema.metadata)
+
+
 def _drop_unwritable_columns(batch: pa.Table) -> pa.Table:
     """Drop columns whose names the hoglake DDL surface would refuse.
 
@@ -2018,12 +2079,69 @@ class HoglakeSink:
         """Hold instead of publishing if any received row would be skipped."""
         self._require_row_exact = True
 
+    def staged_generation(self) -> str | None:
+        """Return the resolved destination table UUID, if any."""
+        return self._table_uuid
+
+    def prepare_staged_generation(self, batch_schema: pa.Schema) -> str:
+        """Ensure the destination exists for the published schema and return its UUID."""
+        table = self._ensure_table(_drop_unwritable_schema(batch_schema))
+        if self._live_info is None:
+            self._adopt_info(table.info(totals=False))
+        if not isinstance(self._table_uuid, str) or not self._table_uuid:
+            raise HoglakeSinkError("could not resolve hoglake table uuid after ensure")
+        return self._table_uuid
+
+    def prepare_pinned_generation(self, expected_table_uuid: str) -> str:
+        """Resolve an existing destination pinned to one generation, never creating it."""
+        table = self._ensure_pinned_table(expected_table_uuid)
+        if self._live_info is None:
+            self._adopt_info(table.info(totals=False))
+        return table.table_uuid
+
+    def _live_destination_table_uuid(self) -> str | None:
+        """Read the live destination incarnation without totals or touching the writer handle."""
+        cfg = self._cfg
+        try:
+            namespace = _namespace_handle(self._catalog, cfg.hoglake_namespace)
+            body = namespace._catalog._client._request(
+                "GET",
+                namespace._path(f"/tables/{quote(cfg.hoglake_table, safe='')}"),
+                params={"totals": "false"},
+            )
+        except NotFoundError:
+            return None
+        if not isinstance(body, Mapping):
+            return None
+        table_uuid = body.get("table_uuid")
+        return table_uuid if isinstance(table_uuid, str) and table_uuid else None
+
+    def live_staged_generation(self) -> str | None:
+        return self._live_destination_table_uuid()
+
+    def staged_commit_key(
+        self,
+        table_uuid: str | None,
+        kafka_offsets: tuple[tuple[str, int, int, int], ...] | None,
+        identities: Sequence[Sequence[object]] | None = None,
+    ) -> str | None:
+        return derive_staged_commit_key(
+            catalog=self._cfg.hoglake_catalog,
+            namespace=self._cfg.hoglake_namespace,
+            table=self._cfg.hoglake_table,
+            table_uuid=table_uuid,
+            kafka_offsets=kafka_offsets,
+            identities=identities,
+        )
+
     def write(
         self,
         batch: pa.Table,
         *,
         kafka_offsets: tuple[tuple[str, int, int, int], ...] | None = None,
         trigger: str | None = None,
+        commit_key: str | None = None,
+        expected_table_uuid: str | None = None,
     ) -> int:
         """Publish `batch` as ONE idempotent commit.
 
@@ -2048,6 +2166,8 @@ class HoglakeSink:
         this process published nothing and `records_written_total` must
         not claim otherwise.
         """
+        if expected_table_uuid is not None and (not isinstance(expected_table_uuid, str) or not expected_table_uuid):
+            raise HoglakeSinkError("expected_table_uuid must be a non-empty string")
         check_reserved_collision(batch.schema, RESERVED_COLUMNS, "Hoglake")
         # The batch AS HANDED IN, before the unwritable columns go and
         # before `_inserted_at` is stamped on, so a poison producer key
@@ -2094,7 +2214,17 @@ class HoglakeSink:
             # payload's name onto a table it was not prepared for. The
             # payload carries its own `expected_table_uuid`; the commit
             # is where that gets judged.
-            return self._commit_prepared()
+            if expected_table_uuid is not None:
+                prepared_for = (self._prepared.get("appends") or [{}])[0].get("expected_table_uuid")
+                if prepared_for != expected_table_uuid:
+                    raise HoglakeSinkError(
+                        f"prepared payload targets table_uuid {prepared_for}, but this flush pins "
+                        f"{expected_table_uuid}; refusing to replay it"
+                    )
+            if commit_key is not None and self._prepared.get("idempotency_key") != commit_key:
+                self._discard_prepared("superseded by a different staged commit key", reason="superseded")
+            else:
+                return self._commit_prepared()
         # Anything still held at this point belongs to a flush that never
         # resolved and never will — a different offset range, or an
         # anonymous batch, which has no identity to replay under. Its
@@ -2102,8 +2232,16 @@ class HoglakeSink:
         self._discard_prepared("superseded by a new flush", reason="superseded")
 
         batch = self._stamp_inserted_at(batch)
-        table = self._ensure_table(batch.schema)
-        key = self._flush_key(self._table_uuid, kafka_offsets)
+        if expected_table_uuid is not None:
+            table = self._ensure_pinned_table(expected_table_uuid)
+        else:
+            table = self._ensure_table(batch.schema)
+        if expected_table_uuid is not None and self._table_uuid != expected_table_uuid:
+            raise HoglakeSinkError(
+                f"destination table generation changed to {self._table_uuid}, but this flush pins "
+                f"{expected_table_uuid}; refusing to prepare or commit"
+            )
+        key = commit_key or self._flush_key(self._table_uuid, kafka_offsets)
         batch = self._evolve_and_align(table, batch)
         # `_evolve_and_align` holds the flush while any change it was held
         # for is not live; past it, every one is in the table.
@@ -2116,7 +2254,13 @@ class HoglakeSink:
         # lower bound on the next, which is the right direction to err.
         prepare_started = self._monotonic()
         try:
-            payload = self._prepare_with_self_heal(table, batch, key, facts)
+            payload = self._prepare_with_self_heal(
+                table,
+                batch,
+                key,
+                facts,
+                expected_table_uuid=expected_table_uuid,
+            )
         finally:
             self._last_prepare_s = self._monotonic() - prepare_started
         if payload is None:
@@ -2134,13 +2278,24 @@ class HoglakeSink:
         self._prepared_sends = 0
         return self._commit_prepared()
 
-    def _prepare_with_self_heal(self, table, batch: pa.Table, key: str, facts: _FlushFacts) -> dict | None:
+    def _prepare_with_self_heal(
+        self,
+        table,
+        batch: pa.Table,
+        key: str,
+        facts: _FlushFacts,
+        *,
+        expected_table_uuid: str | None = None,
+    ) -> dict | None:
         """`_prepare`, retried ONCE after an alignment refusal against a
         fresh read of the destination. Split out of `write()` so the
         whole of an attempt's local work — both prepares, when there are
         two — is timed as one for `write_flush_deadline`."""
+        prepare_kwargs = {}
+        if expected_table_uuid is not None:
+            prepare_kwargs["expected_table_uuid"] = expected_table_uuid
         try:
-            return self._prepare(table, batch, key, facts)
+            return self._prepare(table, batch, key, facts, **prepare_kwargs)
         except ValidationError as e:
             # Concurrent-DDL race (found by the live integration suite):
             # another writer's add_column can land between this sink's
@@ -2164,8 +2319,13 @@ class HoglakeSink:
             # over every live file row of the table (~15M on prod-us).
             # This sink has never read one.
             self._adopt_info(table.info(totals=False))
+            if expected_table_uuid is not None and self._live_info.table_uuid != expected_table_uuid:
+                raise HoglakeSinkError(
+                    f"destination table generation changed to {self._live_info.table_uuid}, but this flush pins "
+                    f"{expected_table_uuid}; refusing to prepare under the predecessor's key"
+                )
             batch = self._null_fill_missing(batch)
-            return self._prepare(table, batch, key, facts)
+            return self._prepare(table, batch, key, facts, **prepare_kwargs)
 
     def reset_caches(self) -> None:
         """Drop the resolved table/schema handles so the next attempt
@@ -2597,7 +2757,15 @@ class HoglakeSink:
         )
         return str(uuid.uuid5(_IDEMPOTENCY_NAMESPACE, name))
 
-    def _prepare(self, table, batch: pa.Table, key: str, facts: _FlushFacts) -> dict | None:
+    def _prepare(
+        self,
+        table,
+        batch: pa.Table,
+        key: str,
+        facts: _FlushFacts,
+        *,
+        expected_table_uuid: str | None = None,
+    ) -> dict | None:
         """Encode the batch's parquet, upload it, and return the commit
         request — WITHOUT publishing it. None when every partition group
         was unplaceable under the table's object prefix (D3): nothing was
@@ -2722,6 +2890,13 @@ class HoglakeSink:
         `_count_orphans` names uris and not a prefix.
         """
         info = self._table_info(table)
+        if expected_table_uuid is not None and (
+            self._table_uuid != expected_table_uuid or info.table_uuid != expected_table_uuid
+        ):
+            raise HoglakeSinkError(
+                f"destination table generation is {info.table_uuid}, but this flush pins "
+                f"{expected_table_uuid}; refusing to prepare"
+            )
         target = columns_to_arrow_schema(info.columns, variant="json")
         self._check_required_schema(target)
         report = VariantReport()
@@ -2815,7 +2990,7 @@ class HoglakeSink:
                 # `IncarnationChangedError` is retryable, so reset_caches
                 # re-resolves and `_reconcile_specs` finally runs against
                 # the table we are writing to.
-                expected_table_uuid=self._table_uuid,
+                expected_table_uuid=expected_table_uuid or self._table_uuid,
                 # Explicit, never left to pyhoglake: its default is
                 # pyarrow's SNAPPY. See config._hoglake_compression.
                 compression=self._cfg.hoglake_compression,
@@ -3751,6 +3926,43 @@ class HoglakeSink:
             self._cfg.hoglake_s3_endpoint or "AWS default",
             self._cfg.hoglake_s3_region or "unset",
         )
+
+    def _ensure_pinned_table(self, expected_table_uuid: str):
+        """Resolve an existing table pinned to one generation, never creating it."""
+        if self._table is not None and self._handle_needs_refresh:
+            self._refresh_handle()
+        if self._table is not None:
+            if self._table_uuid != expected_table_uuid:
+                raise HoglakeSinkError(
+                    f"destination table generation changed to {self._table_uuid}, but this flush pins "
+                    f"{expected_table_uuid}; refusing to prepare or commit"
+                )
+            return self._table
+        cfg = self._cfg
+        try:
+            table = _namespace_handle(self._catalog, cfg.hoglake_namespace).table(cfg.hoglake_table)
+        except NotFoundError as e:
+            raise HoglakeSinkError(
+                f"destination table {cfg.hoglake_namespace}.{cfg.hoglake_table} is missing, "
+                f"but this flush pins generation {expected_table_uuid}; refusing to recreate it"
+            ) from e
+        if table.table_uuid != expected_table_uuid:
+            raise HoglakeSinkError(
+                f"destination table generation changed to {table.table_uuid}, but this flush pins "
+                f"{expected_table_uuid}; refusing to prepare or commit"
+            )
+        log.info("Hoglake table %s.%s already exists", cfg.hoglake_namespace, cfg.hoglake_table)
+        info = table.info(totals=False)
+        if info.table_uuid != expected_table_uuid:
+            raise HoglakeSinkError(
+                f"destination table generation changed to {info.table_uuid}, but this flush pins "
+                f"{expected_table_uuid}; refusing to prepare or commit"
+            )
+        self._adopt_info(info)
+        self._reconcile_specs(table, info)
+        self._table = table
+        self._table_uuid = table.table_uuid
+        return table
 
     def _ensure_table(self, batch_schema: pa.Schema):
         """Resolve (or create) namespace -> table, tolerating concurrent

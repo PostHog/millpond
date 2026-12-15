@@ -525,6 +525,18 @@ class TestStagedConversion:
         assert result.table is None
         assert result.rejections == (staged.REASON_UNSUPPORTED_PAYLOAD,)
 
+    def test_sparse_batch_projection_is_bounded_before_arrow_conversion(self):
+        messages = []
+        for row in range(100):
+            record = {f"field_{row}_{column}": column for column in range(250)}
+            record.update(uuid=f"u{row}", team_id=7, source_id="s1", copy_id=f"c{row}")
+            messages.append(orjson.dumps(record))
+
+        result = staged.convert(messages)
+
+        assert result.table is None
+        assert result.rejections == (staged.REASON_UNSUPPORTED_PAYLOAD,) * len(messages)
+
     def test_payload_beyond_conversion_limits_is_rejected_per_message(self):
         deep = _nested_message(300, source_id="deep", copy_id="c1")
         valid = _message(uuid="b", source_id="s2", copy_id="c2")
