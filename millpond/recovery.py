@@ -1574,10 +1574,10 @@ class RecoveryLedger:
                 if self._has_expired_exclusion_outcome(
                     conn,
                     token.scope.key,
-                    planned_copy.topic,
-                    planned_copy.partition,
-                    planned_copy.offset,
-                    planned_copy.copy_id,
+                    planned_entry.topic,
+                    planned_entry.partition,
+                    planned_entry.offset,
+                    planned_entry.copy_id,
                     now,
                 ):
                     continue
