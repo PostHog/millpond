@@ -966,17 +966,29 @@ class RecoveryLedger:
             ).fetchone()
             if row is not None and int(row[0]) >= r.first:
                 return True
+            checkpoint = conn.execute(
+                """
+                SELECT start_offset, committed_offset FROM checkpoints
+                WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                """,
+                (scope_key, r.topic, r.partition),
+            ).fetchone()
+            if checkpoint is not None:
+                start, committed = int(checkpoint[0]), int(checkpoint[1])
+                if committed > start and r.first < committed and r.last >= start:
+                    return True
         return False
 
-    def _unproven_overlap(
+    def _state_overlap(
         self,
         conn: sqlite3.Connection,
         scope_key: str,
         ranges: tuple[OffsetRange, ...],
+        state: str,
     ) -> OffsetRange | None:
         rows = conn.execute(
-            "SELECT ranges_json FROM flushes WHERE scope_key = ? AND state = 'unproven'",
-            (scope_key,),
+            "SELECT ranges_json FROM flushes WHERE scope_key = ? AND state = ?",
+            (scope_key, state),
         ).fetchall()
         for (ranges_json,) in rows:
             for old in (OffsetRange.from_wire(x) for x in json.loads(ranges_json)):
@@ -988,6 +1000,43 @@ class RecoveryLedger:
                         and old.first <= r.last
                     ):
                         return old
+        return None
+
+    def _unproven_overlap(
+        self,
+        conn: sqlite3.Connection,
+        scope_key: str,
+        ranges: tuple[OffsetRange, ...],
+    ) -> OffsetRange | None:
+        return self._state_overlap(conn, scope_key, ranges, "unproven")
+
+    def _uncertain_overlap(
+        self,
+        conn: sqlite3.Connection,
+        scope_key: str,
+        ranges: tuple[OffsetRange, ...],
+    ) -> OffsetRange | None:
+        return self._state_overlap(conn, scope_key, ranges, STATE_UNCERTAIN)
+
+    def _excluded_planned_copy(
+        self,
+        conn: sqlite3.Connection,
+        scope_key: str,
+        planned: tuple[PublishedCopy, ...],
+        now: float,
+    ) -> PublishedCopy | None:
+        for copy in planned:
+            rows = conn.execute(
+                """
+                SELECT outcome, expires_at FROM outcomes
+                WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                  AND offset_value = ? AND copy_id IN (?, '')
+                """,
+                (scope_key, copy.topic, copy.partition, copy.offset, copy.copy_id),
+            ).fetchall()
+            for outcome, expires_at in rows:
+                if outcome == "excluded" and (expires_at is None or float(expires_at) > now):
+                    return copy
         return None
 
     def begin_flush(
@@ -1024,6 +1073,11 @@ class RecoveryLedger:
         now = self._now()
         with self._tx() as conn:
             self._require_owner(conn, token)
+            excluded = self._excluded_planned_copy(conn, token.scope.key, planned, now)
+            if excluded is not None:
+                raise OutcomeConflictError(
+                    f"planned copy {excluded!r} is covered by a verified exclusion; refusing to submit it"
+                )
             existing = conn.execute(
                 """
                 SELECT flush_id, ranges_json, commit_key, state, generation,
@@ -1076,6 +1130,12 @@ class RecoveryLedger:
                         f"flush range {normalized!r} overlaps unproven range {unproven!r}; "
                         "refusing to replay uncertain copies until the outcome is verified"
                     )
+                uncertain = self._uncertain_overlap(conn, token.scope.key, normalized)
+                if uncertain is not None:
+                    raise UnsupportedRecoveryTransformError(
+                        f"flush range {normalized!r} overlaps uncertain range {uncertain!r}; "
+                        "refusing changed flush boundaries until the submission is reconciled"
+                    )
                 # An aborted attempt can be retried under the current owner.
                 flush_id = existing[0]
                 conn.execute(
@@ -1116,6 +1176,12 @@ class RecoveryLedger:
                 raise UnsupportedRecoveryTransformError(
                     f"flush range {normalized!r} overlaps unproven range {unproven!r}; "
                     "refusing to replay uncertain copies until the outcome is verified"
+                )
+            uncertain = self._uncertain_overlap(conn, token.scope.key, normalized)
+            if uncertain is not None:
+                raise UnsupportedRecoveryTransformError(
+                    f"flush range {normalized!r} overlaps uncertain range {uncertain!r}; "
+                    "refusing changed flush boundaries until the submission is reconciled"
                 )
             if self._committed_overlap(conn, token.scope.key, normalized):
                 raise OverlappingCommittedRangeError(
@@ -2495,13 +2561,22 @@ class RecoveryLedger:
     ) -> None:
         """Drop per-offset rows already covered by the checkpoint.
 
-        Committed intervals stay (merged), deterministic copy proofs are
-        recorded as compact ranges, and non-expired exclusion rows stay
-        until their replay expiry. Deterministic and per-copy proofs below
-        the checkpoint are dropped unless a retained outcome still
-        references them, so proofs are bounded by the uncheckpointed
-        window plus outstanding references.
+        Committed intervals that end before the checkpoint boundary are
+        closed and dropped; the single interval touching the boundary is
+        retained so a future contiguous commit can still merge with it.
+        Deterministic copy proofs are recorded as compact ranges, and
+        non-expired exclusion rows stay until their replay expiry.
+        Deterministic and per-copy proofs below the checkpoint are dropped
+        unless a retained outcome still references them, so proofs are
+        bounded by the uncheckpointed window plus outstanding references.
         """
+        conn.execute(
+            """
+            DELETE FROM committed_intervals
+            WHERE scope_key = ? AND topic = ? AND partition_id = ? AND last_offset < ?
+            """,
+            (scope_key, topic, partition, committed_offset - 1),
+        )
         keep_sql = """
             SELECT offset_value FROM outcomes
             WHERE scope_key = ? AND topic = ? AND partition_id = ?
