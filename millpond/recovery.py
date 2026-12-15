@@ -737,12 +737,16 @@ class RecoveryLedger:
         scope_key: str,
         ranges: tuple[OffsetRange, ...],
         state: str,
+        *,
+        exclude_flush_id: str | None = None,
     ) -> OffsetRange | None:
         rows = conn.execute(
-            "SELECT ranges_json FROM flushes WHERE scope_key = ? AND state = ?",
+            "SELECT flush_id, ranges_json FROM flushes WHERE scope_key = ? AND state = ?",
             (scope_key, state),
         ).fetchall()
-        for (ranges_json,) in rows:
+        for flush_id, ranges_json in rows:
+            if exclude_flush_id is not None and flush_id == exclude_flush_id:
+                continue
             for old in (OffsetRange.from_wire(x) for x in json.loads(ranges_json)):
                 for r in ranges:
                     if (
@@ -769,6 +773,14 @@ class RecoveryLedger:
         ranges: tuple[OffsetRange, ...],
     ) -> OffsetRange | None:
         return self._state_overlap(conn, scope_key, ranges, STATE_UNCERTAIN)
+
+    def _preparing_overlap(
+        self,
+        conn: sqlite3.Connection,
+        scope_key: str,
+        ranges: tuple[OffsetRange, ...],
+    ) -> OffsetRange | None:
+        return self._state_overlap(conn, scope_key, ranges, STATE_PREPARING)
 
     def _conflicting_planned_copy(
         self,
@@ -863,6 +875,12 @@ class RecoveryLedger:
                         f"flush range {normalized!r} overlaps uncertain range {uncertain!r}; "
                         "refusing changed flush boundaries until the submission is reconciled"
                     )
+                preparing = self._preparing_overlap(conn, token.scope.key, normalized)
+                if preparing is not None:
+                    raise UnsupportedRecoveryTransformError(
+                        f"flush range {normalized!r} overlaps preparing range {preparing!r}; "
+                        "retry the existing flush or wait for its preparation to finish"
+                    )
                 # An aborted attempt can be retried under the current owner.
                 flush_id = existing[0]
                 conn.execute(
@@ -904,6 +922,12 @@ class RecoveryLedger:
                 raise UnsupportedRecoveryTransformError(
                     f"flush range {normalized!r} overlaps uncertain range {uncertain!r}; "
                     "refusing changed flush boundaries until the submission is reconciled"
+                )
+            preparing = self._preparing_overlap(conn, token.scope.key, normalized)
+            if preparing is not None:
+                raise UnsupportedRecoveryTransformError(
+                    f"flush range {normalized!r} overlaps preparing range {preparing!r}; "
+                    "retry the existing flush or wait for its preparation to finish"
                 )
             if self._committed_overlap(conn, token.scope.key, normalized):
                 raise OverlappingCommittedRangeError(
@@ -1057,6 +1081,36 @@ class RecoveryLedger:
                 return True
         return False
 
+    def _has_expired_exclusion_outcome(
+        self,
+        conn: sqlite3.Connection,
+        scope_key: str,
+        topic: str,
+        partition: int,
+        offset: int,
+        copy_id: str,
+        now: float,
+    ) -> bool:
+        rows = conn.execute(
+            """
+            SELECT copy_id, outcome, deletion_revision, expires_at
+            FROM outcomes
+            WHERE scope_key = ? AND topic = ? AND partition_id = ?
+              AND offset_value = ? AND copy_id IN (?, '')
+            """,
+            (scope_key, topic, partition, offset, copy_id),
+        ).fetchall()
+        for row_copy_id, outcome, deletion_revision, expires_at in rows:
+            if (
+                outcome == "excluded"
+                and row_copy_id == copy_id
+                and deletion_revision
+                and expires_at is not None
+                and now >= expires_at
+            ):
+                return True
+        return False
+
     def mark_committed(
         self,
         token: OwnershipToken,
@@ -1073,7 +1127,10 @@ class RecoveryLedger:
         the sink published.  Every expected copy in the attempt ranges must
         be either in ``published_copies`` or already carry a non-commit
         outcome (excluded, outside selection, already handled, rejected);
-        anything unaccounted fails closed and credits nothing.
+        an expired temporary exclusion leaves the checkpoint blocked until
+        fresh evidence arrives instead of rolling back a sibling copy's
+        publication proof. Anything else unaccounted fails closed and credits
+        nothing.
         """
         now = self._now()
         published = _normalize_published_copies(published_copies)
@@ -1140,6 +1197,16 @@ class RecoveryLedger:
                     now,
                 ):
                     continue
+                if self._has_expired_exclusion_outcome(
+                    conn,
+                    token.scope.key,
+                    planned_copy.topic,
+                    planned_copy.partition,
+                    planned_copy.offset,
+                    planned_copy.copy_id,
+                    now,
+                ):
+                    continue
                 raise UnsupportedRecoveryTransformError(
                     f"planned copy {planned_copy!r} is not accounted for by a published copy or a "
                     "verified non-commit outcome"
@@ -1151,6 +1218,10 @@ class RecoveryLedger:
                     if (topic, partition, offset, copy_id) in published_ids:
                         continue
                     if self._has_non_commit_outcome(conn, token.scope.key, topic, partition, offset, copy_id, now):
+                        continue
+                    if self._has_expired_exclusion_outcome(
+                        conn, token.scope.key, topic, partition, offset, copy_id, now
+                    ):
                         continue
                     raise UnsupportedRecoveryTransformError(
                         f"delivery {topic}:{partition}:{offset} copy {copy_id!r} is not accounted for "
@@ -1233,7 +1304,7 @@ class RecoveryLedger:
         with self._tx() as conn:
             self._require_owner(conn, token)
             row = conn.execute(
-                "SELECT state FROM flushes WHERE flush_id = ? AND scope_key = ?",
+                "SELECT state, ranges_json FROM flushes WHERE flush_id = ? AND scope_key = ?",
                 (attempt.flush_id, token.scope.key),
             ).fetchone()
             if row is None:
@@ -1243,6 +1314,20 @@ class RecoveryLedger:
                 return
             if state != STATE_PREPARING:
                 raise ValueError(f"flush attempt {attempt.flush_id} is already {state}")
+            ranges = tuple(OffsetRange.from_wire(x) for x in json.loads(row[1]))
+            for competing_state in (STATE_PREPARING, STATE_UNCERTAIN, "unproven"):
+                overlap = self._state_overlap(
+                    conn,
+                    token.scope.key,
+                    ranges,
+                    competing_state,
+                    exclude_flush_id=attempt.flush_id,
+                )
+                if overlap is not None:
+                    raise UnsupportedRecoveryTransformError(
+                        f"flush attempt {attempt.flush_id} overlaps {competing_state} range "
+                        f"{overlap!r}; refusing to submit overlapping attempts"
+                    )
             conn.execute(
                 "UPDATE flushes SET state = ? WHERE flush_id = ?",
                 (STATE_UNCERTAIN, attempt.flush_id),
@@ -2282,26 +2367,139 @@ class RecoveryLedger:
                 """,
                 (scope_key, topic, partition, committed_offset),
             )
+
+    def _prune_resolved_flushes(self, conn: sqlite3.Connection, scope_key: str) -> None:
+        checkpoint_rows = conn.execute(
+            "SELECT topic, partition_id, committed_offset FROM checkpoints WHERE scope_key = ?",
+            (scope_key,),
+        ).fetchall()
+        checkpoints = {(str(row[0]), int(row[1])): int(row[2]) for row in checkpoint_rows}
         rows = conn.execute(
             "SELECT flush_id, ranges_json FROM flushes WHERE scope_key = ? AND state NOT IN (?, ?, ?)",
             (scope_key, STATE_PREPARING, STATE_UNCERTAIN, "unproven"),
         ).fetchall()
         for flush_id, ranges_json in rows:
             ranges = [OffsetRange.from_wire(x) for x in json.loads(ranges_json)]
-            covered = True
-            for r in ranges:
-                cp = conn.execute(
-                    """
-                    SELECT committed_offset FROM checkpoints
-                    WHERE scope_key = ? AND topic = ? AND partition_id = ?
-                    """,
-                    (scope_key, r.topic, r.partition),
-                ).fetchone()
-                if cp is None or int(cp[0]) <= r.last:
-                    covered = False
-                    break
-            if covered:
+            if all(
+                (r.topic, r.partition) in checkpoints and checkpoints[(r.topic, r.partition)] > r.last for r in ranges
+            ):
                 conn.execute("DELETE FROM flushes WHERE flush_id = ?", (flush_id,))
+
+    def _advance_partition_checkpoint(
+        self,
+        conn: sqlite3.Connection,
+        token: OwnershipToken,
+        topic: str,
+        partition: int,
+        now: float,
+        pending_ranges: list[OffsetRange],
+        plan_cache: dict[str, set[tuple[str, int, int, str]] | None],
+    ) -> int | None:
+        row = conn.execute(
+            """
+            SELECT committed_offset, next_position FROM checkpoints
+            WHERE scope_key = ? AND topic = ? AND partition_id = ?
+            """,
+            (token.scope.key, topic, partition),
+        ).fetchone()
+        if row is None:
+            return None
+        committed, next_position = int(row[0]), row[1]
+        pending_spans = [(r.first, r.last) for r in pending_ranges if r.topic == topic and r.partition == partition]
+        sparse_ranges = [
+            (int(first), int(last))
+            for first, last in conn.execute(
+                """
+                SELECT first_offset, last_offset FROM sparse_ranges
+                WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                ORDER BY first_offset, last_offset
+                """,
+                (token.scope.key, topic, partition),
+            ).fetchall()
+        ]
+        sparse_index = 0
+        candidate = committed
+        while True:
+            if next_position is not None and candidate >= int(next_position):
+                break
+            while sparse_index < len(sparse_ranges) and sparse_ranges[sparse_index][1] < candidate:
+                sparse_index += 1
+            if sparse_index < len(sparse_ranges):
+                sparse_first, sparse_last = sparse_ranges[sparse_index]
+                if sparse_first <= candidate <= sparse_last:
+                    end = sparse_last
+                    if next_position is not None:
+                        end = min(end, int(next_position) - 1)
+                    if end < candidate:
+                        break
+                    if any(first <= end and candidate <= last for first, last in pending_spans):
+                        break
+                    candidate = end + 1
+                    continue
+            delivery = conn.execute(
+                """
+                SELECT kind, copies_json FROM deliveries
+                WHERE scope_key = ? AND topic = ? AND partition_id = ? AND offset_value = ?
+                """,
+                (token.scope.key, topic, partition, candidate),
+            ).fetchone()
+            if delivery is None:
+                break
+            kind, copies_json = delivery
+            if any(first <= candidate <= last for first, last in pending_spans):
+                break
+            if kind == "sparse":
+                candidate += 1
+                continue
+            copies = json.loads(copies_json)
+            if not copies:
+                break
+            if not all(
+                self._outcome_valid(
+                    conn,
+                    token.scope.key,
+                    topic,
+                    partition,
+                    candidate,
+                    copy_id,
+                    now,
+                    plan_cache,
+                )
+                for copy_id in copies
+            ):
+                break
+            candidate += 1
+        if candidate > committed:
+            conn.execute(
+                """
+                UPDATE checkpoints SET committed_offset = ?, updated_at = ?
+                WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                """,
+                (candidate, now, token.scope.key, topic, partition),
+            )
+            self._prune_below_checkpoint(conn, token.scope.key, topic, partition, candidate, now)
+        return candidate
+
+    def advance_checkpoints(
+        self,
+        token: OwnershipToken,
+        partitions: Iterable[tuple[str, int]],
+    ) -> dict[tuple[str, int], int | None]:
+        pairs = list(dict.fromkeys((str(topic), int(partition)) for topic, partition in partitions))
+        if not pairs:
+            return {}
+        now = self._now()
+        result: dict[tuple[str, int], int | None] = {}
+        with self._tx() as conn:
+            self._require_owner(conn, token)
+            pending_ranges = self._pending_ranges(conn, token.scope.key)
+            plan_cache: dict[str, set[tuple[str, int, int, str]] | None] = {}
+            for topic, partition in pairs:
+                result[(topic, partition)] = self._advance_partition_checkpoint(
+                    conn, token, topic, partition, now, pending_ranges, plan_cache
+                )
+            self._prune_resolved_flushes(conn, token.scope.key)
+        return result
 
     def advance_checkpoint(
         self,
@@ -2309,100 +2507,7 @@ class RecoveryLedger:
         topic: str,
         partition: int,
     ) -> int | None:
-        now = self._now()
-        with self._tx() as conn:
-            self._require_owner(conn, token)
-            row = conn.execute(
-                """
-                SELECT committed_offset, next_position FROM checkpoints
-                WHERE scope_key = ? AND topic = ? AND partition_id = ?
-                """,
-                (token.scope.key, topic, partition),
-            ).fetchone()
-            if row is None:
-                return None
-            committed, next_position = int(row[0]), row[1]
-            pending_ranges = self._pending_ranges(conn, token.scope.key)
-            sparse_ranges = [
-                (int(first), int(last))
-                for first, last in conn.execute(
-                    """
-                    SELECT first_offset, last_offset FROM sparse_ranges
-                    WHERE scope_key = ? AND topic = ? AND partition_id = ?
-                    ORDER BY first_offset, last_offset
-                    """,
-                    (token.scope.key, topic, partition),
-                ).fetchall()
-            ]
-            sparse_index = 0
-            plan_cache: dict[str, set[tuple[str, int, int, str]] | None] = {}
-            candidate = committed
-            while True:
-                if next_position is not None and candidate >= int(next_position):
-                    break
-                while sparse_index < len(sparse_ranges) and sparse_ranges[sparse_index][1] < candidate:
-                    sparse_index += 1
-                if sparse_index < len(sparse_ranges):
-                    sparse_first, sparse_last = sparse_ranges[sparse_index]
-                    if sparse_first <= candidate <= sparse_last:
-                        end = sparse_last
-                        if next_position is not None:
-                            end = min(end, int(next_position) - 1)
-                        if end < candidate:
-                            break
-                        if any(
-                            r.topic == topic and r.partition == partition and r.first <= end and candidate <= r.last
-                            for r in pending_ranges
-                        ):
-                            break
-                        candidate = end + 1
-                        continue
-                delivery = conn.execute(
-                    """
-                    SELECT kind, copies_json FROM deliveries
-                    WHERE scope_key = ? AND topic = ? AND partition_id = ? AND offset_value = ?
-                    """,
-                    (token.scope.key, topic, partition, candidate),
-                ).fetchone()
-                if delivery is None:
-                    break
-                kind, copies_json = delivery
-                if any(
-                    r.topic == topic and r.partition == partition and r.first <= candidate <= r.last
-                    for r in pending_ranges
-                ):
-                    break
-                if kind == "sparse":
-                    candidate += 1
-                    continue
-                copies = json.loads(copies_json)
-                if not copies:
-                    break
-                if not all(
-                    self._outcome_valid(
-                        conn,
-                        token.scope.key,
-                        topic,
-                        partition,
-                        candidate,
-                        copy_id,
-                        now,
-                        plan_cache,
-                    )
-                    for copy_id in copies
-                ):
-                    break
-                candidate += 1
-            if candidate > committed:
-                conn.execute(
-                    """
-                    UPDATE checkpoints SET committed_offset = ?, updated_at = ?
-                    WHERE scope_key = ? AND topic = ? AND partition_id = ?
-                    """,
-                    (candidate, now, token.scope.key, topic, partition),
-                )
-                self._prune_below_checkpoint(conn, token.scope.key, topic, partition, candidate, now)
-            return candidate
+        return self.advance_checkpoints(token, [(topic, partition)]).get((str(topic), int(partition)))
 
     def checkpoint(self, scope: DestinationScope, topic: str, partition: int) -> CheckpointState | None:
         row = self._conn.execute(
@@ -2673,8 +2778,10 @@ class RecoveryController:
                             "recovery publication plan; refusing to credit a reused receipt"
                         )
                     self.ledger.mark_committed(self.token, attempt, published_copies=attempt.planned_copies)
-                    for topic, partition in sorted({(r.topic, r.partition) for r in attempt.ranges}):
-                        self.ledger.advance_checkpoint(self.token, topic, partition)
+                    self.ledger.advance_checkpoints(
+                        self.token,
+                        sorted({(r.topic, r.partition) for r in attempt.ranges}),
+                    )
                 elif outcome == "not_committed":
                     self.ledger.mark_aborted(self.token, attempt, verified_not_committed=True)
                 else:
@@ -2922,6 +3029,10 @@ class RecoveryController:
             source_clock_us=source_clock_us,
             source_clock_present=source_clock_present,
         )
+
+    def advance_checkpoints(self, partitions: Iterable[tuple[str, int]]) -> dict[tuple[str, int], int | None]:
+        token = self._require_bound()
+        return self.ledger.advance_checkpoints(token, partitions)
 
     def advance_checkpoint(self, topic: str, partition: int) -> int | None:
         token = self._require_bound()

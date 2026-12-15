@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from unittest.mock import MagicMock, patch
 
@@ -263,6 +264,91 @@ class TestOwnershipFencing:
             ledger.begin_flush(token, [("events", 0, 10, 10)], commit_key="key-1", planned_copies=[copy], exact=False)
         same = ledger.begin_flush(token, [("events", 0, 10, 10)], commit_key="key-1", planned_copies=[copy], exact=True)
         assert same.flush_id == first.flush_id
+        ledger.close()
+
+    def test_begin_flush_rejects_overlapping_preparing_attempt_and_allows_identical_retry(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        planned = [_copy("events", 0, offset) for offset in (10, 11, 12)]
+        first = ledger.begin_flush(
+            token,
+            [("events", 0, 10, 12)],
+            commit_key="key-1",
+            planned_copies=planned,
+            exact=True,
+        )
+        with pytest.raises(UnsupportedRecoveryTransformError, match="overlaps preparing"):
+            ledger.begin_flush(
+                token,
+                [("events", 0, 10, 13)],
+                commit_key="key-2",
+                planned_copies=[*planned, _copy("events", 0, 13)],
+                exact=True,
+            )
+        retry = ledger.begin_flush(
+            token,
+            [("events", 0, 10, 12)],
+            commit_key="key-1",
+            planned_copies=planned,
+            exact=True,
+        )
+        assert retry.flush_id == first.flush_id
+        assert retry.state == "preparing"
+        ledger.close()
+
+    def test_mark_submitted_rechecks_competing_attempts_atomically(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        scope = _scope()
+        token = ledger.acquire(scope, "w1")
+        planned = [_copy("events", 0, offset) for offset in (10, 11, 12)]
+        first = ledger.begin_flush(
+            token,
+            [("events", 0, 10, 12)],
+            commit_key="key-1",
+            planned_copies=planned,
+            exact=True,
+        )
+        with ledger._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO flushes
+                    (flush_id, scope_key, flush_key, generation, owner_id, ranges_json,
+                     planned_copies_json, exact, commit_key, state, created_at, resolved_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    "legacy-competing",
+                    scope.key,
+                    "legacy-competing",
+                    token.generation,
+                    token.owner_id,
+                    json.dumps([OffsetRange("events", 0, 10, 13).to_wire()]),
+                    "[]",
+                    1,
+                    "key-2",
+                    "preparing",
+                    1.0,
+                ),
+            )
+        for competing_state in ("preparing", "uncertain", "unproven"):
+            with ledger._tx() as conn:
+                conn.execute(
+                    "UPDATE flushes SET state = ? WHERE flush_id = 'legacy-competing'",
+                    (competing_state,),
+                )
+            with pytest.raises(UnsupportedRecoveryTransformError, match=f"overlaps {competing_state}"):
+                ledger.mark_submitted(token, first)
+            assert (
+                ledger._conn.execute("SELECT state FROM flushes WHERE flush_id = ?", (first.flush_id,)).fetchone()[0]
+                == "preparing"
+            )
+        with ledger._tx() as conn:
+            conn.execute("DELETE FROM flushes WHERE flush_id = 'legacy-competing'")
+        ledger.mark_submitted(token, first)
+        assert (
+            ledger._conn.execute("SELECT state FROM flushes WHERE flush_id = ?", (first.flush_id,)).fetchone()[0]
+            == "uncertain"
+        )
         ledger.close()
 
     def test_aborted_flush_cannot_reopen_over_committed_interval(self, tmp_path):
@@ -957,6 +1043,37 @@ class TestCheckpointRecovery:
         assert counts == {"deliveries": 0, "outcomes": 0, "flushes": 0}
         ledger.close()
 
+    def test_checkpoint_batch_prunes_resolved_flush_once(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        scope = _scope()
+        token = ledger.acquire(scope, "w1")
+        partition_count = 200
+        ranges = [("events", partition, 10, 10) for partition in range(partition_count)]
+        planned = [_copy("events", partition, 10) for partition in range(partition_count)]
+        for copy in planned:
+            ledger.record_delivery(token, copy.topic, copy.partition, copy.offset, [copy.copy_id])
+        attempt = ledger.begin_flush(token, ranges, planned_copies=planned, exact=True)
+        ledger.mark_committed(token, attempt, published_copies=planned)
+
+        statements = []
+        ledger._conn.set_trace_callback(statements.append)
+        try:
+            first = ledger.advance_checkpoints(token, [(r[0], r[1]) for r in ranges[:-1]])
+            assert ledger._conn.execute("SELECT count(*) FROM flushes").fetchone()[0] == 1
+            second = ledger.advance_checkpoints(token, [(r[0], r[1]) for r in ranges[-1:]])
+        finally:
+            ledger._conn.set_trace_callback(None)
+        assert set(first.values()) == {11}
+        assert second == {("events", partition_count - 1): 11}
+        assert ledger._conn.execute("SELECT count(*) FROM flushes").fetchone()[0] == 0
+        checkpoint_selects = [
+            statement
+            for statement in statements
+            if "FROM checkpoints" in statement and statement.lstrip().upper().startswith("SELECT")
+        ]
+        assert len(checkpoint_selects) <= partition_count + 4
+        ledger.close()
+
     def test_non_expired_exclusion_survives_prune_until_expiry(self, tmp_path):
         clock = _Clock(100.0)
         ledger = RecoveryLedger(tmp_path / "state.db", now=clock)
@@ -1135,6 +1252,77 @@ class TestPublishedCopyCredit:
         ).fetchall()
         assert rows == [("c1", "excluded"), ("c2", "committed")]
         ledger.close()
+
+    def test_expired_sibling_exclusion_keeps_published_copy_proof_on_restart(self, tmp_path):
+        clock = _Clock(100.0)
+        scope = _scope()
+        path = tmp_path / "state.db"
+        ledger = RecoveryLedger(path, now=clock)
+        token = ledger.acquire(scope, "w1")
+        ledger.record_delivery(token, "events", 0, 10, ["c1", "c2"])
+        selection = SealedSelection(
+            "rev-1",
+            team_id=7,
+            copy_ids=frozenset({"c1"}),
+            cutoff_us=50,
+            expires_at=110.0,
+        )
+        ledger.record_verified_exclusion(
+            token,
+            "events",
+            0,
+            10,
+            "c1",
+            selection,
+            team_id=7,
+            source_clock_us=50,
+            source_clock_present=True,
+        )
+        copy = PublishedCopy("events", 0, 10, "c2")
+        key = derive_commit_key(scope, [("events", 0, 10, 10)], planned_copies=[copy])
+        attempt = ledger.begin_flush(
+            token,
+            [("events", 0, 10, 10)],
+            commit_key=key,
+            planned_copies=[copy],
+            exact=True,
+        )
+        ledger.mark_submitted(token, attempt)
+        # Catalog commit happened before the local finalization; the
+        # temporary exclusion expires before the restart reconciles it.
+        clock.value = 111.0
+        ledger.close()
+
+        sink = _FakeSink(scope, outcomes=["committed"])
+        ctrl = RecoveryController.open(path, sink, "w2", now=clock, reconcile_wait_s=0)
+        assert [a.flush_id for a in sink.reconcile_calls] == [attempt.flush_id]
+        assert ctrl.is_committed("events", 0, 10)
+        assert ctrl.checkpoint("events", 0).committed_offset == 10
+        rows = ctrl.ledger._conn.execute(
+            "SELECT copy_id, outcome FROM outcomes WHERE scope_key = ? ORDER BY copy_id",
+            (scope.key,),
+        ).fetchall()
+        assert rows == [("c1", "excluded"), ("c2", "committed")]
+        fresh = SealedSelection(
+            "rev-2",
+            team_id=7,
+            copy_ids=frozenset({"c1"}),
+            cutoff_us=60,
+            expires_at=200.0,
+        )
+        ctrl.record_verified_exclusion(
+            "events",
+            0,
+            10,
+            "c1",
+            fresh,
+            team_id=7,
+            source_clock_us=50,
+            source_clock_present=True,
+        )
+        assert ctrl.advance_checkpoint("events", 0) == 11
+        assert ctrl.checkpoint("events", 0).committed_offset == 11
+        ctrl.close()
 
     def test_non_exact_attempt_cannot_be_committed(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")

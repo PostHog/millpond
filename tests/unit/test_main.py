@@ -482,7 +482,7 @@ class TestFlushErrorDistinction:
                 {},
                 verify=verify,
             )
-        fake_recovery.advance_checkpoint.assert_called_once_with("topic", 0)
+        fake_recovery.advance_checkpoints.assert_called_once_with([("topic", 0)])
         kafka.commit.assert_not_called()
         assert sparse_progress == set()
 
