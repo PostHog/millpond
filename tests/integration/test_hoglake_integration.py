@@ -6287,6 +6287,7 @@ class TestStagedRecoveryLive:
         try:
             scope = ctrl.ensure_bound(sink, table_a.schema)
             deliveries = [(topic, 0, 0, "c1")]
+            ctrl.record_delivery(topic, 0, 0, ["c1"])
             staged_plan = self._staged_plan_for(table_a, deliveries, scope.generation)
             planned = tuple(entry.projection for entry in staged_plan)
             ranges = ((topic, 0, 0, 0),)
