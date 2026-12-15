@@ -4235,6 +4235,209 @@ class TestStagedSink:
         finally:
             inner.close()
 
+    def test_fresh_sink_replays_durable_staged_receipt_after_evidence_expiry(self, hog_stack, client):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        conversion = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-1",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                )
+            ]
+        )
+        assert conversion.table is not None
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        offsets = (("events_json", 0, 0, 0),)
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ],
+        )
+        try:
+            assert sink.write(conversion.table, kafka_offsets=offsets, trigger="size") == 1
+        finally:
+            inner.close()
+        assert _record_count(client, cfg) == 1
+        assert len(_snapshots(client, cfg)) == 1
+
+        fresh_inner = HoglakeSink(cfg)
+        fresh_sink = staged.StagedSink(
+            fresh_inner,
+            receipt_lookup=lambda keys: (_ for _ in ()).throw(AssertionError("source lookup must not run")),
+        )
+        kafka = MagicMock()
+        try:
+            _flush(
+                fresh_sink,
+                cfg,
+                kafka,
+                conversion.table,
+                conversion.table.nbytes,
+                1,
+                {("events_json", 0): (0, 0)},
+                1.0,
+            )
+        finally:
+            fresh_inner.close()
+        kafka.commit.assert_called_once()
+        assert _record_count(client, cfg) == 1
+        assert len(_snapshots(client, cfg)) == 1
+
+    def test_fresh_sink_recreated_table_does_not_confirm_old_staged_receipt(self, hog_stack, client):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        conversion = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-1",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                )
+            ]
+        )
+        assert conversion.table is not None
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        offsets = (("events_json", 0, 0, 0),)
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ],
+        )
+        try:
+            assert sink.write(conversion.table, kafka_offsets=offsets, trigger="size") == 1
+            old_uuid = _table(client, cfg).table_uuid
+            _table(client, cfg).drop(**_EXTERNAL_DROP)
+            ns = client.catalog(cfg.hoglake_catalog).namespace(cfg.hoglake_namespace)
+            reborn = ns.create_table(
+                cfg.hoglake_table,
+                table_schema_for_batch(pa.table({"uuid": ["x"], "event": ["x"], "team_id": [7]}).schema),
+            )
+            assert reborn.table_uuid != old_uuid
+        finally:
+            inner.close()
+
+        fresh_inner = HoglakeSink(cfg)
+        lookup_calls = []
+        fresh_sink = staged.StagedSink(
+            fresh_inner,
+            receipt_lookup=lambda keys: lookup_calls.append(tuple(keys)) or (),
+        )
+        kafka = MagicMock()
+        try:
+            with pytest.raises(staged.StagingEvidenceHeld):
+                _flush(
+                    fresh_sink,
+                    cfg,
+                    kafka,
+                    conversion.table,
+                    conversion.table.nbytes,
+                    1,
+                    {("events_json", 0): (0, 0)},
+                    1.0,
+                )
+        finally:
+            fresh_inner.close()
+        kafka.commit.assert_not_called()
+        assert len(lookup_calls) == 1
+        assert _record_count(client, cfg) == 0
+
+    def test_ordinary_publication_receipt_does_not_satisfy_staged_replay(self, hog_stack, client):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        topic = "events_json"
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        ordinary = pa.table(
+            {
+                "uuid": ["event-1"],
+                "event": ["pageview"],
+                "team_id": [7],
+                "properties": ["{}"],
+                "inserted_at": pa.array([clock], type=staged.INSERTED_AT_TYPE),
+                "_source_inserted_at_version": pa.array([1], type=pa.int16()),
+            }
+        )
+        offsets = ((topic, 0, 0, 0),)
+        assert inner.write(ordinary, kafka_offsets=offsets, trigger="size") == 1
+        ordinary_key = inner._flush_key(_table(client, cfg).table_uuid, offsets)
+        conversion = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-1",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                )
+            ]
+        )
+        assert conversion.table is not None
+        lookup_calls = []
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: lookup_calls.append(tuple(keys)) or (),
+        )
+        kafka = MagicMock()
+        try:
+            with pytest.raises(staged.StagingEvidenceHeld):
+                _flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    conversion.table,
+                    conversion.table.nbytes,
+                    1,
+                    {(topic, 0): (0, 0)},
+                    1.0,
+                )
+        finally:
+            inner.close()
+        kafka.commit.assert_not_called()
+        assert len(lookup_calls) == 1
+        assert _record_count(client, cfg) == 1
+        identities = staged._staged_identities(conversion.table, _table(client, cfg).table_uuid)
+        assert sink.commit_key is not None
+        staged_key = inner.staged_commit_key(_table(client, cfg).table_uuid, offsets, identities)
+        assert staged_key is not None and staged_key != ordinary_key
+
+    def test_raw_numeric_uuid_rounding_is_rejected_through_actual_conversion(self, hog_stack, client):
+        cfg = _fresh()
+        conversion = staged.convert(
+            [b'{"uuid":9007199254740995.0,"event":"pageview","team_id":7,"source_id":"s1","copy_id":"c1"}']
+        )
+        assert conversion.table is None
+        assert conversion.rejections == (staged.REASON_UNSUPPORTED_PAYLOAD,)
+        kafka = MagicMock()
+        with pytest.raises(staged.StagingConversionHeld):
+            _flush(
+                staged.StagedSink(HoglakeSink(cfg), receipt_lookup=lambda keys: ()),
+                cfg,
+                kafka,
+                conversion,
+                1,
+                1,
+                {("events_json", 0): (0, 0)},
+                1.0,
+            )
+        kafka.commit.assert_not_called()
+        with pytest.raises(NotFoundError):
+            _table(client, cfg).info(totals=False)
+
 
 class TestStagedRecoveryLive:
     """Staged receipt publication and destination-scoped recovery together."""
@@ -4637,3 +4840,134 @@ class TestStagedRecoveryLive:
         finally:
             restarted.close()
             restarted_inner.close()
+
+    def test_staged_recovery_fresh_sink_replays_after_source_expiry(self, hog_stack, client, tmp_path):
+        from millpond.recovery import RecoveryController
+
+        cfg = _fresh(sort_by=None)
+        topic = cfg.topic
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        inner = HoglakeSink(cfg)
+        table = self._conversion(("copy-b", "copy-a"))
+        sink = self._sink(inner, clock)
+        ctrl = RecoveryController.open(
+            tmp_path / "recovery.db",
+            sink,
+            "w1",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        kafka = MagicMock()
+        try:
+            _flush(
+                sink,
+                cfg,
+                kafka,
+                table,
+                table.nbytes,
+                len(table),
+                {(topic, 0): (0, 1)},
+                1.0,
+                "size",
+                recovery=ctrl,
+                pending_deliveries=[(topic, 0, 0, "copy-b"), (topic, 0, 1, "copy-a")],
+            )
+            assert ctrl.checkpoint(topic, 0).committed_offset == 2
+            assert _record_count(client, cfg) == 2
+            assert len(_snapshots(client, cfg)) == 1
+        finally:
+            ctrl.close()
+            inner.close()
+
+        fresh_inner = HoglakeSink(cfg)
+        fresh_sink = staged.StagedSink(
+            fresh_inner,
+            receipt_lookup=lambda keys: (_ for _ in ()).throw(AssertionError("source lookup must not run")),
+        )
+        fresh_ctrl = RecoveryController.open(
+            tmp_path / "fresh.db",
+            fresh_sink,
+            "w2",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        fresh_kafka = MagicMock()
+        try:
+            _flush(
+                fresh_sink,
+                cfg,
+                fresh_kafka,
+                table,
+                table.nbytes,
+                len(table),
+                {(topic, 0): (0, 1)},
+                1.0,
+                "size",
+                recovery=fresh_ctrl,
+                pending_deliveries=[(topic, 0, 0, "copy-b"), (topic, 0, 1, "copy-a")],
+            )
+            assert fresh_ctrl.checkpoint(topic, 0).committed_offset == 2
+            committed = fresh_kafka.commit.call_args.kwargs["offsets"]
+            assert [(tp.topic, tp.partition, tp.offset) for tp in committed] == [(topic, 0, 2)]
+            assert _record_count(client, cfg) == 2
+            assert len(_snapshots(client, cfg)) == 1
+        finally:
+            fresh_ctrl.close()
+            fresh_inner.close()
+
+    def test_staged_recovery_rejects_ordinary_publication_receipt(self, hog_stack, client, tmp_path):
+        from millpond.recovery import PublishedCopy, RecoveryController
+
+        cfg = _fresh(sort_by=None)
+        topic = cfg.topic
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        inner = HoglakeSink(cfg)
+        ordinary = pa.table(
+            {
+                "uuid": ["event-1"],
+                "event": ["pageview"],
+                "team_id": [7],
+                "properties": ["{}"],
+                "inserted_at": pa.array([clock], type=staged.INSERTED_AT_TYPE),
+                "_source_inserted_at_version": pa.array([1], type=pa.int16()),
+            }
+        )
+        offsets = ((topic, 0, 0, 0),)
+        assert inner.write(ordinary, kafka_offsets=offsets, trigger="size") == 1
+        ordinary_key = inner._flush_key(_table(client, cfg).table_uuid, offsets)
+        table = self._conversion(("copy-a",))
+        sink = self._sink(inner, clock)
+        ctrl = RecoveryController.open(
+            tmp_path / "recovery.db",
+            sink,
+            "w1",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        kafka = MagicMock()
+        try:
+            _flush(
+                sink,
+                cfg,
+                kafka,
+                table,
+                table.nbytes,
+                len(table),
+                {(topic, 0): (0, 0)},
+                1.0,
+                "size",
+                recovery=ctrl,
+                pending_deliveries=[(topic, 0, 0, "copy-a")],
+            )
+            assert sink.last_write_was_replay() is False
+            assert ctrl.checkpoint(topic, 0).committed_offset == 1
+            assert _record_count(client, cfg) == 2
+            assert len(_snapshots(client, cfg)) == 2
+            scope = ctrl.scope
+            planned = [PublishedCopy(topic, 0, 0, "copy-a")]
+            staged_key = sink.commit_key(scope, ((topic, 0, 0, 0),), planned_copies=planned)
+            assert staged_key is not None and staged_key != ordinary_key
+            assert not sink.commit_key_matches(scope, ((topic, 0, 0, 0),), planned, ordinary_key)
+        finally:
+            ctrl.close()
+            inner.close()

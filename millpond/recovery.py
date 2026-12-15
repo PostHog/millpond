@@ -365,6 +365,28 @@ def commit_key_matches_plan(
     return commit_key == _derive_legacy_commit_key(scope, ranges, planned_copies=planned_copies)
 
 
+def commit_key_matches_sink(
+    sink: Any,
+    scope: DestinationScope,
+    ranges: Iterable[OffsetRange | Sequence[Any]],
+    planned_copies: Iterable[PublishedCopy | Sequence[Any]] | None,
+    commit_key: str | None,
+) -> bool:
+    """Whether ``commit_key`` binds this plan according to the sink's own semantics.
+
+    Staged sinks expose a staged-only verifier that rejects ordinary writer
+    keys and legacy recovery keys; other sinks keep the recovery plan check.
+    """
+    normalized = tuple((r.topic, r.partition, r.first, r.last) for r in _normalize_ranges(ranges))
+    verifier = getattr(sink, "commit_key_matches", None)
+    if callable(verifier):
+        try:
+            return bool(verifier(scope, normalized, planned_copies, commit_key))
+        except Exception:
+            return False
+    return commit_key_matches_plan(scope, normalized, planned_copies, commit_key)
+
+
 def _flush_key(scope_key: str, ranges: tuple[OffsetRange, ...]) -> str:
     raw = json.dumps([scope_key, [r.to_wire() for r in ranges]], separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -2384,7 +2406,8 @@ class RecoveryController:
                             f"pending flush {attempt.flush_id} is not an exact row-preserving attempt; "
                             "refusing to credit its deliveries"
                         )
-                    if not commit_key_matches_plan(
+                    if not commit_key_matches_sink(
+                        self.sink,
                         self.scope,
                         attempt.ranges,
                         attempt.planned_copies,

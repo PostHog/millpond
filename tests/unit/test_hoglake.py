@@ -394,6 +394,7 @@ def _mock_stack(columns, partition_spec=None, sort_spec=None):
     """(client, catalog, ns, table) MagicMocks wired the way pyhoglake
     resolves them. `columns` is the live table schema."""
     client = MagicMock()
+    client._request.side_effect = NotFoundError("no receipt", status_code=404)
     catalog = MagicMock()
     ns = MagicMock()
     table = MagicMock()
@@ -7759,6 +7760,32 @@ class TestRequiredColumns:
         catalog.commit_prepared.assert_not_called()
 
     @patch("millpond.hoglake.metrics")
+    def test_required_uuid_not_null_destination_holds_on_missing_or_null_uuid(self, mock_metrics):
+        columns = [
+            _col("uuid", "string", 1, 1, nullable=False),
+            *[c for c in _EVENTS_COLUMNS if c.name != "uuid"],
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        s, client, catalog, ns, table = _sink(columns=columns)
+        s.require_columns(self._TYPES)
+        s.require_columns_when_present(("uuid",))
+        missing = self._evidence_batch().drop_columns(["uuid"])
+        explicit_null = self._evidence_batch().set_column(
+            self._evidence_batch().schema.get_field_index("uuid"),
+            pa.field("uuid", pa.string(), nullable=True),
+            pa.array([None], type=pa.string()),
+        )
+
+        for batch in (missing, explicit_null):
+            with pytest.raises(hoglake.RequiredColumnsRefusedError, match="NOT NULL") as held:
+                s.write(batch)
+            assert held.value.hold_reason == "hoglake_required_columns"
+
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+    @patch("millpond.hoglake.metrics")
     def test_required_uuid_present_in_batch_cannot_be_dropped(self, mock_metrics):
         columns = [c for c in _EVENTS_COLUMNS if c.name != "uuid"] + [
             _col("inserted_at", "timestamptz", 6, 6),
@@ -8065,6 +8092,7 @@ class TestStagedPreparedReconciliation:
             sink.write(conversion.table, kafka_offsets=offsets)
         assert inner._prepared is not None
         key = inner._prepared["idempotency_key"]
+        client._request.side_effect = None
         client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
 
         assert sink.write(conversion.table, kafka_offsets=offsets) == 1
@@ -8209,6 +8237,7 @@ class TestStagedPreparedReconciliation:
         body = {**receipt}
         if body.get("operation_id") == "key":
             body["operation_id"] = key
+        client._request.side_effect = None
         client._request.return_value = body
 
         with pytest.raises(hoglake.HoglakeSinkError, match="malformed commit receipt"):
@@ -8218,6 +8247,238 @@ class TestStagedPreparedReconciliation:
         assert catalog.commit_prepared.call_count == 1
         assert table.prepare_append_tables.call_count == 1
         assert inner._prepared is not None
+
+    @patch("millpond.hoglake.metrics")
+    def test_staged_fresh_sink_reconciles_durable_receipt_after_source_expiry(self, mock_metrics):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        lookup_calls = []
+
+        def lookup(keys):
+            lookup_calls.append(tuple(keys))
+            if len(lookup_calls) > 1:
+                return ()
+            return [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        offsets = (("events_json", 0, 0, 0),)
+        assert sink.write(conversion.table, kafka_offsets=offsets) == 1
+        key = catalog.commit_prepared.call_args.args[0]["idempotency_key"]
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+        with patch("millpond.hoglake.HoglakeClient", return_value=client):
+            fresh_inner = hoglake.HoglakeSink(_cfg())
+        fresh_sink = staged.StagedSink(fresh_inner, receipt_lookup=lookup)
+
+        assert fresh_sink.write(conversion.table, kafka_offsets=offsets) == 1
+        assert len(lookup_calls) == 1
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+        assert fresh_sink.last_write_was_replay() is True
+
+    @patch("millpond.main.time")
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
+    def test_staged_fresh_sink_replay_commits_kafka_offsets_without_upload(self, mock_metrics, mock_server, mock_time):
+        from millpond import main
+
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        lookup_calls = []
+
+        def lookup(keys):
+            lookup_calls.append(tuple(keys))
+            if len(lookup_calls) > 1:
+                return ()
+            return [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        offsets = (("events_json", 0, 0, 0),)
+        assert sink.write(conversion.table, kafka_offsets=offsets) == 1
+        key = catalog.commit_prepared.call_args.args[0]["idempotency_key"]
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+        with patch("millpond.hoglake.HoglakeClient", return_value=client):
+            fresh_inner = hoglake.HoglakeSink(_cfg())
+        fresh_sink = staged.StagedSink(fresh_inner, receipt_lookup=lambda keys: ())
+        kafka = MagicMock()
+
+        main._flush(
+            fresh_sink,
+            _cfg(),
+            kafka,
+            conversion.table,
+            100,
+            1,
+            {("events_json", 0): (0, 0)},
+            1.0,
+        )
+
+        kafka.commit.assert_called_once()
+        assert len(lookup_calls) == 1
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+        assert ns.create_table.call_count == 0
+
+    @patch("millpond.main.time")
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
+    def test_staged_fresh_sink_recreated_table_does_not_confirm_old_receipt(self, mock_metrics, mock_server, mock_time):
+        from millpond import main
+
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)],
+        )
+        offsets = (("events_json", 0, 0, 0),)
+        assert sink.write(conversion.table, kafka_offsets=offsets) == 1
+        old_key = catalog.commit_prepared.call_args.args[0]["idempotency_key"]
+
+        def receipt_request(method, path):
+            if path.endswith("/" + old_key):
+                return {"operation_id": old_key, "snapshot_id": 7, "schema_version": 1}
+            raise NotFoundError("no receipt", status_code=404)
+
+        client._request.side_effect = receipt_request
+        recreated = "0e0b6c8e-0000-0000-0000-000000000099"
+        columns = self._columns()
+        _set_info(table, _FakeInfo(columns=tuple(columns), table_uuid=recreated))
+        table.table_uuid = recreated
+        with patch("millpond.hoglake.HoglakeClient", return_value=client):
+            fresh_inner = hoglake.HoglakeSink(_cfg())
+        fresh_sink = staged.StagedSink(fresh_inner, receipt_lookup=lambda keys: ())
+        kafka = MagicMock()
+
+        with pytest.raises(staged.StagingEvidenceHeld):
+            main._flush(
+                fresh_sink,
+                _cfg(),
+                kafka,
+                conversion.table,
+                100,
+                1,
+                {("events_json", 0): (0, 0)},
+                1.0,
+            )
+
+        kafka.commit.assert_not_called()
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+        assert ns.create_table.call_count == 0
+
+    @patch("millpond.main.time")
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
+    def test_staged_replay_rejects_ordinary_filtered_publication_receipt(self, mock_metrics, mock_server, mock_time):
+        from millpond import main
+
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        offsets = (("events_json", 0, 0, 0),)
+        ordinary_batch = pa.table({"uuid": ["a"], "event": ["e"], "team_id": [7], "properties": ["{}"]})
+        assert inner.write(ordinary_batch, kafka_offsets=offsets) == 1
+        ordinary_key = catalog.commit_prepared.call_args.args[0]["idempotency_key"]
+
+        def receipt_request(method, path):
+            if path.endswith("/" + ordinary_key):
+                return {"operation_id": ordinary_key, "snapshot_id": 7, "schema_version": 1}
+            raise NotFoundError("no receipt", status_code=404)
+
+        client._request.side_effect = receipt_request
+        conversion = self._conversion()
+        lookup_calls = []
+
+        def lookup(keys):
+            lookup_calls.append(tuple(keys))
+            return ()
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        kafka = MagicMock()
+        with pytest.raises(staged.StagingEvidenceHeld):
+            main._flush(sink, _cfg(), kafka, conversion.table, 100, 1, {("events_json", 0): (0, 0)}, 1.0)
+
+        kafka.commit.assert_not_called()
+        assert len(lookup_calls) == 1
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+        identities = staged._staged_identities(conversion.table, TABLE_UUID)
+        staged_key = inner.staged_commit_key(TABLE_UUID, offsets, identities)
+        assert staged_key is not None and staged_key != ordinary_key
+
+    def test_staged_commit_key_verifier_binds_planned_copies_and_rejects_ordinary(self):
+        inner, _client, _catalog, _ns, _table = _sink(columns=self._columns())
+        sink = staged.StagedSink(inner, receipt_lookup=lambda keys: ())
+        scope = MagicMock(generation=TABLE_UUID)
+        offsets = (("events_json", 0, 0, 1),)
+        planned = [
+            MagicMock(topic="events_json", partition=0, offset=0, copy_id="c1"),
+            MagicMock(topic="events_json", partition=0, offset=1, copy_id="c2"),
+        ]
+        key = sink.commit_key(scope, offsets, planned_copies=planned)
+        assert key is not None
+        assert sink.commit_key_matches(scope, offsets, planned, key)
+        ordinary = inner._flush_key(TABLE_UUID, offsets)
+        assert key != ordinary
+        assert not sink.commit_key_matches(scope, offsets, planned, ordinary)
+        other = [MagicMock(topic="events_json", partition=0, offset=0, copy_id="c1")]
+        assert not sink.commit_key_matches(scope, offsets, other, key)
+        assert not sink.commit_key_matches(scope, offsets, planned, None)
+
+    def test_staged_explicit_commit_key_replays_fresh_sink_receipt(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        scope = MagicMock(generation=TABLE_UUID)
+        offsets = (("events_json", 0, 0, 0),)
+        planned = [MagicMock(topic="events_json", partition=0, offset=0, copy_id="c1")]
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [
+                staged.Receipt(7, TABLE_UUID, "s1", "c1", datetime(2026, 3, 1, tzinfo=UTC), 1)
+            ],
+        )
+        planned_key = sink.commit_key(scope, offsets, planned_copies=planned)
+        assert planned_key is not None
+        assert sink.write(conversion.table, kafka_offsets=offsets, commit_key=planned_key) == 1
+        assert catalog.commit_prepared.call_args.args[0]["idempotency_key"] == planned_key
+
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": planned_key, "snapshot_id": 7, "schema_version": 1}
+        with patch("millpond.hoglake.HoglakeClient", return_value=client):
+            fresh_inner = hoglake.HoglakeSink(_cfg())
+        fresh_sink = staged.StagedSink(
+            fresh_inner,
+            receipt_lookup=lambda keys: (_ for _ in ()).throw(AssertionError("source lookup")),
+        )
+        assert (
+            fresh_sink.write(
+                conversion.table, kafka_offsets=offsets, commit_key=planned_key, expected_table_uuid=TABLE_UUID
+            )
+            == 1
+        )
+        assert fresh_sink.last_write_was_replay() is True
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+        assert ns.create_table.call_count == 0
+
+    def test_staged_explicit_ordinary_commit_key_is_rejected_before_lookup(self):
+        inner, _client, _catalog, _ns, _table = _sink(columns=self._columns())
+        offsets = (("events_json", 0, 0, 0),)
+        ordinary_batch = pa.table({"uuid": ["a"], "event": ["e"], "team_id": [7], "properties": ["{}"]})
+        assert inner.write(ordinary_batch, kafka_offsets=offsets) == 1
+        ordinary_key = inner._flush_key(TABLE_UUID, offsets)
+        conversion = self._conversion()
+        lookup_calls = []
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: lookup_calls.append(tuple(keys)) or (),
+        )
+        with pytest.raises(staged.StagingEvidenceHeld, match="ordinary writer publication"):
+            sink.write(conversion.table, kafka_offsets=offsets, commit_key=ordinary_key)
+        assert lookup_calls == []
 
     @patch("millpond.main.time")
     @patch("millpond.main.server")
@@ -8245,6 +8506,7 @@ class TestStagedPreparedReconciliation:
         with pytest.raises(httpx.ReadTimeout):
             sink.write(conversion.table, kafka_offsets=offsets)
         key = inner._prepared["idempotency_key"]
+        client._request.side_effect = None
         client._request.return_value = {"operation_id": key, "snapshot_id": 7}
 
         kafka = MagicMock()

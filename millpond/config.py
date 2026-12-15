@@ -1774,6 +1774,19 @@ def load() -> Config:
             raise RuntimeError("MILLPOND_CLOCK_RECEIPTS_DSN requires MILLPOND_DESTINATION=hoglake")
         if filter_keep_field is not None or filter_drop_field is not None:
             raise RuntimeError("MILLPOND_CLOCK_RECEIPTS_DSN cannot be used with record filters")
+        staged_owned = {
+            "inserted_at",
+            "_source_inserted_at_version",
+            "_inserted_at",
+            "_source_payload_digest",
+            "_staged_rejections",
+        }
+        for name, _ in column_defaults or ():
+            if name.casefold() in staged_owned:
+                raise RuntimeError(
+                    f"MILLPOND_COLUMN_DEFAULTS sets a default for {name!r}, a staged receipt-owned column; "
+                    "staged mode derives receipt columns and refuses defaults for them"
+                )
     variant_columns = _load_variant_columns()
     if destination == "hoglake" and variant_columns is not None:
         # MILLPOND_VARIANT_COLUMNS is the DuckLake dual-write: a `_variant`

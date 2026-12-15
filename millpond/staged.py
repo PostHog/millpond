@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping
@@ -224,7 +225,7 @@ def _canonical_json_number(token: bytes) -> bytes:
     if not isinstance(exponent, int):
         return token
     if all(digit == 0 for digit in digits):
-        return b"0"
+        return b"-0" if sign else b"0"
     digits = list(digits)
     while len(digits) > 1 and digits[-1] == 0:
         digits.pop()
@@ -233,26 +234,17 @@ def _canonical_json_number(token: bytes) -> bytes:
     return f"{prefix}{''.join(str(digit) for digit in digits)}e{exponent}".encode("ascii")
 
 
-def _canonical_raw_source_payload(raw: bytes) -> str:
-    """Hash raw JSON bytes while preserving exact numeric tokens.
-
-    Object keys are sorted and strings are decoded so equivalent reordered
-    payloads compare equal. Repeated object keys at any depth are rejected
-    instead of collapsing to one ambiguous value. Numbers are canonicalized
-    from their exact decimal token rather than the parsed binary64 value, so
-    distinct large values that round to the same float remain distinguishable.
-    Each subtree is scanned once: object members hash into fixed-size child
-    digests, and arrays stream elements into the parent digest without
-    materializing them.
-    """
+def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> tuple[str, bytes | None]:
+    """Hash raw JSON bytes once while optionally capturing one top-level value."""
     digest = hashlib.sha256()
+    captured: bytes | None = None
 
     def skip_ws(index: int) -> int:
         while index < len(raw) and raw[index] in b" \t\r\n":
             index += 1
         return index
 
-    def scan_into(index: int, target) -> int:
+    def scan_into(index: int, target, *, top_level: bool = False) -> int:
         index = skip_ws(index)
         if index >= len(raw):
             raise ValueError("missing JSON value")
@@ -266,7 +258,7 @@ def _canonical_raw_source_payload(raw: bytes) -> str:
             target.update(b"s" + len(encoded).to_bytes(8, "big") + encoded)
             return end
         if byte == 0x7B:
-            return scan_object(index, target)
+            return scan_object(index, target, top_level=top_level)
         if byte == 0x5B:
             target.update(b"l")
             index = skip_ws(index + 1)
@@ -305,7 +297,8 @@ def _canonical_raw_source_payload(raw: bytes) -> str:
         target.update(tag + len(canonical).to_bytes(8, "big") + canonical)
         return end
 
-    def scan_object(index: int, target) -> int:
+    def scan_object(index: int, target, *, top_level: bool = False) -> int:
+        nonlocal captured
         index = skip_ws(index + 1)
         entries: dict[str, bytes] = {}
         if index < len(raw) and raw[index] == 0x7D:
@@ -327,6 +320,8 @@ def _canonical_raw_source_payload(raw: bytes) -> str:
             value_start = skip_ws(index + 1)
             child = hashlib.sha256()
             value_end = scan_into(value_start, child)
+            if top_level and capture_key is not None and key == capture_key:
+                captured = raw[value_start:value_end]
             entries[key] = child.digest()
             index = skip_ws(value_end)
             if index >= len(raw):
@@ -345,8 +340,23 @@ def _canonical_raw_source_payload(raw: bytes) -> str:
             target.update(entries[key])
         return index + 1
 
-    scan_into(0, digest)
-    return digest.hexdigest()
+    scan_into(0, digest, top_level=True)
+    return digest.hexdigest(), captured
+
+
+def _canonical_raw_source_payload(raw: bytes) -> str:
+    """Hash raw JSON bytes while preserving exact numeric tokens.
+
+    Object keys are sorted and strings are decoded so equivalent reordered
+    payloads compare equal. Repeated object keys at any depth are rejected
+    instead of collapsing to one ambiguous value. Numbers are canonicalized
+    from their exact decimal token rather than the parsed binary64 value, so
+    distinct large values that round to the same float remain distinguishable.
+    Each subtree is scanned once: object members hash into fixed-size child
+    digests, and arrays stream elements into the parent digest without
+    materializing them.
+    """
+    return _scan_raw_source_payload(raw)[0]
 
 
 def _validate_source_record(record: dict) -> str | None:
@@ -384,12 +394,46 @@ def _uuid_value_preserved(original: object, converted: object) -> bool:
     return type(original) is type(converted) and original == converted
 
 
+def _uuid_matches_raw(raw_token: bytes | None, original: object, converted: object) -> bool:
+    """Compare a converted UUID value with the exact raw JSON token when available."""
+    if raw_token is None:
+        return _uuid_value_preserved(original, converted)
+    token = raw_token.strip()
+    if token == b"null":
+        return converted is None
+    if token in (b"true", b"false"):
+        expected = token == b"true"
+        return type(converted) is bool and converted == expected
+    if token.startswith(b'"'):
+        try:
+            expected_text = orjson.loads(token)
+        except Exception:
+            return False
+        return type(converted) is str and converted == expected_text
+    try:
+        expected_number = Decimal(token.decode("ascii"))
+    except Exception:
+        return False
+    if isinstance(converted, bool) or not isinstance(converted, (int, float)):
+        return False
+    if isinstance(converted, float):
+        if not math.isfinite(converted):
+            return False
+        if expected_number == 0:
+            return converted == 0 and expected_number.is_signed() == (math.copysign(1.0, converted) < 0)
+        return Decimal.from_float(converted) == expected_number
+    if expected_number == 0:
+        return not expected_number.is_signed()
+    return Decimal(converted) == expected_number
+
+
 def _filter_unpreserved_uuids(
     table: pa.Table | None,
     records: list[dict],
     payloads: list[str],
     accepted_indices: list[int],
     rejections: list[str | None],
+    raw_uuid_tokens: list[bytes | None],
 ) -> tuple[pa.Table | None, list[str]]:
     if table is None:
         return None, []
@@ -397,8 +441,10 @@ def _filter_unpreserved_uuids(
         return table, payloads
     converted = table.column(EVENT_UUID_COLUMN).to_pylist()
     keep: list[int] = []
-    for row, (record, index, converted_value) in enumerate(zip(records, accepted_indices, converted, strict=True)):
-        if EVENT_UUID_COLUMN in record and not _uuid_value_preserved(record[EVENT_UUID_COLUMN], converted_value):
+    for row, (record, index, converted_value, raw_token) in enumerate(
+        zip(records, accepted_indices, converted, raw_uuid_tokens, strict=True)
+    ):
+        if EVENT_UUID_COLUMN in record and not _uuid_matches_raw(raw_token, record[EVENT_UUID_COLUMN], converted_value):
             rejections[index] = REASON_UNSUPPORTED_PAYLOAD
             continue
         keep.append(row)
@@ -415,6 +461,7 @@ def _convert_accepted_records(
     accepted_indices: list[int],
     json_text_columns: Collection[str],
     rejections: list[str | None],
+    raw_uuid_tokens: list[bytes | None],
 ) -> tuple[pa.Table | None, list[str]]:
     try:
         table = arrow_converter.convert_records(records, json_text_columns=json_text_columns)
@@ -422,7 +469,8 @@ def _convert_accepted_records(
         good_records: list[dict] = []
         good_payloads: list[str] = []
         good_indices: list[int] = []
-        for record, payload, index in zip(records, payloads, accepted_indices, strict=True):
+        good_tokens: list[bytes | None] = []
+        for record, payload, index, raw_token in zip(records, payloads, accepted_indices, raw_uuid_tokens, strict=True):
             try:
                 arrow_converter.convert_records([record], json_text_columns=json_text_columns)
             except Exception:
@@ -431,6 +479,7 @@ def _convert_accepted_records(
             good_records.append(record)
             good_payloads.append(payload)
             good_indices.append(index)
+            good_tokens.append(raw_token)
         if not good_records:
             return None, []
         try:
@@ -439,8 +488,8 @@ def _convert_accepted_records(
             for index in good_indices:
                 rejections[index] = REASON_UNSUPPORTED_PAYLOAD
             return None, []
-        return _filter_unpreserved_uuids(table, good_records, good_payloads, good_indices, rejections)
-    return _filter_unpreserved_uuids(table, records, payloads, accepted_indices, rejections)
+        return _filter_unpreserved_uuids(table, good_records, good_payloads, good_indices, rejections, good_tokens)
+    return _filter_unpreserved_uuids(table, records, payloads, accepted_indices, rejections, raw_uuid_tokens)
 
 
 def _rejection_summary(counts: Mapping[str, int]) -> str:
@@ -470,6 +519,7 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
     payloads: list[str] = []
     accepted_indices: list[int] = []
     rejections: list[str | None] = []
+    raw_uuid_tokens: list[bytes | None] = []
     for raw in messages:
         decoded = arrow_converter.decode_message_with_raw(raw)
         if decoded is None:
@@ -481,7 +531,7 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
             rejections.append(reason)
             continue
         try:
-            payload = _canonical_raw_source_payload(raw_json)
+            payload, raw_uuid_token = _scan_raw_source_payload(raw_json, capture_key=EVENT_UUID_COLUMN)
         except arrow_converter.DuplicateJSONKeyError:
             rejections.append(REASON_DUPLICATE_JSON_KEY)
             continue
@@ -491,9 +541,12 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
         accepted_indices.append(len(rejections))
         records.append(parsed)
         payloads.append(payload)
+        raw_uuid_tokens.append(raw_uuid_token)
         rejections.append(None)
 
-    table, payloads = _convert_accepted_records(records, payloads, accepted_indices, json_text_columns, rejections)
+    table, payloads = _convert_accepted_records(
+        records, payloads, accepted_indices, json_text_columns, rejections, raw_uuid_tokens
+    )
     if table is not None:
         table = table.append_column(
             pa.field(SOURCE_PAYLOAD_COLUMN, pa.string(), nullable=False),
@@ -634,6 +687,34 @@ def _row_keys(table: pa.Table, target_generation: str) -> list[tuple[ReceiptKey 
             continue
         keys.append((ReceiptKey(team_key, target_generation, source_id, copy_id), None))
     return keys
+
+
+def _staged_identities(table: pa.Table, target_generation: str) -> tuple[tuple[str, str, str], ...] | None:
+    """Exact delivered identities for a staged publication, or None if invalid."""
+    try:
+        row_keys = _row_keys(table, target_generation)
+    except Exception:
+        return None
+    identities: list[tuple[str, str, str]] = []
+    for key, reason in row_keys:
+        if key is None or reason is not None:
+            return None
+        identities.append((key.team_id, key.source_id, key.copy_id))
+    identities.sort()
+    return tuple(identities)
+
+
+def _staged_copy_identities(planned_copies: Iterable[object] | None) -> tuple[tuple[object, ...], ...]:
+    identities: list[tuple[object, ...]] = []
+    for item in planned_copies or ():
+        to_wire = getattr(item, "to_wire", None)
+        if callable(to_wire):
+            identities.append(tuple(to_wire()))
+        elif all(hasattr(item, attr) for attr in ("topic", "partition", "offset", "copy_id")):
+            identities.append((item.topic, item.partition, item.offset, item.copy_id))
+        else:
+            identities.append(tuple(item))
+    return tuple(identities)
 
 
 def _unique_receipt_keys(
@@ -961,6 +1042,46 @@ class StagedSink:
             raise StagingGenerationHeld("destination sink cannot report its table generation")
         return self._accept_generation(getter())
 
+    def commit_key(self, scope, kafka_offsets, planned_copies=None):
+        """Staged-only publication key bound to the live generation and planned copies.
+
+        Recovery passes the planned copies for an attempt so the key binds every
+        offset to its exact copy identity. Normal writes derive their key from
+        the staged rows' immutable ``(team_id, source_id, copy_id)`` identities.
+        """
+        staged_key_fn = getattr(self._sink, "staged_commit_key", None)
+        if callable(staged_key_fn):
+            if planned_copies is None:
+                return None
+            identities = _staged_copy_identities(planned_copies)
+            return staged_key_fn(getattr(scope, "generation", None), kafka_offsets, identities)
+        inner_commit = getattr(self._sink, "commit_key", None)
+        if callable(inner_commit):
+            return inner_commit(scope, kafka_offsets, planned_copies=planned_copies)
+        return None
+
+    def commit_key_matches(self, scope, kafka_offsets, planned_copies, commit_key) -> bool:
+        """Whether ``commit_key`` is this staged publication's exact plan key.
+
+        Recovery uses this to reject ordinary writer keys and legacy recovery
+        keys for staged attempts instead of accepting any key that merely
+        matches the generic recovery derivation.
+        """
+        if not isinstance(commit_key, str) or not commit_key:
+            return False
+        staged_key_fn = getattr(self._sink, "staged_commit_key", None)
+        if callable(staged_key_fn):
+            expected = staged_key_fn(
+                getattr(scope, "generation", None),
+                kafka_offsets,
+                _staged_copy_identities(planned_copies),
+            )
+            return expected is not None and commit_key == expected
+        inner_matches = getattr(self._sink, "commit_key_matches", None)
+        if callable(inner_matches):
+            return bool(inner_matches(scope, kafka_offsets, planned_copies, commit_key))
+        return False
+
     def write(self, batch: pa.Table | StagedConversion, **write_kwargs) -> int:
         self._last_write_copy_ids = ()
         self._inner_write_attempted = False
@@ -1007,7 +1128,59 @@ class StagedSink:
                 self._last_write_replayed = True
                 return replayed
             self._inner_write_attempted = False
+        staged_key_fn = getattr(self._sink, "staged_commit_key", None)
+        live_generation_fn = getattr(self._sink, "live_staged_generation", None)
+        staged_receipt_fn = getattr(self._sink, "reconcile_staged_receipt", None)
+        staged_key_supported = callable(staged_key_fn) and callable(live_generation_fn) and callable(staged_receipt_fn)
+        staged_key = commit_key
+        staged_key_generation: str | None = None
+        live_generation: str | None = None
+        if staged_key_supported and kafka_offsets:
+            live_generation = live_generation_fn()
+            if expected_uuid is not None and live_generation != expected_uuid:
+                raise StagingGenerationHeld(
+                    f"destination table generation is {live_generation!r}, but this staged flush is pinned "
+                    f"to {expected_uuid!r}; refusing receipt lookup or publication"
+                )
+            if live_generation is not None:
+                if staged_key is not None:
+                    ordinary_key = getattr(self._sink, "_flush_key", None)
+                    if callable(ordinary_key) and staged_key == ordinary_key(live_generation, kafka_offsets):
+                        raise StagingEvidenceHeld(
+                            "explicit commit key identifies an ordinary writer publication, not a staged one"
+                        )
+                    staged_key_generation = live_generation
+                    if staged_receipt_fn(staged_key, expected_table_uuid=live_generation):
+                        self._last_write_replayed = True
+                        return batch.num_rows
+                else:
+                    identities = _staged_identities(batch, live_generation)
+                    if identities is not None:
+                        derived = staged_key_fn(live_generation, kafka_offsets, identities)
+                        if derived is not None:
+                            staged_key = derived
+                            staged_key_generation = live_generation
+                            if staged_receipt_fn(staged_key, expected_table_uuid=live_generation):
+                                self._last_write_replayed = True
+                                return batch.num_rows
+            elif staged_key is not None:
+                raise StagingGenerationHeld(
+                    "live destination table is missing; refusing to reconcile an explicit staged commit key"
+                )
         generation = self._bind_generation(_published_schema(batch.schema))
+        if staged_key_supported and kafka_offsets:
+            if staged_key_generation is not None and staged_key_generation != generation:
+                raise StagingGenerationHeld(
+                    f"destination table generation changed from {staged_key_generation} to {generation}; "
+                    "refusing to reuse a staged commit key from another incarnation"
+                )
+            if staged_key is None:
+                identities = _staged_identities(batch, generation)
+                if identities is not None:
+                    derived = staged_key_fn(generation, kafka_offsets, identities)
+                    if derived is not None:
+                        staged_key = derived
+                        staged_key_generation = generation
         row_keys = _row_keys(batch, generation)
         keys = _unique_receipt_keys(row_keys)
         try:
@@ -1034,8 +1207,11 @@ class StagedSink:
         self._last_write_copy_ids = tuple(joined.ready.column(COPY_ID_COLUMN).to_pylist())
         drop = [name for name in _PRIVATE_COLUMNS if name in joined.ready.column_names]
         published = joined.ready.drop_columns(drop)
+        inner_write_kwargs = dict(write_kwargs)
+        if staged_key_supported and staged_key is not None:
+            inner_write_kwargs["commit_key"] = staged_key
         self._inner_write_attempted = True
-        return self._sink.write(published, **write_kwargs)
+        return self._sink.write(published, **inner_write_kwargs)
 
     def prepare_scope(self, batch_schema: pa.Schema):
         inner = getattr(self._sink, "prepare_scope", None)

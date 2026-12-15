@@ -1390,7 +1390,11 @@ def _flush(
             commit_key = commit_key_fn(recovery.scope, ranges, planned_copies=planned_copies)
         if commit_key is None:
             commit_key = recovery_mod.derive_commit_key(recovery.scope, ranges, planned_copies=planned_copies)
-        if not recovery_mod.commit_key_matches_plan(recovery.scope, ranges, planned_copies, commit_key):
+        if staged_recovery and not callable(getattr(sink, "commit_key_matches", None)):
+            raise recovery_mod.UnsupportedRecoveryTransformError(
+                "staged recovery sink cannot verify staged commit keys; refusing to accept an ordinary or legacy key"
+            )
+        if not recovery_mod.commit_key_matches_sink(sink, recovery.scope, ranges, planned_copies, commit_key):
             raise recovery_mod.UnsupportedRecoveryTransformError(
                 "recovery commit key does not bind the planned ordered copy identities and offset ranges"
             )
@@ -1402,7 +1406,7 @@ def _flush(
             exact=True,
         )
         commit_key = attempt.commit_key or commit_key
-        if not recovery_mod.commit_key_matches_plan(recovery.scope, ranges, planned_copies, commit_key):
+        if not recovery_mod.commit_key_matches_sink(sink, recovery.scope, ranges, planned_copies, commit_key):
             raise recovery_mod.UnsupportedRecoveryTransformError(
                 "recovery attempt commit key does not bind the planned ordered copy identities and offset ranges"
             )
@@ -1497,7 +1501,8 @@ def _flush(
                 # receipt under that exact key. Require the durable key to
                 # match the recorded plan before checkpointing instead of
                 # re-reading the input table as evidence.
-                if not recovery_mod.commit_key_matches_plan(
+                if not recovery_mod.commit_key_matches_sink(
+                    sink,
                     recovery.scope,
                     ranges,
                     planned_copies,
