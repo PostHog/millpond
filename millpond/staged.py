@@ -423,17 +423,18 @@ def _raw_payload_conversion_memory(raw: bytes) -> int:
     return _conversion_memory_bytes(parsed, len(raw))
 
 
-def _raw_payload_conversion_limits(raw: bytes) -> tuple[int, frozenset[str]]:
+def _raw_payload_conversion_limits(raw: bytes) -> tuple[int, frozenset[str]] | None:
     """Allocation count and top-level fields for chunk planning.
 
-    Mirrors the scan ``convert`` performs for accepted messages. Invalid
-    payloads contribute nothing here and are left for conversion to reject.
+    Mirrors the scan ``convert`` performs for accepted messages. Returns
+    ``None`` when the canonical scan rejects the payload, so callers do not
+    parse JSON that conversion will reject without parsing.
     """
     keys: list[str] = []
     try:
         _, _, containers, object_members, scalar_elements = _scan_raw_source_payload(raw, top_level_keys=keys)
     except Exception:
-        return 0, frozenset()
+        return None
     return containers + object_members + scalar_elements, frozenset(keys)
 
 
@@ -1391,7 +1392,9 @@ def staged_evidence_digest(
     return digest.hexdigest()
 
 
-def plan_evidence_digest(plan: _ReceiptJoinPlan) -> str:
+def plan_evidence_entries(
+    plan: _ReceiptJoinPlan,
+) -> tuple[tuple[tuple[object, ...], int, datetime | None], ...]:
     entries = []
     for index in sorted(plan.ready_keys):
         key = plan.ready_keys[index]
@@ -1402,7 +1405,73 @@ def plan_evidence_digest(plan: _ReceiptJoinPlan) -> str:
                 plan.ready_clock.get(index),
             )
         )
-    return staged_evidence_digest(entries)
+    return tuple(entries)
+
+
+def plan_evidence_digest(plan: _ReceiptJoinPlan) -> str:
+    return staged_evidence_digest(plan_evidence_entries(plan))
+
+
+MAX_STAGED_EVIDENCE_MANIFEST_BYTES = 8192
+
+
+def staged_evidence_key_digest(key_fields: Sequence[object]) -> str:
+    digest = hashlib.sha256()
+    digest.update(b"staged-evidence-key-v1\0")
+    for value in key_fields:
+        encoded = str(value).encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    return digest.hexdigest()
+
+
+def staged_evidence_manifest(
+    entries: Iterable[tuple[Sequence[object], int | None, datetime | None]],
+) -> str | None:
+    """Compact key-hashed evidence manifest for small staged publications."""
+    rows = [
+        [
+            staged_evidence_key_digest(key_fields),
+            version,
+            _evidence_clock(clock).decode("ascii"),
+        ]
+        for key_fields, version, clock in entries
+    ]
+    rows.sort()
+    text = json.dumps(rows, separators=(",", ":"), ensure_ascii=True)
+    return text if len(text.encode("utf-8")) <= MAX_STAGED_EVIDENCE_MANIFEST_BYTES else None
+
+
+def staged_evidence_entries_match_manifest(
+    entries: Iterable[tuple[Sequence[object], int | None, datetime | None]],
+    manifest: str | None,
+) -> bool:
+    if not isinstance(manifest, str) or not manifest:
+        return False
+    try:
+        rows = json.loads(manifest)
+    except Exception:
+        return False
+    if not isinstance(rows, list):
+        return False
+    stored: dict[str, tuple[int | None, str]] = {}
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 3:
+            return False
+        key_digest, version, clock_token = row
+        if (
+            not isinstance(key_digest, str)
+            or not isinstance(clock_token, str)
+            or (version is not None and type(version) is not int)
+            or key_digest in stored
+        ):
+            return False
+        stored[key_digest] = (version, clock_token)
+    for key_fields, version, clock in entries:
+        found = stored.get(staged_evidence_key_digest(key_fields))
+        if found is None or found[0] != version or found[1] != _evidence_clock(clock).decode("ascii"):
+            return False
+    return True
 
 
 class StagedSink:
@@ -1837,13 +1906,16 @@ class StagedSink:
         reconcile = sink_hook("reconcile_prepared")
         prepared_evidence_digest_fn = sink_hook("prepared_evidence_digest")
         prepared_evidence_matches_fn = sink_hook("prepared_evidence_matches")
+        prepared_commit_key_fn = sink_hook("prepared_commit_key")
         defer_prepared_reconcile = (
             bool(kafka_offsets)
             and callable(prepared_evidence_digest_fn)
             and callable(prepared_evidence_matches_fn)
             and prepared_evidence_digest_fn() is not None
+            and (not callable(prepared_commit_key_fn) or staged_key is None or prepared_commit_key_fn() == staged_key)
         )
         staged_receipt_evidence_fn = sink_hook("reconcile_staged_receipt_with_evidence")
+        partial_receipt_evidence_fn = sink_hook("reconcile_staged_receipt_with_partial_evidence")
         defer_staged_receipt = bool(kafka_offsets) and callable(staged_receipt_evidence_fn) and commit_key is None
 
         def reconcile_prepared_now() -> int | None:
@@ -1895,8 +1967,14 @@ class StagedSink:
                 )
             if live_generation is not None:
                 self._accept_generation(live_generation)
-                if staged_key is not None and staged_receipt_fn(staged_key, expected_table_uuid=live_generation):
-                    if not defer_staged_receipt:
+                if staged_key is not None and callable(staged_receipt_fn):
+                    try:
+                        confirmed = staged_receipt_fn(staged_key, expected_table_uuid=live_generation)
+                    except Exception as exc:
+                        if "commit-receipt read permission" not in str(exc):
+                            raise
+                        confirmed = False
+                    if confirmed and not defer_staged_receipt:
                         self._accept_generation(live_generation)
                         self._last_write_replayed = True
                         return 0
@@ -1955,24 +2033,56 @@ class StagedSink:
             raise StagingEvidenceHeld(
                 f"holding flush of {batch.num_rows} row(s): receipt lookup timed out ({exc})"
             ) from None
+        evidence_entries = plan_evidence_entries(plan)
+        evidence_digest = staged_evidence_digest(evidence_entries)
         if plan.blocked_reason:
-            if defer_prepared_reconcile:
-                replayed = reconcile_prepared_now()
-                if replayed is not None:
-                    return replayed
-                check_live_generation_after_reconcile()
-            if defer_staged_receipt and staged_key is not None and kafka_offsets:
-                if staged_receipt_fn(staged_key, expected_table_uuid=generation):
-                    self._accept_generation(generation)
-                    self._last_write_replayed = True
-                    return 0
+            missing_only = all(reason == REASON_MISSING_RECEIPT for reason in plan.blocked_reason.values())
+            if missing_only:
+                if defer_prepared_reconcile:
+                    subset_matches = sink_hook("prepared_evidence_matches_subset")
+                    if evidence_entries and (not callable(subset_matches) or not subset_matches(evidence_entries)):
+                        raise StagingEvidenceHeld(
+                            "holding flush: receipt evidence conflicts with the prepared staged payload"
+                        )
+                    replayed = reconcile_prepared_now()
+                    if replayed is not None:
+                        return replayed
+                    check_live_generation_after_reconcile()
+                elif (
+                    evidence_entries
+                    and staged_key is not None
+                    and kafka_offsets
+                    and callable(partial_receipt_evidence_fn)
+                ):
+                    try:
+                        if partial_receipt_evidence_fn(
+                            staged_key,
+                            evidence_entries,
+                            expected_table_uuid=generation,
+                        ):
+                            self._accept_generation(generation)
+                            self._last_write_replayed = True
+                            return 0
+                    except Exception as exc:
+                        if getattr(exc, "staged_evidence_changed", False):
+                            raise StagingEvidenceHeld(str(exc)) from None
+                        raise
+                elif not evidence_entries and staged_key is not None and kafka_offsets and callable(staged_receipt_fn):
+                    try:
+                        if staged_receipt_fn(staged_key, expected_table_uuid=generation):
+                            self._accept_generation(generation)
+                            self._last_write_replayed = True
+                            return 0
+                    except Exception as exc:
+                        if "commit-receipt read permission" not in str(exc):
+                            raise
+                        raise StagingEvidenceHeld(str(exc)) from None
             counts = Counter(plan.blocked_reason.values())
             summary = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
             raise StagingEvidenceHeld(
                 f"holding flush of {batch.num_rows} row(s): {len(plan.blocked_reason)} row(s) "
                 f"lack publishable receipt evidence ({summary})"
             )
-        evidence_digest = plan_evidence_digest(plan)
         joined = _materialize_receipt_join(batch, plan)
         if joined.ready is None:
             return 0
@@ -1987,7 +2097,12 @@ class StagedSink:
                     "refusing staged publication"
                 )
         if defer_prepared_reconcile:
-            if not prepared_evidence_matches_fn(published):
+            matches_kwargs = (
+                {"staged_evidence_digest": evidence_digest}
+                if _accepts_keyword(prepared_evidence_matches_fn, "staged_evidence_digest")
+                else {}
+            )
+            if not prepared_evidence_matches_fn(published, **matches_kwargs):
                 raise StagingEvidenceHeld("holding flush: receipt evidence conflicts with the prepared staged payload")
             replayed = reconcile_prepared_now()
             if replayed is not None:
@@ -1995,8 +2110,13 @@ class StagedSink:
             check_live_generation_after_reconcile()
         elif defer_staged_receipt and staged_key is not None and kafka_offsets:
             check_live_generation_after_reconcile()
+            evidence_kwargs = (
+                {"staged_evidence_digest": evidence_digest}
+                if _accepts_keyword(staged_receipt_evidence_fn, "staged_evidence_digest")
+                else {}
+            )
             try:
-                if staged_receipt_evidence_fn(staged_key, published, expected_table_uuid=generation):
+                if staged_receipt_evidence_fn(staged_key, published, expected_table_uuid=generation, **evidence_kwargs):
                     self._accept_generation(generation)
                     self._last_write_replayed = True
                     return 0
@@ -2011,6 +2131,8 @@ class StagedSink:
             inner_write_kwargs["expected_table_uuid"] = generation
         if _accepts_keyword(self._sink.write, "staged_evidence_digest"):
             inner_write_kwargs["staged_evidence_digest"] = evidence_digest
+        if _accepts_keyword(self._sink.write, "staged_evidence_entries"):
+            inner_write_kwargs["staged_evidence_entries"] = evidence_entries
         self._inner_write_attempted = True
         try:
             return self._sink.write(published, **inner_write_kwargs)

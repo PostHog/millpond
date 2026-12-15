@@ -255,21 +255,30 @@ def _staged_conversion_chunk_length(values: list[bytes]) -> int:
             memory_exact = 0
         else:
             size = len(decoded)
-            allocations, message_fields = staged._raw_payload_conversion_limits(decoded)
+            if total_bytes + size > byte_budget:
+                return index if index > 0 else 1
+            limits = staged._raw_payload_conversion_limits(decoded)
+            if limits is None:
+                return index if index > 0 else 1
+            allocations, message_fields = limits
+            # Staged conversion appends the private source-payload digest
+            # column before the pending buffer checks its projection budget.
+            projected_fields = len(fields | message_fields) + 1
+            projected_cells = (rows + 1) * projected_fields
+            if (
+                total_allocations + allocations > allocation_budget
+                or projected_fields > field_budget
+                or projected_cells > cell_budget
+            ):
+                return index if index > 0 else 1
+            # The decoded JSON bytes are a lower bound on conversion memory;
+            # skip materializing the parsed record when that alone exceeds
+            # the budget.
+            if total_memory + size > memory_budget:
+                return index if index > 0 else 1
             memory_exact = staged._raw_payload_conversion_memory(decoded)
-        # Staged conversion appends the private source-payload digest
-        # column before the pending buffer checks its projection budget.
-        projected_fields = len(fields | message_fields) + 1
-        projected_cells = (rows + 1) * projected_fields
-        exceeds = (
-            total_bytes + size > byte_budget
-            or total_allocations + allocations > allocation_budget
-            or projected_fields > field_budget
-            or projected_cells > cell_budget
-            or total_memory + memory_exact > memory_budget
-        )
-        if index > 0 and exceeds:
-            return index
+            if total_memory + memory_exact > memory_budget:
+                return index if index > 0 else 1
         total_bytes += size
         total_allocations += allocations
         total_memory += memory_exact
@@ -2504,6 +2513,7 @@ def main():
                 recovery.record_sparse_ranges(sparse_spans, source_confirmed=True)
 
         hold = _FlushHold()
+        sink_hold_active = False
 
         def drain_staged_conversion() -> bool:
             """Convert buffered staged deliveries in budget-sized chunks.
@@ -2553,7 +2563,7 @@ def main():
         while not shutdown:
             now = time.monotonic()
             if staged_mode and staged_buffer.held and not hold.blocks(now):
-                if drain_staged_conversion():
+                if drain_staged_conversion() and not sink_hold_active:
                     hold.release(kafka, buffered_resume_offsets(), now)
             remaining = cfg.flush_interval_s - (time.monotonic() - last_flush)
             held_wait = hold.wait_s(time.monotonic())
@@ -2563,6 +2573,7 @@ def main():
                 remaining = held_wait
             staged_backlog = (
                 staged_mode
+                and not sink_hold_active
                 and not hold.blocks(time.monotonic())
                 and (
                     staged_buffer.held
@@ -2591,7 +2602,7 @@ def main():
                 last_heartbeat = now
 
             if staged_mode and staged_buffer.held and not hold.blocks(now):
-                if drain_staged_conversion():
+                if drain_staged_conversion() and not sink_hold_active:
                     hold.release(
                         kafka,
                         buffered_resume_offsets(),
@@ -2685,7 +2696,7 @@ def main():
                                 pending_records += len(table)
                                 metrics.pending_bytes.set(pending_bytes)
 
-            if staged_mode and staged_buffer.held and hold.active:
+            if staged_mode and staged_buffer.held and hold.active and not sink_hold_active:
                 now = time.monotonic()
                 if now - last_lag_sample >= _LAG_SAMPLE_INTERVAL_S:
                     _update_lag_metrics(
@@ -2704,7 +2715,7 @@ def main():
             projection_triggered = staged_mode and (bool(staged_deferred) or staged_draining_deferred)
             should_flush = (
                 pending_records > 0
-                and (size_triggered or time_triggered or projection_triggered)
+                and (size_triggered or time_triggered or projection_triggered or sink_hold_active)
                 and not hold.blocks(time.monotonic())
             )
 
@@ -2741,6 +2752,7 @@ def main():
                     # pending batch and its offsets exactly as they are.
                     now = time.monotonic()
                     hold.enter(kafka, held, now)
+                    sink_hold_active = True
                     if now - last_lag_sample >= _LAG_SAMPLE_INTERVAL_S:
                         _update_lag_metrics(kafka, lag_admin, _held_lag_positions(offsets), cfg.auto_offset_reset)
                         last_lag_sample = now
@@ -2751,6 +2763,7 @@ def main():
                     time.monotonic(),
                     recovery_positions=expected_offsets if recovery is not None else None,
                 )
+                sink_hold_active = False
 
                 # Sample lag metrics periodically, not on every flush
                 now = time.monotonic()

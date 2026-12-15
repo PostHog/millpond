@@ -1730,6 +1730,7 @@ class _FlushFacts:
     arrow_bytes: int = 0
     trigger: str | None = None
     staged_evidence: str | None = None
+    staged_evidence_manifest: str | None = None
 
 
 def _message_token(value) -> str:
@@ -1806,6 +1807,7 @@ def format_commit_message(
     kafka_offsets: Sequence[tuple[str, int, int, int]] = (),
     limit: int = _MESSAGE_OFFSETS_LIMIT,
     staged_evidence: str | None = None,
+    staged_evidence_manifest: str | None = None,
 ) -> str:
     """The text of a snapshot's `message`: what the flush was, then where
     it came from in Kafka.
@@ -1864,6 +1866,8 @@ def format_commit_message(
     lines = [summary, *(_offsets_line(topic, sorted(by_topic[topic]), limit) for topic in sorted(by_topic))]
     if staged_evidence is not None:
         lines.append(f"staged_evidence={staged_evidence}")
+    if staged_evidence_manifest is not None:
+        lines.append(f"staged_evidence_manifest={staged_evidence_manifest}")
     return "\n".join(lines)
 
 
@@ -2292,6 +2296,7 @@ class HoglakeSink:
         # deliberately does not re-resolve.
         self._prepared_offsets: tuple | None = None
         self._prepared_evidence_digest: str | None = None
+        self._prepared_evidence_entries: dict[tuple[object, ...], tuple[int | None, datetime | None]] | None = None
         # How many times this payload has been sent. >1 on success means
         # the commit was RESOLVED BY REPLAY: the server either answered
         # from its receipt or applied it now, and either way the rows
@@ -2416,23 +2421,6 @@ class HoglakeSink:
         """Read the live destination table UUID without creating a missing table."""
         return self._live_destination_table_uuid()
 
-    def _live_destination_table_uuid(self) -> str | None:
-        """Read the current destination incarnation without creating the table."""
-        cfg = self._cfg
-        try:
-            namespace = _namespace_handle(self._catalog, cfg.hoglake_namespace)
-            body = namespace._catalog._client._request(
-                "GET",
-                namespace._path(f"/tables/{quote(cfg.hoglake_table, safe='')}"),
-                params={"totals": "false"},
-            )
-        except NotFoundError:
-            return None
-        if not isinstance(body, Mapping):
-            return None
-        table_uuid = body.get("table_uuid")
-        return table_uuid if isinstance(table_uuid, str) and table_uuid else None
-
     def staged_commit_key(
         self,
         table_uuid: str | None,
@@ -2498,6 +2486,12 @@ class HoglakeSink:
                 f"malformed staged commit receipt for idempotency key {commit_key}; "
                 "refusing to publish or advance offsets"
             )
+        if status == "forbidden":
+            raise HoglakeSinkError(
+                "staged publication requires commit-receipt read permission: the destination credential "
+                "was refused GET /catalogs/<catalog>/commit/receipts/<key>. Append-only table tokens do "
+                "not grant receipt reads; use a credential permitted to read commit receipts."
+            )
         raise HoglakeSinkError(
             f"could not confirm staged commit receipt for idempotency key {commit_key}; "
             "refusing to publish or advance offsets",
@@ -2510,29 +2504,211 @@ class HoglakeSink:
         batch: pa.Table,
         *,
         expected_table_uuid: str | None = None,
+        staged_evidence_digest: str | None = None,
     ) -> bool:
-        """Confirm a staged receipt only when its stored snapshot evidence matches ``batch``."""
-        if not self.reconcile_staged_receipt(commit_key, expected_table_uuid=expected_table_uuid):
+        """Confirm a staged receipt only when its stored snapshot evidence matches.
+
+        Receipt and snapshot reads are tried first. When the credential is
+        refused those routes (an append-only table token), verify instead
+        that the live table registers a file under the upload directory
+        derived from this commit key and evidence digest. The live table UUID
+        is rechecked after the final evidence read so a table recreated
+        during that read cannot advance offsets.
+        """
+        current = staged_evidence_digest if staged_evidence_digest is not None else _staged_evidence_digest(batch)
+        evidence_mismatch = (
+            "stored staged publication evidence does not match this receipt evidence; refusing to advance offsets"
+        )
+        if current is None:
+            raise HoglakeSinkError(
+                "staged publication evidence digest is unavailable; refusing to advance offsets",
+                staged_evidence_changed=True,
+            )
+        live_uuid = self._live_destination_table_uuid()
+        if live_uuid is None:
+            raise HoglakeSinkError(
+                "live destination table is missing; refusing to confirm staged commit receipt",
+                retryable=True,
+            )
+        if expected_table_uuid is not None and live_uuid != expected_table_uuid:
+            log.warning(
+                "Staged commit receipt expected table_uuid %s, but live destination resolves to %s; "
+                "refusing to confirm it",
+                expected_table_uuid,
+                live_uuid,
+            )
+            self.reset_caches()
+            return False
+        status = self._prepared_receipt_status(commit_key)
+        if status == "forbidden":
+            upload_key = _staged_upload_key(commit_key, current)
+            if upload_key is None:
+                return False
+            if self._table_has_upload_key(upload_key, expected_table_uuid=live_uuid):
+                return True
+            return False
+        if status == "absent":
+            return False
+        if status == "malformed":
+            raise HoglakeSinkError(
+                f"malformed staged commit receipt for idempotency key {commit_key}; "
+                "refusing to publish or advance offsets"
+            )
+        if status != "confirmed":
+            raise HoglakeSinkError(
+                f"could not confirm staged commit receipt for idempotency key {commit_key}; "
+                "refusing to publish or advance offsets",
+                retryable=True,
+            )
+        confirmed_uuid = self._live_destination_table_uuid()
+        if confirmed_uuid is None:
+            raise HoglakeSinkError(
+                "live destination table is missing; refusing to confirm staged commit receipt",
+                retryable=True,
+            )
+        if confirmed_uuid != live_uuid:
+            log.warning(
+                "Live destination table changed from %s to %s while checking staged commit receipt; "
+                "refusing to confirm it",
+                live_uuid,
+                confirmed_uuid,
+            )
+            self.reset_caches()
             return False
         stored = self._published_evidence_digest(commit_key)
-        current = _staged_evidence_digest(batch)
-        if stored is None or current is None or stored != current:
+        if stored is not None and stored != current:
+            raise HoglakeSinkError(evidence_mismatch, staged_evidence_changed=True)
+        if stored is None:
+            evidence_status, stored = self._published_evidence_status(commit_key)
+            if evidence_status == "forbidden":
+                upload_key = _staged_upload_key(commit_key, current)
+                if upload_key is None:
+                    return False
+                if self._table_has_upload_key(upload_key, expected_table_uuid=live_uuid):
+                    return True
+                raise HoglakeSinkError(evidence_mismatch, staged_evidence_changed=True)
+            if evidence_status != "ok" or stored is None or stored != current:
+                raise HoglakeSinkError(evidence_mismatch, staged_evidence_changed=True)
+        after_uuid = self._live_destination_table_uuid()
+        if after_uuid is None:
+            raise HoglakeSinkError(
+                "live destination table is missing; refusing to confirm staged commit receipt",
+                retryable=True,
+            )
+        if after_uuid != live_uuid:
+            log.warning(
+                "Live destination table changed from %s to %s after reading stored staged evidence; "
+                "refusing to confirm it",
+                live_uuid,
+                after_uuid,
+            )
+            self.reset_caches()
+            return False
+        return True
+
+    def reconcile_staged_receipt_with_partial_evidence(
+        self,
+        commit_key: str,
+        entries: Iterable[tuple[Sequence[object], int | None, datetime | None]],
+        *,
+        expected_table_uuid: str | None = None,
+    ) -> bool:
+        """Confirm a staged receipt when only part of the receipt evidence is available.
+
+        The snapshot's key-hashed manifest records the publication's evidence
+        rows. Each available row must match the manifest before the receipt is
+        accepted; a missing or oversized manifest holds the replay.
+        """
+        available = tuple(entries)
+        if not available:
+            return False
+        live_uuid = self._live_destination_table_uuid()
+        if live_uuid is None:
+            raise HoglakeSinkError(
+                "live destination table is missing; refusing to confirm staged commit receipt",
+                retryable=True,
+            )
+        if expected_table_uuid is not None and live_uuid != expected_table_uuid:
+            log.warning(
+                "Staged commit receipt expected table_uuid %s, but live destination resolves to %s; "
+                "refusing to confirm it",
+                expected_table_uuid,
+                live_uuid,
+            )
+            self.reset_caches()
+            return False
+        status = self._prepared_receipt_status(commit_key)
+        if status == "forbidden":
+            return False
+        if status == "absent":
+            return False
+        if status == "malformed":
+            raise HoglakeSinkError(
+                f"malformed staged commit receipt for idempotency key {commit_key}; "
+                "refusing to publish or advance offsets"
+            )
+        if status != "confirmed":
+            raise HoglakeSinkError(
+                f"could not confirm staged commit receipt for idempotency key {commit_key}; "
+                "refusing to publish or advance offsets",
+                retryable=True,
+            )
+        confirmed_uuid = self._live_destination_table_uuid()
+        if confirmed_uuid is None:
+            raise HoglakeSinkError(
+                "live destination table is missing; refusing to confirm staged commit receipt",
+                retryable=True,
+            )
+        if confirmed_uuid != live_uuid:
+            log.warning(
+                "Live destination table changed from %s to %s while checking staged commit receipt; "
+                "refusing to confirm it",
+                live_uuid,
+                confirmed_uuid,
+            )
+            self.reset_caches()
+            return False
+        evidence_status, digest, manifest = self._published_evidence_details(commit_key)
+        if evidence_status == "forbidden":
+            return False
+        if evidence_status != "ok" or digest is None:
             raise HoglakeSinkError(
                 "stored staged publication evidence does not match this receipt evidence; refusing to advance offsets",
                 staged_evidence_changed=True,
             )
+        if not staged_mod.staged_evidence_entries_match_manifest(available, manifest):
+            raise HoglakeSinkError(
+                "available staged receipt evidence does not match the stored publication evidence; "
+                "refusing to advance offsets",
+                staged_evidence_changed=True,
+            )
+        after_uuid = self._live_destination_table_uuid()
+        if after_uuid is None:
+            raise HoglakeSinkError(
+                "live destination table is missing; refusing to confirm staged commit receipt",
+                retryable=True,
+            )
+        if after_uuid != live_uuid:
+            log.warning(
+                "Live destination table changed from %s to %s after reading stored staged evidence; "
+                "refusing to confirm it",
+                live_uuid,
+                after_uuid,
+            )
+            self.reset_caches()
+            return False
         return True
 
     def _prepared_receipt_status(self, key: str) -> str:
-        """Read-only receipt state: confirmed, absent, malformed or unknown.
+        """Read-only receipt state: confirmed, absent, malformed, forbidden or unknown.
 
         A valid complete receipt confirms an earlier publication. A 404 is
         confirmed absence and allows the caller's evidence gate to decide
-        whether a resend is allowed. Any other error or a malformed 200 is
-        unknown and must fail closed without clearing prepared state.
+        whether a resend is allowed. A 403 means the credential cannot read
+        receipt routes; callers with staged evidence may verify through the
+        table's files instead. Any other error or a malformed 200 is unknown
+        and must fail closed without clearing prepared state.
         """
-        from urllib.parse import quote
-
         path = f"/catalogs/{quote(self._cfg.hoglake_catalog, safe='')}/commit/receipts/{quote(key, safe='')}"
         try:
             receipt = self._client._request("GET", path)
@@ -2540,11 +2716,7 @@ class HoglakeSink:
             return "absent"
         except HoglakeError as exc:
             if exc.status_code == 403:
-                raise HoglakeSinkError(
-                    "staged publication requires commit-receipt read permission: the destination credential "
-                    "was refused GET /catalogs/<catalog>/commit/receipts/<key>. Append-only table tokens do "
-                    "not grant receipt reads; use a credential permitted to read commit receipts."
-                ) from exc
+                return "forbidden"
             if exc.status_code == 400:
                 raise
             return "unknown"
@@ -2561,10 +2733,44 @@ class HoglakeSink:
             return None
         return self._prepared_evidence_digest
 
-    def prepared_evidence_matches(self, batch: pa.Table) -> bool:
+    def prepared_commit_key(self) -> str | None:
+        """Stable commit key of a retained staged prepared payload, if any."""
+        if self._prepared is None:
+            return None
+        key = self._prepared.get("idempotency_key")
+        return key if isinstance(key, str) and key else None
+
+    def prepared_evidence_matches(
+        self,
+        batch: pa.Table,
+        *,
+        staged_evidence_digest: str | None = None,
+    ) -> bool:
         """Whether ``batch`` carries the receipt evidence the prepared payload was built from."""
-        digest = _staged_evidence_digest(batch)
+        digest = staged_evidence_digest if staged_evidence_digest is not None else _staged_evidence_digest(batch)
         return digest is not None and digest == self._prepared_evidence_digest
+
+    def prepared_evidence_matches_subset(
+        self,
+        entries: Iterable[tuple[Sequence[object], int | None, datetime | None]],
+    ) -> bool:
+        """Whether available receipt evidence is consistent with the prepared payload.
+
+        The stored prepared payload knows every receipt row it was built from.
+        A partial lookup may return only some of those rows; each returned row
+        must still match the prepared evidence before a receipt replay can be
+        accepted.
+        """
+        if self._prepared is None or self._prepared_evidence_entries is None:
+            return False
+        for key_fields, version, clock in entries:
+            stored = self._prepared_evidence_entries.get(tuple(key_fields))
+            if stored is None or stored[0] != version:
+                return False
+            ok, normalized = staged_mod._normalize_inserted_at(clock)
+            if not ok or stored[1] != normalized:
+                return False
+        return True
 
     def reconcile_prepared(
         self,
@@ -2615,6 +2821,25 @@ class HoglakeSink:
             self.reset_caches()
             return None
         status = self._prepared_receipt_status(key)
+        if status == "forbidden":
+            digest = self._prepared_evidence_digest
+            if digest is None:
+                raise HoglakeSinkError(
+                    "staged publication requires commit-receipt read permission: the destination credential "
+                    "was refused GET /catalogs/<catalog>/commit/receipts/<key>. Append-only table tokens do "
+                    "not grant receipt reads; use a credential permitted to read commit receipts."
+                )
+            upload_key = _staged_upload_key(key, digest)
+            if upload_key is None or not self._table_has_upload_key(
+                upload_key,
+                expected_table_uuid=prepared_for,
+            ):
+                return None
+            rows = self._prepared_rows
+            self._observe_variant_rows()
+            self._book_skipped()
+            self._clear_prepared()
+            return rows
         if status == "absent":
             return None
         if status == "malformed":
@@ -2661,6 +2886,7 @@ class HoglakeSink:
         require_all_rows: bool = False,
         on_commit_submit: Callable[[], None] | None = None,
         staged_evidence_digest: str | None = None,
+        staged_evidence_entries: Sequence[tuple[Sequence[object], int | None, datetime | None]] | None = None,
     ) -> int:
         """Publish `batch` as ONE idempotent commit.
 
@@ -2803,6 +3029,11 @@ class HoglakeSink:
             arrow_bytes=arrow_bytes,
             trigger=trigger,
             staged_evidence=evidence_digest,
+            staged_evidence_manifest=(
+                staged_mod.staged_evidence_manifest(staged_evidence_entries)
+                if staged_evidence_entries is not None
+                else None
+            ),
         )
         # Timed as a whole, both prepares of the self-heal below included
         # and whether or not it raises: this is what one attempt's local
@@ -2838,6 +3069,14 @@ class HoglakeSink:
         # payload and must not be in `records_written_total`.
         self._prepared_offsets = identity
         self._prepared_evidence_digest = evidence_digest
+        if staged_evidence_entries is None:
+            self._prepared_evidence_entries = None
+        else:
+            prepared_entries: dict[tuple[object, ...], tuple[int | None, datetime | None]] = {}
+            for key_fields, version, clock in staged_evidence_entries:
+                ok, normalized = staged_mod._normalize_inserted_at(clock)
+                prepared_entries[tuple(key_fields)] = (version, normalized if ok else clock)
+            self._prepared_evidence_entries = prepared_entries
         self._prepared_sends = 0
         return self._commit_prepared(
             on_commit_submit=on_commit_submit,
@@ -3797,6 +4036,7 @@ class HoglakeSink:
             stats=self._stats,
             kafka_offsets=facts.kafka_offsets,
             staged_evidence=facts.staged_evidence,
+            staged_evidence_manifest=facts.staged_evidence_manifest,
         )
         # Timed around the pyhoglake call alone, for
         # `hoglake_prepare_seconds` — both outcomes, under `result`; the
@@ -4527,6 +4767,45 @@ class HoglakeSink:
             retryable=False,
         )
 
+    def _published_evidence_details(self, key: str) -> tuple[str, str | None, str | None]:
+        """Read the staged evidence digest and manifest from the receipt's snapshot."""
+        path = f"/catalogs/{quote(self._cfg.hoglake_catalog, safe='')}/commit/receipts/{quote(key, safe='')}"
+        try:
+            receipt = self._client._request("GET", path)
+        except HoglakeError as exc:
+            if exc.status_code == 403:
+                return "forbidden", None, None
+            return "unavailable", None, None
+        except Exception:
+            return "unavailable", None, None
+        if not isinstance(receipt, Mapping):
+            return "ok", None, None
+        snapshot_id = receipt.get("snapshot_id")
+        if type(snapshot_id) is not int or snapshot_id < 0:
+            return "ok", None, None
+        try:
+            snapshots = self._catalog.snapshots(before=snapshot_id + 1, limit=1)
+            snapshot = next(iter(snapshots), None)
+        except HoglakeError as exc:
+            if exc.status_code == 403:
+                return "forbidden", None, None
+            return "unavailable", None, None
+        except Exception:
+            return "unavailable", None, None
+        if snapshot is None or getattr(snapshot, "snapshot_id", None) != snapshot_id:
+            return "ok", None, None
+        message = getattr(snapshot, "message", None)
+        if not isinstance(message, str):
+            return "ok", None, None
+        digest = None
+        manifest = None
+        for line in message.splitlines():
+            if line.startswith("staged_evidence="):
+                digest = line[len("staged_evidence=") :]
+            elif line.startswith("staged_evidence_manifest="):
+                manifest = line[len("staged_evidence_manifest=") :]
+        return "ok", digest, manifest
+
     def _published_evidence_status(self, key: str) -> tuple[str, str | None]:
         """Read the staged evidence digest recorded on the receipt's snapshot.
 
@@ -4535,39 +4814,8 @@ class HoglakeSink:
         receipt or snapshot routes, and ``("unavailable", None)`` for a
         transient or malformed response.
         """
-        path = f"/catalogs/{quote(self._cfg.hoglake_catalog, safe='')}/commit/receipts/{quote(key, safe='')}"
-        try:
-            receipt = self._client._request("GET", path)
-        except HoglakeError as exc:
-            if exc.status_code == 403:
-                return "forbidden", None
-            return "unavailable", None
-        except Exception:
-            return "unavailable", None
-        if not isinstance(receipt, Mapping):
-            return "ok", None
-        snapshot_id = receipt.get("snapshot_id")
-        if type(snapshot_id) is not int or snapshot_id < 0:
-            return "ok", None
-        try:
-            snapshots = self._catalog.snapshots(before=snapshot_id + 1, limit=1)
-            snapshot = next(iter(snapshots), None)
-        except HoglakeError as exc:
-            if exc.status_code == 403:
-                return "forbidden", None
-            return "unavailable", None
-        except Exception:
-            return "unavailable", None
-        if snapshot is None or getattr(snapshot, "snapshot_id", None) != snapshot_id:
-            return "ok", None
-        message = getattr(snapshot, "message", None)
-        if not isinstance(message, str):
-            return "ok", None
-        prefix = "staged_evidence="
-        for line in message.splitlines():
-            if line.startswith(prefix):
-                return "ok", line[len(prefix) :]
-        return "ok", None
+        status, digest, _manifest = self._published_evidence_details(key)
+        return status, digest
 
     def _published_evidence_digest(self, key: str) -> str | None:
         """The staged evidence digest recorded on the snapshot a commit receipt names."""
@@ -4803,6 +5051,7 @@ class HoglakeSink:
         self._prepared_rows = 0
         self._prepared_offsets = None
         self._prepared_evidence_digest = None
+        self._prepared_evidence_entries = None
         self._prepared_sends = 0
         self._prepared_variant = None
         self._prepared_skipped = None
