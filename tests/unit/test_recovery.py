@@ -3602,6 +3602,37 @@ class TestMainFlushRecoveryPath:
         assert ledger.is_committed(scope, "events", 0, 10)
         ctrl.close()
 
+    def test_replay_without_submit_callback_records_barrier_before_commit(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+
+        class _ReplaySink(_FakeSink):
+            def write(self, batch, **kwargs):
+                self.writes.append((batch, kwargs))
+                return 0
+
+        sink = _ReplaySink(scope, write_rows=0, replay=True)
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        kafka = MagicMock()
+        table = pa.table({"a": [1]})
+        with patch("millpond.main.time"), patch("millpond.main.server"), patch("millpond.main.metrics"):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                table,
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10)],
+            )
+        assert ctrl.checkpoint("events", 0).committed_offset == 11
+        assert ledger.is_committed(scope, "events", 0, 10)
+        assert ledger.pending_flushes(scope) == []
+        ctrl.close()
+
 
 class TestBootstrapSparseEvidence:
     def test_unbound_sparse_spans_are_coalesced_persisted_and_migrated(self, tmp_path):

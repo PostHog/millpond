@@ -1743,6 +1743,11 @@ def _flush(
                 f"sink published {records_written} of {expected_published_count} rows; "
                 "refusing to credit unproven copies"
             )
+        if replayed and attempt is not None:
+            # A replay confirms a prior publication under the durable commit
+            # key without issuing a new catalog call, so the sink callback may
+            # not have run. Record the submission barrier before crediting it.
+            recovery.mark_submitted(attempt)
         recovery.commit_flush(attempt, published_copies=published)
         recovery.advance_checkpoints(sorted(offsets))
         tp_offsets = []
