@@ -1807,6 +1807,11 @@ class TestRecoveryConfig:
         with pytest.raises(RuntimeError, match="REPLICA_COUNT=1"):
             load()
 
+    def test_recovery_rejects_in_memory_ledger(self, monkeypatch):
+        monkeypatch.setenv("MILLPOND_RECOVERY_STATE_PATH", ":memory:")
+        with pytest.raises(RuntimeError, match="cannot be ':memory:'"):
+            load()
+
 
 class TestHoglakeAuthConfig:
     """HOGLAKE_AUTH_*: how millpond authenticates to the catalog. One

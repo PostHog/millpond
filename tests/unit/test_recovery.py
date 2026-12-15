@@ -17,6 +17,7 @@ from millpond.recovery import (
     DestinationScope,
     FencedError,
     InvalidExclusionError,
+    OffsetRange,
     OutcomeConflictError,
     OverlappingCommittedRangeError,
     PublishedCopy,
@@ -638,6 +639,74 @@ class TestCheckpointRecovery:
         assert json.loads(stored[0]) == [["events", 0, 10, "events:0:10"]]
         assert json.loads(stored[1]) == []
         ledger.mark_committed(token, attempt, published_copies=[copy])
+        ledger.close()
+
+    def test_committed_interval_merge_bridges_neighbors(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        scope = _scope()
+        ledger.acquire(scope, "w1")
+        with ledger._tx() as conn:
+            for start, end in ((10, 10), (12, 12), (14, 14), (20, 20)):
+                ledger._merge_committed_interval(conn, scope.key, OffsetRange("events", 0, start, end), "seed")
+            ledger._merge_committed_interval(conn, scope.key, OffsetRange("events", 0, 11, 13), "bridge")
+        assert ledger.committed_intervals(scope, "events", 0) == [(10, 14), (20, 20)]
+        with ledger._tx() as conn:
+            ledger._merge_committed_interval(conn, scope.key, OffsetRange("events", 0, 21, 22), "tail")
+            ledger._merge_committed_interval(conn, scope.key, OffsetRange("events", 0, 15, 19), "fill")
+        assert ledger.committed_intervals(scope, "events", 0) == [(10, 22)]
+        ledger.close()
+
+    def test_committed_interval_merge_reads_bounded_neighbors(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        scope = _scope()
+        ledger.acquire(scope, "w1")
+        count = 500
+        with ledger._tx() as conn:
+            for i in range(count):
+                offset = i * 2
+                ledger._merge_committed_interval(conn, scope.key, OffsetRange("events", 0, offset, offset), f"seed-{i}")
+        assert len(ledger.committed_intervals(scope, "events", 0)) == count
+
+        class _CountingCursor:
+            def __init__(self, cursor, owner):
+                self._cursor = cursor
+                self._owner = owner
+
+            def fetchone(self):
+                row = self._cursor.fetchone()
+                if row is not None:
+                    self._owner.rows_read += 1
+                return row
+
+            def fetchall(self):
+                rows = self._cursor.fetchall()
+                self._owner.rows_read += len(rows)
+                return rows
+
+            def __getattr__(self, name):
+                return getattr(self._cursor, name)
+
+        class _CountingConnection:
+            def __init__(self, conn):
+                self._conn = conn
+                self.rows_read = 0
+
+            def execute(self, sql, params=()):
+                cursor = self._conn.execute(sql, params)
+                if sql.lstrip().upper().startswith("SELECT"):
+                    return _CountingCursor(cursor, self)
+                return cursor
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+        counting = _CountingConnection(ledger._conn)
+        ledger._conn = counting
+        tip = (count - 1) * 2 + 1
+        with ledger._tx() as conn:
+            ledger._merge_committed_interval(conn, scope.key, OffsetRange("events", 0, tip, tip), "tip")
+        assert counting.rows_read <= 2
+        assert ledger.committed_intervals(scope, "events", 0)[-1] == (tip - 1, tip)
         ledger.close()
 
     def test_generic_outcome_requires_plan_and_interval_evidence(self, tmp_path):
@@ -1278,10 +1347,12 @@ class TestDestinationChange:
 
 
 class TestSeedRecoveryCheckpoints:
-    def _controller_with_checkpoint(self, tmp_path, checkpoint: int | None):
+    def _controller_with_checkpoint(self, tmp_path, checkpoint: int | None, *, stream_identity: str | None = None):
         scope = _scope()
         sink = _FakeSink(scope)
-        ctrl = RecoveryController.open(tmp_path / "state.db", sink, "w1", reconcile_wait_s=0)
+        ctrl = RecoveryController.open(
+            tmp_path / "state.db", sink, "w1", reconcile_wait_s=0, stream_identity=stream_identity
+        )
         if checkpoint is not None:
             ctrl.record_delivery("events", 0, 10)
             _mark_committed(ctrl.ledger, ctrl.token, "events", 0, 10)
@@ -1443,6 +1514,73 @@ class TestSeedRecoveryCheckpoints:
         kafka = _FakeKafka(assigned, [tp])
         with pytest.raises(RuntimeError, match="committed\\(\\) failed"):
             self._seed(ctrl, kafka)
+        ctrl.close()
+
+    def test_refuses_recreated_topic_before_seeding(self, tmp_path):
+        expected = "kafka:cluster-A:events:topic-old"
+        ctrl = self._controller_with_checkpoint(tmp_path, 11, stream_identity=expected)
+        assigned = [TopicPartition("events", 0)]
+        kafka = _FakeKafka(assigned, [TopicPartition("events", 0, 10)])
+        cfg = MagicMock()
+        cfg.auto_offset_reset = "earliest"
+        admin = MagicMock()
+        with (
+            patch("millpond.main.consumer.query_watermarks", return_value={0: (0, 100)}),
+            patch(
+                "millpond.main.consumer.resolve_stream_identity",
+                return_value="kafka:cluster-A:events:topic-new",
+            ) as resolve,
+        ):
+            with pytest.raises(RuntimeError, match="stream identity"):
+                _seed_recovery_checkpoints(ctrl, kafka, cfg, admin)
+        resolve.assert_called_once_with(admin, "events")
+        assert kafka.commits == []
+        assert kafka.seeks == []
+        ctrl.close()
+
+    @pytest.mark.parametrize("checkpoint", [None, 11])
+    def test_refuses_topic_recreation_before_commit_or_seek(self, tmp_path, checkpoint):
+        expected = "kafka:cluster-A:events:topic-old"
+        ctrl = self._controller_with_checkpoint(tmp_path, checkpoint, stream_identity=expected)
+        assigned = [TopicPartition("events", 0)]
+        kafka = _FakeKafka(
+            assigned,
+            [TopicPartition("events", 0, 10 if checkpoint is not None else -1001)],
+        )
+        cfg = MagicMock()
+        cfg.auto_offset_reset = "earliest"
+        admin = MagicMock()
+        with (
+            patch("millpond.main.consumer.query_watermarks", return_value={0: (0, 100)}),
+            patch(
+                "millpond.main.consumer.resolve_stream_identity",
+                side_effect=[expected, "kafka:cluster-A:events:topic-new"],
+            ) as resolve,
+        ):
+            with pytest.raises(RuntimeError, match="stream identity"):
+                _seed_recovery_checkpoints(ctrl, kafka, cfg, admin)
+        assert resolve.call_count == 2
+        assert kafka.commits == []
+        assert kafka.seeks == []
+        ctrl.close()
+
+    def test_seed_accepts_matching_topic_incarnation(self, tmp_path):
+        expected = "kafka:cluster-A:events:topic-1"
+        ctrl = self._controller_with_checkpoint(tmp_path, 11, stream_identity=expected)
+        assigned = [TopicPartition("events", 0)]
+        kafka = _FakeKafka(assigned, [TopicPartition("events", 0, 10)])
+        cfg = MagicMock()
+        cfg.auto_offset_reset = "earliest"
+        admin = MagicMock()
+        with (
+            patch("millpond.main.consumer.query_watermarks", return_value={0: (0, 100)}),
+            patch("millpond.main.consumer.resolve_stream_identity", return_value=expected) as resolve,
+        ):
+            positions = _seed_recovery_checkpoints(ctrl, kafka, cfg, admin)
+        assert positions == {("events", 0): 11}
+        assert resolve.call_count == 3
+        assert [(tp.offset) for tp in kafka.commits[0][0]] == [11]
+        assert [(tp.offset) for tp in kafka.seeks] == [11]
         ctrl.close()
 
 
@@ -2295,6 +2433,79 @@ class TestBootstrapSparseEvidence:
         assert restarted.ledger.bootstrap_fetch_positions("fake-bootstrap") == []
         assert restarted.advance_checkpoint("events", 0) == 0
         assert not restarted.is_committed("events", 0, 0)
+        restarted.close()
+
+    @pytest.mark.parametrize("proof", [[], [(10, 14)]])
+    def test_seed_rejects_unproven_retention_gap(self, tmp_path, proof):
+        state = tmp_path / "state.db"
+        first = _FakeSink(None)
+        ctrl = RecoveryController.open(state, first, "w1", reconcile_wait_s=0)
+        ctrl.record_fetch_positions("events", 0, start_offset=10, next_position=100)
+        for first_offset, last_offset in proof:
+            ctrl.record_sparse_range(
+                "events", 0, first_offset=first_offset, last_offset=last_offset, source_confirmed=True
+            )
+        ctrl.close()
+
+        restarted = RecoveryController.open(state, _FakeSink(None), "w2", reconcile_wait_s=0)
+        kafka = _FakeKafka([TopicPartition("events", 0)], [TopicPartition("events", 0, -1001)])
+        cfg = MagicMock()
+        cfg.auto_offset_reset = "earliest"
+        with patch("millpond.main.consumer.query_watermarks", return_value={0: (20, 100)}):
+            with pytest.raises(RuntimeError, match="saved bootstrap start 10.*sparse proof"):
+                _seed_recovery_checkpoints(restarted, kafka, cfg, MagicMock())
+        assert kafka.commits == []
+        assert kafka.seeks == []
+        assert restarted.ledger.bootstrap_fetch_positions("fake-bootstrap") == [("events", 0, 10, 100)]
+        restarted.close()
+
+    def test_seed_accepts_proven_retention_gap_and_advances_after_bind(self, tmp_path):
+        state = tmp_path / "state.db"
+        first = _FakeSink(None)
+        ctrl = RecoveryController.open(state, first, "w1", reconcile_wait_s=0)
+        ctrl.record_fetch_positions("events", 0, start_offset=10, next_position=100)
+        ctrl.record_sparse_range("events", 0, first_offset=10, last_offset=19, source_confirmed=True)
+        ctrl.close()
+
+        sink = _FakeSink(None)
+        restarted = RecoveryController.open(state, sink, "w2", reconcile_wait_s=0)
+        kafka = _FakeKafka([TopicPartition("events", 0)], [TopicPartition("events", 0, -1001)])
+        cfg = MagicMock()
+        cfg.auto_offset_reset = "earliest"
+        with patch("millpond.main.consumer.query_watermarks", return_value={0: (20, 100)}):
+            positions = _seed_recovery_checkpoints(restarted, kafka, cfg, MagicMock())
+        assert positions == {("events", 0): 20}
+        assert [tp.offset for tp in kafka.seeks] == [20]
+        assert restarted.ledger.bootstrap_fetch_positions("fake-bootstrap") == [("events", 0, 10, 100)]
+        assert restarted.ledger.bootstrap_sparse_ranges("fake-bootstrap") == [("events", 0, 10, 19)]
+
+        sink.scope = _scope()
+        restarted.ensure_bound(sink)
+        checkpoint = restarted.checkpoint("events", 0)
+        assert checkpoint is not None
+        assert (checkpoint.start_offset, checkpoint.committed_offset, checkpoint.next_position) == (10, 10, 100)
+        assert restarted.ledger.bootstrap_fetch_positions("fake-bootstrap") == []
+        assert restarted.ledger.bootstrap_sparse_ranges("fake-bootstrap") == []
+
+        restarted.record_delivery("events", 0, 20)
+        _mark_committed(restarted.ledger, restarted.token, "events", 0, 20)
+        assert restarted.advance_checkpoint("events", 0) == 21
+        restarted.close()
+
+    def test_seed_uses_saved_bootstrap_start_when_broker_low_is_lower(self, tmp_path):
+        state = tmp_path / "state.db"
+        ctrl = RecoveryController.open(state, _FakeSink(None), "w1", reconcile_wait_s=0)
+        ctrl.record_fetch_positions("events", 0, start_offset=10, next_position=100)
+        ctrl.close()
+
+        restarted = RecoveryController.open(state, _FakeSink(None), "w2", reconcile_wait_s=0)
+        kafka = _FakeKafka([TopicPartition("events", 0)], [TopicPartition("events", 0, -1001)])
+        cfg = MagicMock()
+        cfg.auto_offset_reset = "earliest"
+        with patch("millpond.main.consumer.query_watermarks", return_value={0: (5, 100)}):
+            positions = _seed_recovery_checkpoints(restarted, kafka, cfg, MagicMock())
+        assert positions == {("events", 0): 10}
+        assert [tp.offset for tp in kafka.seeks] == [10]
         restarted.close()
 
     def test_sparse_migration_defers_until_validated_start_exists(self, tmp_path):

@@ -1106,26 +1106,56 @@ class RecoveryLedger:
         r: OffsetRange,
         flush_id: str,
     ) -> None:
-        rows = conn.execute(
+        # Find only the nearest predecessor plus following intervals that
+        # become adjacent/overlapping. The primary key bounds both lookups
+        # by first_offset instead of rescanning every older interval on a
+        # sparse partition with the residual last_offset predicate.
+        predecessor = conn.execute(
             """
             SELECT first_offset, last_offset FROM committed_intervals
             WHERE scope_key = ? AND topic = ? AND partition_id = ?
-              AND first_offset <= ? AND last_offset >= ?
+              AND first_offset <= ?
+            ORDER BY first_offset DESC, last_offset DESC
+            LIMIT 1
             """,
-            (scope_key, r.topic, r.partition, r.last + 1, r.first - 1),
-        ).fetchall()
+            (scope_key, r.topic, r.partition, r.first),
+        ).fetchone()
         first, last = r.first, r.last
-        for old_first, old_last in rows:
-            first = min(first, int(old_first))
-            last = max(last, int(old_last))
-        if rows:
+        old_rows: set[tuple[int, int]] = set()
+        scan_after = r.first - 1
+        if predecessor is not None:
+            pred_first, pred_last = int(predecessor[0]), int(predecessor[1])
+            scan_after = pred_first
+            if pred_last >= r.first - 1:
+                first = min(first, pred_first)
+                last = max(last, pred_last)
+                old_rows.add((pred_first, pred_last))
+        while True:
+            following = conn.execute(
+                """
+                SELECT first_offset, last_offset FROM committed_intervals
+                WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                  AND first_offset > ? AND first_offset <= ?
+                ORDER BY first_offset, last_offset
+                """,
+                (scope_key, r.topic, r.partition, scan_after, last + 1),
+            ).fetchall()
+            if not following:
+                break
+            for old_first, old_last in following:
+                old_first, old_last = int(old_first), int(old_last)
+                first = min(first, old_first)
+                last = max(last, old_last)
+                old_rows.add((old_first, old_last))
+            scan_after = int(following[-1][0])
+        for old_first, old_last in old_rows:
             conn.execute(
                 """
                 DELETE FROM committed_intervals
                 WHERE scope_key = ? AND topic = ? AND partition_id = ?
-                  AND first_offset >= ? AND last_offset <= ?
+                  AND first_offset = ? AND last_offset = ?
                 """,
-                (scope_key, r.topic, r.partition, first, last),
+                (scope_key, r.topic, r.partition, old_first, old_last),
             )
         conn.execute(
             """
@@ -2832,6 +2862,30 @@ class RecoveryController:
         if self.stream_identity:
             return f"stream:{self.stream_identity}"
         return None
+
+    def bootstrap_fetch_positions(self) -> dict[tuple[str, int], tuple[int, int]]:
+        """Saved broker-validated positions for a scope that is not bound yet."""
+        if self.token is not None:
+            return {}
+        bootstrap_key = self._bootstrap_key()
+        if bootstrap_key is None:
+            return {}
+        return {
+            (topic, partition): (start_offset, next_position)
+            for topic, partition, start_offset, next_position in self.ledger.bootstrap_fetch_positions(bootstrap_key)
+        }
+
+    def bootstrap_sparse_ranges(self) -> dict[tuple[str, int], list[tuple[int, int]]]:
+        """Saved source-confirmed sparse evidence for an unbound scope."""
+        if self.token is not None:
+            return {}
+        bootstrap_key = self._bootstrap_key()
+        if bootstrap_key is None:
+            return {}
+        ranges: dict[tuple[str, int], list[tuple[int, int]]] = {}
+        for topic, partition, first, last in self.ledger.bootstrap_sparse_ranges(bootstrap_key):
+            ranges.setdefault((topic, partition), []).append((first, last))
+        return ranges
 
     def _bind(self, scope: DestinationScope) -> None:
         scope = self._normalize_scope(scope)
