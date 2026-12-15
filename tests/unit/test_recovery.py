@@ -281,6 +281,8 @@ class TestOwnershipFencing:
         ledger = RecoveryLedger(tmp_path / "state.db")
         token = ledger.acquire(_scope(), "w1")
         planned = [_copy("events", 0, offset) for offset in (10, 11, 12)]
+        for copy in planned:
+            ledger.record_delivery(token, copy.topic, copy.partition, copy.offset, [copy.copy_id])
         ranges = [("events", 0, 10, 12)]
         key = derive_commit_key(token.scope, ranges, planned_copies=planned)
         first = ledger.begin_flush(
@@ -314,6 +316,8 @@ class TestOwnershipFencing:
         scope = _scope()
         token = ledger.acquire(scope, "w1")
         planned = [_copy("events", 0, offset) for offset in (10, 11, 12)]
+        for copy in planned:
+            ledger.record_delivery(token, copy.topic, copy.partition, copy.offset, [copy.copy_id])
         ranges = [("events", 0, 10, 12)]
         first = ledger.begin_flush(
             token,
@@ -1055,6 +1059,8 @@ class TestCheckpointRecovery:
         ledger = RecoveryLedger(tmp_path / "state.db")
         token = ledger.acquire(_scope(), "w1")
         planned = [_copy("events", 0, offset) for offset in (10, 11, 12)]
+        for copy in planned:
+            ledger.record_delivery(token, copy.topic, copy.partition, copy.offset, [copy.copy_id])
         ranges = [("events", 0, 10, 12)]
         key = derive_commit_key(_scope(), ranges, planned_copies=planned)
         attempt = ledger.begin_flush(
@@ -1658,6 +1664,67 @@ class TestPublishedCopyCredit:
             ledger._conn.execute("SELECT state FROM flushes WHERE flush_id = ?", (attempt.flush_id,)).fetchone()[0]
             == "preparing"
         )
+        ledger.close()
+
+    def test_mark_submitted_rejects_extra_planned_copy_outside_deliveries(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        delivered = _copy("events", 0, 10, "c1")
+        extra = _copy("events", 0, 11, "extra")
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        ranges = [("events", 0, 10, 11)]
+        planned = [delivered, extra]
+        key = derive_commit_key(token.scope, ranges, planned_copies=planned)
+        attempt = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=planned, exact=True)
+        with pytest.raises(UnsupportedRecoveryTransformError, match="not an expected delivered copy"):
+            ledger.mark_submitted(token, attempt)
+        assert (
+            ledger._conn.execute("SELECT state FROM flushes WHERE flush_id = ?", (attempt.flush_id,)).fetchone()[0]
+            == "preparing"
+        )
+        ledger.close()
+
+    def test_mark_submitted_rejects_stale_callback_after_aborted_replan(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(scope, "w1")
+        c1 = _copy("events", 0, 10, "c1")
+        c2 = _copy("events", 0, 10, "c2")
+        ledger.record_delivery(token, "events", 0, 10, ["c1", "c2"])
+        ranges = [("events", 0, 10, 10)]
+        old_key = derive_commit_key(scope, ranges, planned_copies=[c1])
+        old = ledger.begin_flush(token, ranges, commit_key=old_key, planned_copies=[c1], exact=True)
+        ledger.mark_aborted(token, old)
+        selection = SealedSelection(
+            "rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=100, expires_at=time.time() + 100
+        )
+        ledger.record_verified_exclusion(
+            token,
+            "events",
+            0,
+            10,
+            "c1",
+            selection,
+            team_id=7,
+            source_clock_us=50,
+            source_clock_present=True,
+        )
+        new_key = derive_commit_key(scope, ranges, planned_copies=[c2])
+        new = ledger.begin_flush(token, ranges, commit_key=new_key, planned_copies=[c2], exact=True)
+        assert new.flush_id == old.flush_id
+        with pytest.raises(OutcomeConflictError, match="does not match the stored submission plan"):
+            ledger.mark_submitted(token, old)
+        state, key = ledger._conn.execute(
+            "SELECT state, commit_key FROM flushes WHERE flush_id = ?", (old.flush_id,)
+        ).fetchone()
+        assert (state, key) == ("preparing", new_key)
+        ledger.mark_submitted(token, new)
+        with pytest.raises(OutcomeConflictError, match="does not match the stored submission plan"):
+            ledger.mark_submitted(token, old)
+        state, key = ledger._conn.execute(
+            "SELECT state, commit_key FROM flushes WHERE flush_id = ?", (old.flush_id,)
+        ).fetchone()
+        assert (state, key) == ("uncertain", new_key)
         ledger.close()
 
     def test_record_already_handled_rejects_copy_in_submitted_plan(self, tmp_path):
@@ -2742,9 +2809,7 @@ class TestHoglakeCommitReconciliation:
             )
             == 3
         )
-        sink._commit_prepared.assert_called_once_with(
-            on_commit_submit=None, expected_table_uuid="gen-1"
-        )
+        sink._commit_prepared.assert_called_once_with(on_commit_submit=None, expected_table_uuid="gen-1")
         assert sink.last_write_was_pre_submit() is False
 
     def test_commit_key_matches_the_existing_flush_key(self):
@@ -3029,6 +3094,7 @@ class TestMainFlushRecoveryPath:
         ranges = (("events", 0, 10, 10),)
         planned = [_copy("events", 0, 10)]
         key = sink.commit_key(bound_scope, ranges, planned_copies=planned)
+        ctrl.record_delivery("events", 0, 10)
         attempt = ctrl.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
         ctrl.mark_submitted(attempt)
         with (

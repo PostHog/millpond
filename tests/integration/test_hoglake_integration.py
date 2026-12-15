@@ -5097,7 +5097,6 @@ class TestStagedSink:
 
         monkeypatch.setattr(inner, "reconcile_staged_receipt", replace_during_probe)
         kafka = MagicMock()
-        offsets = (("events_json", 0, 1, 1),)
         try:
             with pytest.raises(staged.StagingGenerationHeld):
                 main_module._flush(

@@ -820,6 +820,9 @@ class RecoveryLedger:
                     recorded_at REAL NOT NULL,
                     PRIMARY KEY (scope_key, topic, partition_id, offset_value, copy_id)
                 );
+                CREATE INDEX IF NOT EXISTS outcomes_excluded_expiry
+                    ON outcomes(scope_key, topic, partition_id, expires_at)
+                    WHERE outcome = 'excluded';
                 CREATE TABLE IF NOT EXISTS checkpoints (
                     scope_key TEXT NOT NULL,
                     topic TEXT NOT NULL,
@@ -1518,7 +1521,6 @@ class RecoveryLedger:
                             "source_id, copy_id) copies matching the staged plan"
                         ) from exc
                 published = tuple(entry.projection for entry in published_staged)
-                plan_entries: tuple[PublishedCopy | StagedPlanCopy, ...] = stored_staged_plan
                 plan_identity_ids = {_staged_plan_key(entry) for entry in stored_staged_plan}
                 published_identity_ids = {_staged_plan_key(entry) for entry in published_staged}
                 validation_entries: tuple[PublishedCopy | StagedPlanCopy, ...] = published_staged
@@ -1538,14 +1540,11 @@ class RecoveryLedger:
                             "ordinary recovery publication requires four-field published copies"
                         ) from exc
                 published_staged = ()
-                plan_entries = stored_plan
                 plan_identity_ids = {_copy_delivery_key(entry) for entry in stored_plan}
                 published_identity_ids = {_copy_delivery_key(entry) for entry in published}
                 staged_by_delivery = {}
                 validation_entries = published
-                expected_published_identity_ids = {
-                    _copy_delivery_key(entry) for entry in expected_published
-                }
+                expected_published_identity_ids = {_copy_delivery_key(entry) for entry in expected_published}
             published_ids = {_copy_delivery_key(copy) for copy in published}
             for copy in validation_entries:
                 identity_key = _staged_plan_key(copy) if stored_staged_plan else _copy_delivery_key(copy)
@@ -1733,34 +1732,76 @@ class RecoveryLedger:
         with self._tx() as conn:
             self._require_owner(conn, token)
             row = conn.execute(
-                "SELECT state, ranges_json, planned_copies_json, staged_plan_json, commit_key FROM flushes "
+                "SELECT state, ranges_json, planned_copies_json, staged_plan_json, "
+                "already_handled_copies_json, commit_key FROM flushes "
                 "WHERE flush_id = ? AND scope_key = ?",
                 (attempt.flush_id, token.scope.key),
             ).fetchone()
             if row is None:
                 raise ValueError(f"unknown flush attempt {attempt.flush_id}")
             state = row[0]
+            ranges = tuple(OffsetRange.from_wire(x) for x in json.loads(row[1]))
+            planned = _normalize_published_copies(json.loads(row[2] or "[]"))
+            staged_plan = _normalize_staged_plan(json.loads(row[3] or "[]"))
+            handled = _normalize_already_handled_copies(
+                [
+                    (PublishedCopy.from_wire(pair[0]), PublishedCopy.from_wire(pair[1]))
+                    for pair in json.loads(row[4] or "[]")
+                ]
+            )
+            stored_key = row[5]
+            _validate_staged_plan_projection(staged_plan, planned)
+            _validate_already_handled_plan(handled, planned, ranges, staged_plan=staged_plan)
+            if (
+                _normalize_ranges(attempt.ranges) != ranges
+                or _normalize_published_copies(attempt.planned_copies) != planned
+                or _normalize_staged_plan(attempt.staged_plan) != staged_plan
+                or _normalize_already_handled_copies(attempt.already_handled_copies) != handled
+                or attempt.commit_key != stored_key
+            ):
+                raise OutcomeConflictError(
+                    f"flush attempt {attempt.flush_id} callback does not match the stored submission plan; "
+                    "refusing to mark a superseded or different attempt"
+                )
             if state == STATE_UNCERTAIN:
                 return
             if state != STATE_PREPARING:
                 raise ValueError(f"flush attempt {attempt.flush_id} is already {state}")
-            planned = _normalize_published_copies(json.loads(row[2] or "[]"))
-            staged_plan = _normalize_staged_plan(json.loads(row[3] or "[]"))
             self._require_planned_copies_finalizable(conn, token.scope.key, planned)
-            ranges = tuple(OffsetRange.from_wire(x) for x in json.loads(row[1]))
             if staged_plan:
-                if not isinstance(row[4], str) or not row[4]:
+                if not isinstance(stored_key, str) or not stored_key:
                     raise UnsupportedRecoveryTransformError(
                         f"staged flush attempt {attempt.flush_id} is missing its plan-bound commit key; "
                         "refusing to submit"
                     )
-            elif not commit_key_matches_plan(token.scope, ranges, planned, row[4]):
+            elif not commit_key_matches_plan(token.scope, ranges, planned, stored_key):
                 raise UnsupportedRecoveryTransformError(
                     f"flush attempt {attempt.flush_id} commit key does not bind its exact submitted copy set; "
                     "refusing to submit"
                 )
             planned_ids = {(c.topic, c.partition, c.offset, c.copy_id) for c in planned}
             now = self._now()
+            for copy in planned:
+                if not any(
+                    r.topic == copy.topic and r.partition == copy.partition and r.first <= copy.offset <= r.last
+                    for r in ranges
+                ):
+                    raise UnsupportedRecoveryTransformError(
+                        f"planned copy {copy!r} is outside the flush attempt ranges; refusing to submit"
+                    )
+                delivery = conn.execute(
+                    """
+                    SELECT copies_json FROM deliveries
+                    WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                      AND offset_value = ? AND kind = 'record'
+                    """,
+                    (token.scope.key, copy.topic, copy.partition, copy.offset),
+                ).fetchone()
+                if delivery is None or copy.copy_id not in json.loads(delivery[0]):
+                    raise UnsupportedRecoveryTransformError(
+                        f"planned copy {copy!r} is not an expected delivered copy inside the flush ranges; "
+                        "refusing to submit"
+                    )
             for topic, partition, offset, copies_json in self._deliveries_in_ranges(conn, token.scope.key, ranges):
                 for copy_id in json.loads(copies_json):
                     if (topic, partition, offset, copy_id) in planned_ids:
@@ -2730,6 +2771,8 @@ class RecoveryLedger:
         partition: int,
         committed_offset: int,
         now: float,
+        *,
+        previous_offset: int | None = None,
     ) -> None:
         """Drop per-offset rows already covered by the checkpoint.
 
@@ -2741,7 +2784,12 @@ class RecoveryLedger:
         Deterministic and per-copy proofs below the checkpoint are dropped
         unless a retained outcome still references them, so proofs are
         bounded by the uncheckpointed window plus outstanding references.
+        Cleanup only scans the newly covered offset range and separately
+        sweeps expired exclusions through the partial expiry index, so
+        retained permanent exclusions do not make every advance rescan
+        partition history.
         """
+        lower = 0 if previous_offset is None else max(0, int(previous_offset))
         conn.execute(
             """
             DELETE FROM committed_intervals
@@ -2755,27 +2803,71 @@ class RecoveryLedger:
             """,
             (scope_key, topic, partition, committed_offset, scope_key, topic, partition, committed_offset),
         )
-        keep_sql = """
+        conn.execute(
+            """
+            DELETE FROM outcomes
+            WHERE scope_key = ? AND topic = ? AND partition_id = ?
+              AND offset_value >= ? AND offset_value < ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM outcomes o
+                  WHERE o.scope_key = outcomes.scope_key
+                    AND o.topic = outcomes.topic
+                    AND o.partition_id = outcomes.partition_id
+                    AND o.offset_value = outcomes.offset_value
+                    AND o.outcome = 'excluded'
+                    AND (o.expires_at IS NULL OR o.expires_at > ?)
+              )
+            """,
+            (scope_key, topic, partition, lower, committed_offset, now),
+        )
+        conn.execute(
+            """
+            DELETE FROM deliveries
+            WHERE scope_key = ? AND topic = ? AND partition_id = ?
+              AND offset_value >= ? AND offset_value < ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM outcomes o
+                  WHERE o.scope_key = deliveries.scope_key
+                    AND o.topic = deliveries.topic
+                    AND o.partition_id = deliveries.partition_id
+                    AND o.offset_value = deliveries.offset_value
+                    AND o.outcome = 'excluded'
+                    AND (o.expires_at IS NULL OR o.expires_at > ?)
+              )
+            """,
+            (scope_key, topic, partition, lower, committed_offset, now),
+        )
+        expired = """
             SELECT offset_value FROM outcomes
             WHERE scope_key = ? AND topic = ? AND partition_id = ?
-              AND outcome = 'excluded' AND (expires_at IS NULL OR expires_at > ?)
+              AND offset_value < ? AND outcome = 'excluded'
+              AND expires_at IS NOT NULL AND expires_at <= ?
         """
-        params = (scope_key, topic, partition, now)
-        conn.execute(
-            f"""
-            DELETE FROM outcomes
-            WHERE scope_key = ? AND topic = ? AND partition_id = ? AND offset_value < ?
-              AND offset_value NOT IN ({keep_sql})
-            """,
-            (scope_key, topic, partition, committed_offset, *params),
-        )
         conn.execute(
             f"""
             DELETE FROM deliveries
-            WHERE scope_key = ? AND topic = ? AND partition_id = ? AND offset_value < ?
-              AND offset_value NOT IN ({keep_sql})
+            WHERE scope_key = ? AND topic = ? AND partition_id = ?
+              AND offset_value IN ({expired})
+              AND NOT EXISTS (
+                  SELECT 1 FROM outcomes o
+                  WHERE o.scope_key = deliveries.scope_key
+                    AND o.topic = deliveries.topic
+                    AND o.partition_id = deliveries.partition_id
+                    AND o.offset_value = deliveries.offset_value
+                    AND o.outcome = 'excluded'
+                    AND (o.expires_at IS NULL OR o.expires_at > ?)
+              )
             """,
-            (scope_key, topic, partition, committed_offset, *params),
+            (scope_key, topic, partition, scope_key, topic, partition, committed_offset, now, now),
+        )
+        conn.execute(
+            """
+            DELETE FROM outcomes
+            WHERE scope_key = ? AND topic = ? AND partition_id = ?
+              AND offset_value < ? AND outcome = 'excluded'
+              AND expires_at IS NOT NULL AND expires_at <= ?
+            """,
+            (scope_key, topic, partition, committed_offset, now),
         )
         conn.execute(
             """
@@ -2958,7 +3050,15 @@ class RecoveryLedger:
                 """,
                 (candidate, now, token.scope.key, topic, partition),
             )
-            self._prune_below_checkpoint(conn, token.scope.key, topic, partition, candidate, now)
+            self._prune_below_checkpoint(
+                conn,
+                token.scope.key,
+                topic,
+                partition,
+                candidate,
+                now,
+                previous_offset=committed,
+            )
         return candidate
 
     def advance_checkpoints(
