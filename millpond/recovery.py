@@ -661,6 +661,63 @@ def _coalesce_sparse_spans(spans: Iterable[Sequence[Any]]) -> tuple[tuple[str, i
     return tuple(merged)
 
 
+def _merge_bounded_spans(
+    conn: sqlite3.Connection,
+    *,
+    table: str,
+    key_where: str,
+    key_params: tuple[Any, ...],
+    first: int,
+    last: int,
+) -> tuple[int, int]:
+    """Merge adjacent/overlapping spans using nearest-neighbor lookups only."""
+    predecessor = conn.execute(
+        f"""
+        SELECT first_offset, last_offset FROM {table}
+        WHERE {key_where} AND first_offset <= ?
+        ORDER BY first_offset DESC, last_offset DESC
+        LIMIT 1
+        """,
+        (*key_params, first),
+    ).fetchone()
+    merged_first, merged_last = first, last
+    old_rows: set[tuple[int, int]] = set()
+    scan_after = first - 1
+    if predecessor is not None:
+        pred_first, pred_last = int(predecessor[0]), int(predecessor[1])
+        scan_after = pred_first
+        if pred_last >= first - 1:
+            merged_first = min(merged_first, pred_first)
+            merged_last = max(merged_last, pred_last)
+            old_rows.add((pred_first, pred_last))
+    while True:
+        following = conn.execute(
+            f"""
+            SELECT first_offset, last_offset FROM {table}
+            WHERE {key_where} AND first_offset > ? AND first_offset <= ?
+            ORDER BY first_offset, last_offset
+            """,
+            (*key_params, scan_after, merged_last + 1),
+        ).fetchall()
+        if not following:
+            break
+        for old_first, old_last in following:
+            old_first, old_last = int(old_first), int(old_last)
+            merged_first = min(merged_first, old_first)
+            merged_last = max(merged_last, old_last)
+            old_rows.add((old_first, old_last))
+        scan_after = int(following[-1][0])
+    for old_first, old_last in old_rows:
+        conn.execute(
+            f"""
+            DELETE FROM {table}
+            WHERE {key_where} AND first_offset = ? AND last_offset = ?
+            """,
+            (*key_params, old_first, old_last),
+        )
+    return merged_first, merged_last
+
+
 class RecoveryLedger:
     """Durable SQLite ledger for ownership, flush attempts, outcomes and checkpoints."""
 
@@ -1109,57 +1166,14 @@ class RecoveryLedger:
         r: OffsetRange,
         flush_id: str,
     ) -> None:
-        # Find only the nearest predecessor plus following intervals that
-        # become adjacent/overlapping. The primary key bounds both lookups
-        # by first_offset instead of rescanning every older interval on a
-        # sparse partition with the residual last_offset predicate.
-        predecessor = conn.execute(
-            """
-            SELECT first_offset, last_offset FROM committed_intervals
-            WHERE scope_key = ? AND topic = ? AND partition_id = ?
-              AND first_offset <= ?
-            ORDER BY first_offset DESC, last_offset DESC
-            LIMIT 1
-            """,
-            (scope_key, r.topic, r.partition, r.first),
-        ).fetchone()
-        first, last = r.first, r.last
-        old_rows: set[tuple[int, int]] = set()
-        scan_after = r.first - 1
-        if predecessor is not None:
-            pred_first, pred_last = int(predecessor[0]), int(predecessor[1])
-            scan_after = pred_first
-            if pred_last >= r.first - 1:
-                first = min(first, pred_first)
-                last = max(last, pred_last)
-                old_rows.add((pred_first, pred_last))
-        while True:
-            following = conn.execute(
-                """
-                SELECT first_offset, last_offset FROM committed_intervals
-                WHERE scope_key = ? AND topic = ? AND partition_id = ?
-                  AND first_offset > ? AND first_offset <= ?
-                ORDER BY first_offset, last_offset
-                """,
-                (scope_key, r.topic, r.partition, scan_after, last + 1),
-            ).fetchall()
-            if not following:
-                break
-            for old_first, old_last in following:
-                old_first, old_last = int(old_first), int(old_last)
-                first = min(first, old_first)
-                last = max(last, old_last)
-                old_rows.add((old_first, old_last))
-            scan_after = int(following[-1][0])
-        for old_first, old_last in old_rows:
-            conn.execute(
-                """
-                DELETE FROM committed_intervals
-                WHERE scope_key = ? AND topic = ? AND partition_id = ?
-                  AND first_offset = ? AND last_offset = ?
-                """,
-                (scope_key, r.topic, r.partition, old_first, old_last),
-            )
+        first, last = _merge_bounded_spans(
+            conn,
+            table="committed_intervals",
+            key_where="scope_key = ? AND topic = ? AND partition_id = ?",
+            key_params=(scope_key, r.topic, r.partition),
+            first=r.first,
+            last=r.last,
+        )
         conn.execute(
             """
             INSERT OR IGNORE INTO committed_intervals
@@ -1178,27 +1192,14 @@ class RecoveryLedger:
         first: int,
         last: int,
     ) -> None:
-        rows = conn.execute(
-            """
-            SELECT first_offset, last_offset FROM deterministic_committed_ranges
-            WHERE scope_key = ? AND topic = ? AND partition_id = ?
-              AND first_offset <= ? AND last_offset >= ?
-            """,
-            (scope_key, topic, partition, last + 1, first - 1),
-        ).fetchall()
-        merged_first, merged_last = first, last
-        for old_first, old_last in rows:
-            merged_first = min(merged_first, int(old_first))
-            merged_last = max(merged_last, int(old_last))
-        if rows:
-            conn.execute(
-                """
-                DELETE FROM deterministic_committed_ranges
-                WHERE scope_key = ? AND topic = ? AND partition_id = ?
-                  AND first_offset >= ? AND last_offset <= ?
-                """,
-                (scope_key, topic, partition, merged_first, merged_last),
-            )
+        merged_first, merged_last = _merge_bounded_spans(
+            conn,
+            table="deterministic_committed_ranges",
+            key_where="scope_key = ? AND topic = ? AND partition_id = ?",
+            key_params=(scope_key, topic, partition),
+            first=first,
+            last=last,
+        )
         conn.execute(
             """
             INSERT OR IGNORE INTO deterministic_committed_ranges
@@ -1679,14 +1680,15 @@ class RecoveryLedger:
             raise ValueError("a delivered record requires at least one stable copy identity")
         sparse = conn.execute(
             """
-            SELECT 1 FROM sparse_ranges
+            SELECT last_offset FROM sparse_ranges
             WHERE scope_key = ? AND topic = ? AND partition_id = ?
-              AND first_offset <= ? AND last_offset >= ?
+              AND first_offset <= ?
+            ORDER BY first_offset DESC, last_offset DESC
             LIMIT 1
             """,
-            (token.scope.key, topic, partition, offset, offset),
+            (token.scope.key, topic, partition, offset),
         ).fetchone()
-        if sparse is not None:
+        if sparse is not None and int(sparse[0]) >= offset:
             raise OutcomeConflictError(f"offset {topic}:{partition}:{offset} was already recorded as sparse")
         existing = conn.execute(
             """
@@ -1766,27 +1768,14 @@ class RecoveryLedger:
         ).fetchone()
         if conflict is not None:
             raise OutcomeConflictError(f"sparse range {topic}:{partition}:{first}-{last} overlaps a delivered record")
-        rows = conn.execute(
-            """
-            SELECT first_offset, last_offset FROM sparse_ranges
-            WHERE scope_key = ? AND topic = ? AND partition_id = ?
-              AND first_offset <= ? AND last_offset >= ?
-            """,
-            (token.scope.key, topic, partition, last + 1, first - 1),
-        ).fetchall()
-        new_first, new_last = first, last
-        for old_first, old_last in rows:
-            new_first = min(new_first, int(old_first))
-            new_last = max(new_last, int(old_last))
-        if rows:
-            conn.execute(
-                """
-                DELETE FROM sparse_ranges
-                WHERE scope_key = ? AND topic = ? AND partition_id = ?
-                  AND first_offset >= ? AND last_offset <= ?
-                """,
-                (token.scope.key, topic, partition, new_first, new_last),
-            )
+        new_first, new_last = _merge_bounded_spans(
+            conn,
+            table="sparse_ranges",
+            key_where="scope_key = ? AND topic = ? AND partition_id = ?",
+            key_params=(token.scope.key, topic, partition),
+            first=first,
+            last=last,
+        )
         conn.execute(
             """
             INSERT OR IGNORE INTO sparse_ranges
@@ -1850,53 +1839,14 @@ class RecoveryLedger:
             return
         with self._tx() as conn:
             for topic, partition, first, last in incoming:
-                predecessor = conn.execute(
-                    """
-                    SELECT first_offset, last_offset FROM bootstrap_sparse_ranges
-                    WHERE bootstrap_key = ? AND topic = ? AND partition_id = ?
-                      AND first_offset <= ?
-                    ORDER BY first_offset DESC, last_offset DESC
-                    LIMIT 1
-                    """,
-                    (key, topic, partition, first),
-                ).fetchone()
-                merged_first, merged_last = first, last
-                old_rows: set[tuple[int, int]] = set()
-                scan_after = first - 1
-                if predecessor is not None:
-                    pred_first, pred_last = int(predecessor[0]), int(predecessor[1])
-                    scan_after = pred_first
-                    if pred_last >= first - 1:
-                        merged_first = min(merged_first, pred_first)
-                        merged_last = max(merged_last, pred_last)
-                        old_rows.add((pred_first, pred_last))
-                while True:
-                    following = conn.execute(
-                        """
-                        SELECT first_offset, last_offset FROM bootstrap_sparse_ranges
-                        WHERE bootstrap_key = ? AND topic = ? AND partition_id = ?
-                          AND first_offset > ? AND first_offset <= ?
-                        ORDER BY first_offset, last_offset
-                        """,
-                        (key, topic, partition, scan_after, merged_last + 1),
-                    ).fetchall()
-                    if not following:
-                        break
-                    for old_first, old_last in following:
-                        old_first, old_last = int(old_first), int(old_last)
-                        merged_first = min(merged_first, old_first)
-                        merged_last = max(merged_last, old_last)
-                        old_rows.add((old_first, old_last))
-                    scan_after = int(following[-1][0])
-                for old_first, old_last in old_rows:
-                    conn.execute(
-                        """
-                        DELETE FROM bootstrap_sparse_ranges
-                        WHERE bootstrap_key = ? AND topic = ? AND partition_id = ?
-                          AND first_offset = ? AND last_offset = ?
-                        """,
-                        (key, topic, partition, old_first, old_last),
-                    )
+                merged_first, merged_last = _merge_bounded_spans(
+                    conn,
+                    table="bootstrap_sparse_ranges",
+                    key_where="bootstrap_key = ? AND topic = ? AND partition_id = ?",
+                    key_params=(key, topic, partition),
+                    first=first,
+                    last=last,
+                )
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO bootstrap_sparse_ranges
@@ -2378,8 +2328,8 @@ class RecoveryLedger:
 
     def _pending_ranges(self, conn: sqlite3.Connection, scope_key: str) -> list[OffsetRange]:
         rows = conn.execute(
-            "SELECT ranges_json FROM flushes WHERE scope_key = ? AND state IN (?, ?)",
-            (scope_key, STATE_PREPARING, STATE_UNCERTAIN),
+            "SELECT ranges_json FROM flushes WHERE scope_key = ? AND state IN (?, ?, ?)",
+            (scope_key, STATE_PREPARING, STATE_UNCERTAIN, "unproven"),
         ).fetchall()
         out: list[OffsetRange] = []
         for (ranges_json,) in rows:
@@ -2432,14 +2382,15 @@ class RecoveryLedger:
         if copy_id == deterministic_copy_id(topic, referenced_partition, referenced_offset):
             row = conn.execute(
                 """
-                SELECT 1 FROM deterministic_committed_ranges
+                SELECT last_offset FROM deterministic_committed_ranges
                 WHERE scope_key = ? AND topic = ? AND partition_id = ?
-                  AND first_offset <= ? AND last_offset >= ?
+                  AND first_offset <= ?
+                ORDER BY first_offset DESC, last_offset DESC
                 LIMIT 1
                 """,
-                (scope_key, topic, referenced_partition, referenced_offset, referenced_offset),
+                (scope_key, topic, referenced_partition, referenced_offset),
             ).fetchone()
-            if row is not None:
+            if row is not None and int(row[0]) >= referenced_offset:
                 return True
         row = conn.execute(
             """
@@ -2643,8 +2594,8 @@ class RecoveryLedger:
                 (scope_key, topic, int(range_partition), int(first), int(last)),
             )
         rows = conn.execute(
-            "SELECT flush_id, ranges_json FROM flushes WHERE scope_key = ? AND state NOT IN (?, ?)",
-            (scope_key, STATE_PREPARING, STATE_UNCERTAIN),
+            "SELECT flush_id, ranges_json FROM flushes WHERE scope_key = ? AND state NOT IN (?, ?, ?)",
+            (scope_key, STATE_PREPARING, STATE_UNCERTAIN, "unproven"),
         ).fetchall()
         for flush_id, ranges_json in rows:
             ranges = [OffsetRange.from_wire(x) for x in json.loads(ranges_json)]

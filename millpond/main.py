@@ -5,6 +5,7 @@ import signal
 import sys
 import time
 import uuid
+from collections.abc import Iterable
 from importlib.metadata import PackageNotFoundError, version
 
 import pyarrow as pa
@@ -1234,16 +1235,21 @@ def _is_partition_eof(error) -> bool:
     return error == KafkaError._PARTITION_EOF
 
 
-def _commit_kafka_offsets(kafka, tp_offsets: list[TopicPartition]) -> None:
+def _commit_kafka_offsets(kafka, tp_offsets: list[TopicPartition], *, verify=None) -> None:
     if not tp_offsets:
         return
     for attempt in range(_COMMIT_MAX_RETRIES):
         try:
+            if verify is not None:
+                verify(tp_offsets)
             result = kafka.commit(offsets=tp_offsets, asynchronous=False)
             failures = _commit_partition_errors(result)
             if failures:
                 raise KafkaException("Kafka offset commit failed: " + "; ".join(failures))
             return
+        except recovery_mod.UnsupportedRecoveryTransformError:
+            metrics.errors_total.labels(type="offset_commit").inc()
+            raise
         except Exception:
             metrics.errors_total.labels(type="offset_commit").inc()
             if attempt == _COMMIT_MAX_RETRIES - 1:
@@ -1277,6 +1283,7 @@ def _flush(
     *,
     recovery=None,
     pending_deliveries=None,
+    commit_verify=None,
 ):
     """Write to the sink, commit offsets, update metrics."""
     staged_outcome = isinstance(consolidated, staged.StagedConversion)
@@ -1678,7 +1685,7 @@ def _flush(
             TopicPartition(topic, partition, last + 1)  # +1: committed offset is next-to-fetch
             for (topic, partition), (_first, last) in offsets.items()
         ]
-    _commit_kafka_offsets(kafka, tp_offsets)
+    _commit_kafka_offsets(kafka, tp_offsets, verify=commit_verify)
 
     log.info(
         "Flush: %d records, %d bytes, %d columns, write=%.2fs, elapsed=%.1fs",
@@ -1817,6 +1824,19 @@ def _expected_recovery_stream_identity(recovery) -> str | None:
     return getattr(recovery, "stream_identity", None)
 
 
+def _verify_recovery_stream_identity(recovery, admin, topics: Iterable[str]) -> None:
+    expected = _expected_recovery_stream_identity(recovery)
+    if expected is None:
+        return
+    for topic in sorted({str(topic) for topic in topics}):
+        actual = consumer.resolve_stream_identity(admin, topic)
+        if actual != expected:
+            raise recovery_mod.UnsupportedRecoveryTransformError(
+                f"Kafka stream identity for {topic!r} changed from {expected!r} to {actual!r}; "
+                "refusing to commit offsets for a replacement topic"
+            )
+
+
 def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> dict[tuple[str, int], int]:
     """Align Kafka offsets and fetch positions with the durable ledger.
 
@@ -1847,20 +1867,10 @@ def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> dict[tu
         raise RuntimeError("recovery seed requires config to validate fetch positions")
     if admin is None:
         admin = consumer.make_admin_client(cfg)
-    expected_stream_identity = _expected_recovery_stream_identity(recovery)
     assigned_topics = sorted({tp.topic for tp in assigned})
 
     def verify_stream_identity() -> None:
-        if expected_stream_identity is None:
-            return
-        for topic in assigned_topics:
-            actual = consumer.resolve_stream_identity(admin, topic)
-            if actual != expected_stream_identity:
-                raise RuntimeError(
-                    f"recovery seed: Kafka stream identity for {topic!r} changed from "
-                    f"{expected_stream_identity!r} to {actual!r}; refusing to commit or seek "
-                    "a replacement topic"
-                )
+        _verify_recovery_stream_identity(recovery, admin, assigned_topics)
 
     verify_stream_identity()
     watermarks = consumer.query_watermarks(admin, assigned)
@@ -2092,6 +2102,11 @@ def main():
                 )
         kafka = consumer.create(cfg)
         lag_admin = consumer.make_admin_client(cfg)
+
+        def verify_runtime_commit(tp_offsets):
+            if recovery is not None:
+                _verify_recovery_stream_identity(recovery, lag_admin, [tp.topic for tp in tp_offsets])
+
         log.info("Kafka consumer created, partitions assigned")
         if recovery is not None:
             expected_offsets = _seed_recovery_checkpoints(recovery, kafka, cfg, lag_admin)
@@ -2328,6 +2343,7 @@ def main():
                         trigger,
                         recovery=recovery,
                         pending_deliveries=pending_deliveries,
+                        commit_verify=verify_runtime_commit,
                     )
                 except sink_mod.FlushHeld as held:
                     # Nothing published, nothing committed: keep the
@@ -2377,7 +2393,7 @@ def main():
                         sparse_offsets.append(TopicPartition(topic, partition, checkpoint.committed_offset))
                     sparse_progress.discard((topic, partition))
                 if sparse_offsets:
-                    _commit_kafka_offsets(kafka, sparse_offsets)
+                    _commit_kafka_offsets(kafka, sparse_offsets, verify=verify_runtime_commit)
                     for tp in sparse_offsets:
                         metrics.last_committed_offset.labels(partition=str(tp.partition)).set(tp.offset)
 
@@ -2441,6 +2457,7 @@ def main():
                     "final",
                     recovery=recovery,
                     pending_deliveries=pending_deliveries,
+                    commit_verify=verify_runtime_commit,
                 )
             except sink_mod.FlushHeld as held:
                 log.warning("Final flush held (%s); offsets not committed, it replays from Kafka on restart", held)

@@ -423,6 +423,49 @@ class TestFlushErrorDistinction:
         _flush(sink, cfg, kafka, table, 100, 2, offsets, 1.0)
         assert kafka.commit.call_count == 5
 
+    @patch("millpond.main.metrics")
+    def test_runtime_commit_verification_stops_before_replacement_topic_commit(self, mock_metrics):
+        from confluent_kafka import TopicPartition
+
+        from millpond import main as main_module
+        from millpond import recovery
+
+        kafka = MagicMock()
+        tp = TopicPartition("topic", 0, 5)
+
+        def verify(_offsets):
+            raise recovery.UnsupportedRecoveryTransformError("Kafka stream identity changed")
+
+        with pytest.raises(recovery.UnsupportedRecoveryTransformError, match="stream identity"):
+            main_module._commit_kafka_offsets(kafka, [tp], verify=verify)
+        kafka.commit.assert_not_called()
+
+    @patch("millpond.main.metrics")
+    def test_runtime_commit_verification_checks_topic_incarnation_before_commit(self, mock_metrics):
+        from confluent_kafka import TopicPartition
+
+        from millpond import main as main_module
+        from millpond import recovery
+
+        kafka = MagicMock()
+        recovery_obj = MagicMock(scope=MagicMock(stream_identity="cluster:topic-old"))
+        admin = MagicMock()
+        tp = TopicPartition("topic", 0, 5)
+        with patch(
+            "millpond.main.consumer.resolve_stream_identity",
+            return_value="cluster:topic-new",
+        ) as resolve:
+            with pytest.raises(recovery.UnsupportedRecoveryTransformError, match="stream identity"):
+                main_module._commit_kafka_offsets(
+                    kafka,
+                    [tp],
+                    verify=lambda tps: main_module._verify_recovery_stream_identity(
+                        recovery_obj, admin, [item.topic for item in tps]
+                    ),
+                )
+        resolve.assert_called_once_with(admin, "topic")
+        kafka.commit.assert_not_called()
+
     def test_partition_eof_is_not_a_position_error(self):
         from confluent_kafka import KafkaError
 
