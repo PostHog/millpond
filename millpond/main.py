@@ -993,12 +993,17 @@ def _flush(
         counts = consolidated.rejection_counts()
         if counts:
             summary = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
+            metrics.errors_total.labels(type="staging_conversion").inc()
             raise staged.StagingConversionHeld(
                 f"holding flush of {len(consolidated.rejections)} message(s): "
                 f"{sum(counts.values())} rejected ({summary})"
             )
         if consolidated.table is None:
+            metrics.errors_total.labels(type="staging_conversion").inc()
             raise staged.StagingConversionHeld("holding flush of 0 converted row(s): staged buffer has no rows")
+        if not isinstance(sink, staged.StagedSink):
+            metrics.errors_total.labels(type="staging_evidence").inc()
+            raise staged.StagingEvidenceHeld("staged conversion requires a receipt-aware sink")
         consolidated = consolidated.table
     consolidated = _apply_sort(consolidated, cfg)
 

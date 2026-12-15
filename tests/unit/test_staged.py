@@ -1029,6 +1029,30 @@ class TestStagedSink:
         assert "conflicting_duplicates=2" in str(held.value)
         assert inner.writes == []
 
+    def test_exact_json_numbers_keep_conflicting_copies_distinct(self):
+        template = (
+            b'{"uuid":"11111111-1111-1111-1111-111111111111","event":"$pageview",'
+            b'"team_id":7,"source_id":"source-1","copy_id":"copy-1",'
+            b'"properties":{"n":%s}}'
+        )
+        conversion = staged.convert(
+            [
+                template % b"9007199254740992.0",
+                template % b"9007199254740993.0",
+            ]
+        )
+
+        assert conversion.rejections == (None, None)
+        assert conversion.table is not None
+        result = join_receipts(
+            conversion.table,
+            [_receipt(source_id="source-1", copy_id="copy-1", inserted_at=CLOCK_A)],
+            target_generation="events-v1",
+        )
+
+        assert result.ready is None
+        assert result.reasons == (staged.REASON_CONFLICTING_DUPLICATES,) * 2
+
     def test_reordered_nested_object_keys_collapse_as_identical_copy(self):
         conversion = staged.convert(
             [
