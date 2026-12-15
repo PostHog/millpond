@@ -3409,6 +3409,176 @@ class TestMainFlushRecoveryPath:
         assert _final_flush_decision(1, excinfo.value, started=True) == "skip"
         ctrl.close()
 
+    def test_main_final_flush_does_not_rebuild_after_ambiguous_410_and_missing_receipt(self, monkeypatch):
+        from millpond import main as main_module
+
+        scope = _scope()
+        scope = DestinationScope(
+            scope.catalog,
+            scope.table_id,
+            scope.generation,
+            scope.stream,
+            stream_identity="stream-test",
+        )
+
+        class LostResponse(RuntimeError):
+            pass
+
+        class Gone410(RuntimeError):
+            pass
+
+        class _Message:
+            def error(self):
+                return None
+
+            def topic(self):
+                return "events"
+
+            def partition(self):
+                return 0
+
+            def offset(self):
+                return 10
+
+            def value(self):
+                return b'{"a": 1}'
+
+        class _Kafka:
+            def __init__(self):
+                self.messages = [_Message()]
+                self.commits = []
+
+            def consume(self, num_messages, timeout):
+                return [self.messages.pop(0)] if self.messages else []
+
+            def assignment(self):
+                return []
+
+            def position(self, tps):
+                return []
+
+            def pause(self, tps):
+                pass
+
+            def resume(self, tps):
+                pass
+
+            def seek(self, tp):
+                pass
+
+            def commit(self, *, offsets, asynchronous):
+                self.commits.append((offsets, asynchronous))
+
+            def close(self):
+                pass
+
+        class _Sink:
+            def __init__(self):
+                self.write_calls = 0
+                self.reconcile_calls = []
+                self.pre_submit = True
+                self.definitive_refusal = False
+
+            def destination_scope(self):
+                return scope
+
+            def resolve_recovery_scope(self, batch_schema=None):
+                return scope
+
+            def commit_key(self, scope, kafka_offsets, planned_copies=None):
+                return derive_commit_key(scope, kafka_offsets, planned_copies=planned_copies)
+
+            def row_exactness_problem(self, batch):
+                return None
+
+            def write(self, batch, **kwargs):
+                self.write_calls += 1
+                self.pre_submit = False
+                self.definitive_refusal = False
+                on_submit = kwargs.get("on_commit_submit")
+                if on_submit is not None:
+                    on_submit()
+                if self.write_calls == 1:
+                    raise LostResponse("commit response lost")
+                self.definitive_refusal = True
+                raise Gone410("read snapshot expired")
+
+            def reconcile_commit(self, scope, attempt):
+                self.reconcile_calls.append(attempt)
+                return "unknown"
+
+            def reset_caches(self):
+                pass
+
+            def close(self):
+                pass
+
+            def last_write_was_pre_submit(self):
+                return self.pre_submit
+
+            def last_write_was_definitive_refusal(self):
+                return self.definitive_refusal
+
+            def last_write_was_replay(self):
+                return False
+
+            def is_retryable(self, exc):
+                return isinstance(exc, (LostResponse, Gone410))
+
+        sink = _Sink()
+        kafka = _Kafka()
+        cfg = MagicMock()
+        for key, value in {
+            "recovery_state_path": "/tmp/millpond-main-loop-test.db",
+            "replica_count": 1,
+            "destination": "hoglake",
+            "topic": "events",
+            "table_label": "events",
+            "broker_source": "test",
+            "http_port": 0,
+            "posthog_project_token": None,
+            "flush_interval_s": 3600.0,
+            "flush_size": 1,
+            "consume_batch_size": 100,
+            "auto_offset_reset": "earliest",
+            "sort_by": None,
+            "typed_columns": None,
+            "column_defaults": None,
+            "filter_keep_field": None,
+            "filter_drop_field": None,
+            "ordinal": 0,
+        }.items():
+            setattr(cfg, key, value)
+        consumer = MagicMock()
+        consumer.create.return_value = kafka
+        consumer.make_admin_client.return_value = MagicMock()
+        consumer.resolve_stream_identity.return_value = "stream-test"
+        monkeypatch.setattr(main_module, "config", MagicMock(load=MagicMock(return_value=cfg)))
+        monkeypatch.setattr(main_module, "metrics", MagicMock())
+        monkeypatch.setattr(main_module, "logging_config", MagicMock())
+        monkeypatch.setattr(main_module, "server", MagicMock())
+        monkeypatch.setattr(main_module, "consumer", consumer)
+        monkeypatch.setattr(main_module, "backpressure", MagicMock())
+        monkeypatch.setattr(main_module, "include_values", MagicMock())
+        monkeypatch.setattr(main_module.sink_mod, "make_sink", lambda cfg, **kwargs: sink)
+        monkeypatch.setattr(main_module, "_seed_recovery_checkpoints", lambda *args: {("events", 0): 10})
+        monkeypatch.setattr(main_module, "_verify_recovery_stream_identity", lambda *args: None)
+        monkeypatch.setattr(main_module, "_update_lag_metrics", lambda *args, **kwargs: None)
+        monkeypatch.setattr(main_module.signal, "signal", lambda *args: None)
+        real_open = main_module.recovery_mod.RecoveryController.open
+
+        def open_recovery(_state_path, sink_arg, owner_id, **kwargs):
+            return real_open(":memory:", sink_arg, owner_id, reconcile_wait_s=0, **kwargs)
+
+        monkeypatch.setattr(main_module.recovery_mod.RecoveryController, "open", open_recovery)
+
+        with pytest.raises(Gone410):
+            main_module.main()
+
+        assert sink.write_calls == 2
+        assert len(sink.reconcile_calls) == 1
+        assert kafka.commits == []
+
     def test_flush_credits_committed_receipt_after_ambiguous_send_then_refusal(self, tmp_path):
         scope = _scope()
         ledger = RecoveryLedger(tmp_path / "state.db")
