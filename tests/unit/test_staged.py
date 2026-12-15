@@ -332,6 +332,17 @@ class TestStagedConversion:
         assert result.rejections == (None, None, staged.REASON_UNSUPPORTED_PAYLOAD)
         assert len(scanned) == 2
 
+    def test_cumulative_conversion_memory_budget_accounts_for_unicode_strings(self, monkeypatch):
+        monkeypatch.setattr(staged, "MAX_STAGED_CONVERSION_MEMORY_BYTES", 200_000)
+        ascii_message = _message(properties={"blob": "a" * 30_000}, source_id="s1", copy_id="c1")
+        unicode_message = _message(properties={"blob": "a" * 30_000 + "😀"}, source_id="s2", copy_id="c2")
+
+        result = staged.convert([ascii_message, unicode_message])
+
+        assert result.rejections == (None, staged.REASON_UNSUPPORTED_PAYLOAD)
+        assert result.table is not None
+        assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["s1"]
+
     def test_raw_numeric_uuid_rounding_is_rejected_before_publication(self):
         result = staged.convert([b'{"uuid":9007199254740995.0,"team_id":7,"source_id":"s1","copy_id":"c1"}'])
 
@@ -1547,6 +1558,51 @@ class TestStagedSink:
         assert sink.write(conversion.table) == 1
 
         assert inner.writes[0][1]["expected_table_uuid"] == "events-v1"
+
+    def test_pinned_generation_hook_cannot_override_configured_generation(self):
+        class _PinnedSink(_FakeSink):
+            def prepare_pinned_generation(self, expected_table_uuid):
+                return "events-v2"
+
+            def staged_generation(self):
+                return "events-v2"
+
+        inner = _PinnedSink()
+        lookup_calls = []
+        sink = StagedSink(
+            inner,
+            target_generation="events-v1",
+            receipt_lookup=lambda keys: lookup_calls.append(tuple(keys)) or [_receipt()],
+        )
+        conversion = staged.convert([_message()])
+        assert conversion.table is not None
+
+        with pytest.raises(staged.StagingGenerationHeld):
+            sink.write(conversion.table)
+
+        assert lookup_calls == []
+        assert inner.writes == []
+
+    def test_preparation_hook_cannot_override_configured_generation(self):
+        class _PrepSink(_FakeSink):
+            def prepare_staged_generation(self, schema, *, expected_table_uuid=None):
+                return "events-v2"
+
+        inner = _PrepSink()
+        lookup_calls = []
+        sink = StagedSink(
+            inner,
+            target_generation="events-v1",
+            receipt_lookup=lambda keys: lookup_calls.append(tuple(keys)) or [_receipt()],
+        )
+        conversion = staged.convert([_message()])
+        assert conversion.table is not None
+
+        with pytest.raises(staged.StagingGenerationHeld):
+            sink.write(conversion.table)
+
+        assert lookup_calls == []
+        assert inner.writes == []
 
     def test_staged_sink_checks_getter_only_generation_against_configured_and_bound_pins(self):
         class _GetterOnlySink(_FakeSink):
