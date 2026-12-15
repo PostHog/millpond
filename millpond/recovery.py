@@ -588,8 +588,8 @@ def _validate_already_handled_plan(
             raise UnsupportedRecoveryTransformError(
                 "already-handled duplicate and its committed copy must both belong to the publication plan"
             )
-        if duplicate.topic != committed.topic or duplicate.partition != committed.partition:
-            raise ValueError("already-handled duplicate must reference a committed copy in the same partition")
+        if duplicate.topic != committed.topic:
+            raise ValueError("already-handled duplicate must reference a committed copy in the same topic")
         if duplicate.copy_id != committed.copy_id:
             raise ValueError("already-handled duplicate must reference a committed copy with the same copy_id")
         if staged_plan:
@@ -607,8 +607,10 @@ def _validate_already_handled_plan(
                 raise ValueError(
                     "already-handled duplicate must reference a committed copy with the same staged identity"
                 )
-        if duplicate.offset == committed.offset:
-            raise ValueError("already-handled duplicate must reference a different committed offset")
+        elif duplicate.partition != committed.partition:
+            raise ValueError("already-handled duplicate must reference a committed copy in the same partition")
+        if duplicate_key == committed_key:
+            raise ValueError("already-handled duplicate must reference a different committed delivery")
         if not any(
             r.topic == duplicate.topic and r.partition == duplicate.partition and r.first <= duplicate.offset <= r.last
             for r in ranges
@@ -1261,7 +1263,7 @@ class RecoveryLedger:
             if outcome == "already_handled":
                 if row_copy_id != copy_id or not reason:
                     continue
-                if not self._committed_copy_exists(conn, scope_key, topic, partition, reason, copy_id):
+                if not self._committed_copy_exists(conn, scope_key, topic, reason, copy_id):
                     continue
                 return True
             if outcome in {"outside_selection", "rejected"}:
@@ -2238,7 +2240,7 @@ class RecoveryLedger:
                 ).fetchone()
                 if delivery is None or copy_id not in json.loads(delivery[0]):
                     raise ValueError(f"already-handled copy {copy_id!r} is not a delivered record copy")
-                if not self._committed_copy_exists(conn, token.scope.key, topic, partition, reason, copy_id):
+                if not self._committed_copy_exists(conn, token.scope.key, topic, reason, copy_id):
                     raise ValueError(
                         f"already-handled outcome for {topic}:{partition}:{offset} requires evidence "
                         "naming a committed publication of the same stable copy identity with a "
@@ -2349,41 +2351,47 @@ class RecoveryLedger:
     @staticmethod
     def _parse_committed_copy_reason(
         topic: str,
-        partition: int,
         reason: str | None,
-    ) -> tuple[int, str] | None:
+    ) -> tuple[int, int, str] | None:
         if not reason:
             return None
-        prefix = f"committed-copy:{topic}:{partition}:"
+        prefix = f"committed-copy:{topic}:"
         if not reason.startswith(prefix):
             return None
         rest = reason[len(prefix) :]
+        partition_text, sep, rest = rest.partition(":")
+        if not sep:
+            return None
         offset_text, sep, referenced_copy = rest.partition(":")
         if not sep or not referenced_copy:
+            return None
+        if not partition_text.isascii() or not partition_text.isdigit() or len(partition_text) > 19:
+            return None
+        referenced_partition = int(partition_text)
+        if str(referenced_partition) != partition_text or referenced_partition > _SQLITE_INT64_MAX:
             return None
         if not offset_text.isascii() or not offset_text.isdigit() or len(offset_text) > 19:
             return None
         referenced_offset = int(offset_text)
         if str(referenced_offset) != offset_text or referenced_offset > _SQLITE_INT64_MAX:
             return None
-        return referenced_offset, referenced_copy
+        return referenced_partition, referenced_offset, referenced_copy
 
     def _committed_copy_exists(
         self,
         conn: sqlite3.Connection,
         scope_key: str,
         topic: str,
-        partition: int,
         reason: str | None,
         copy_id: str,
     ) -> bool:
-        parsed = self._parse_committed_copy_reason(topic, partition, reason)
+        parsed = self._parse_committed_copy_reason(topic, reason)
         if parsed is None:
             return False
-        referenced_offset, referenced_copy = parsed
+        referenced_partition, referenced_offset, referenced_copy = parsed
         if referenced_copy != copy_id:
             return False
-        if copy_id == deterministic_copy_id(topic, partition, referenced_offset):
+        if copy_id == deterministic_copy_id(topic, referenced_partition, referenced_offset):
             row = conn.execute(
                 """
                 SELECT 1 FROM deterministic_committed_ranges
@@ -2391,7 +2399,7 @@ class RecoveryLedger:
                   AND first_offset <= ? AND last_offset >= ?
                 LIMIT 1
                 """,
-                (scope_key, topic, partition, referenced_offset, referenced_offset),
+                (scope_key, topic, referenced_partition, referenced_offset, referenced_offset),
             ).fetchone()
             if row is not None:
                 return True
@@ -2402,7 +2410,7 @@ class RecoveryLedger:
               AND offset_value = ? AND copy_id = ?
             LIMIT 1
             """,
-            (scope_key, topic, partition, referenced_offset, copy_id),
+            (scope_key, topic, referenced_partition, referenced_offset, copy_id),
         ).fetchone()
         return row is not None
 
@@ -2478,7 +2486,7 @@ class RecoveryLedger:
             if outcome == "already_handled":
                 if row is not exact or not reason:
                     continue
-                if not self._committed_copy_exists(conn, scope_key, topic, partition, reason, copy_id):
+                if not self._committed_copy_exists(conn, scope_key, topic, reason, copy_id):
                     continue
                 return True
             if outcome in {"outside_selection", "rejected"}:
@@ -2537,61 +2545,64 @@ class RecoveryLedger:
         conn.execute(
             """
             DELETE FROM committed_copies
-            WHERE scope_key = ? AND topic = ? AND partition_id = ? AND offset_value < ?
+            WHERE scope_key = ? AND topic = ?
+              AND EXISTS (
+                  SELECT 1 FROM checkpoints cp
+                  WHERE cp.scope_key = committed_copies.scope_key
+                    AND cp.topic = committed_copies.topic
+                    AND cp.partition_id = committed_copies.partition_id
+                    AND cp.committed_offset > committed_copies.offset_value
+              )
               AND NOT EXISTS (
                   SELECT 1 FROM outcomes o
                   WHERE o.scope_key = committed_copies.scope_key
-                    AND o.topic = committed_copies.topic
-                    AND o.partition_id = committed_copies.partition_id
                     AND o.outcome = 'already_handled'
                     AND o.reason = 'committed-copy:' || committed_copies.topic || ':'
                         || committed_copies.partition_id || ':' || committed_copies.offset_value
                         || ':' || committed_copies.copy_id
               )
             """,
-            (scope_key, topic, partition, committed_offset),
+            (scope_key, topic),
         )
-        referenced_deterministic: set[int] = set()
+        referenced_deterministic: dict[int, set[int]] = {}
         for (reason,) in conn.execute(
             """
             SELECT reason FROM outcomes
-            WHERE scope_key = ? AND topic = ? AND partition_id = ?
+            WHERE scope_key = ? AND topic = ?
               AND outcome = 'already_handled' AND reason IS NOT NULL
             """,
-            (scope_key, topic, partition),
+            (scope_key, topic),
         ).fetchall():
-            parsed = self._parse_committed_copy_reason(topic, partition, reason)
+            parsed = self._parse_committed_copy_reason(topic, reason)
             if parsed is None:
                 continue
-            referenced_offset, referenced_copy = parsed
-            if referenced_copy == deterministic_copy_id(topic, partition, referenced_offset):
-                referenced_deterministic.add(referenced_offset)
-        if referenced_deterministic:
-            ranges = conn.execute(
-                """
-                SELECT first_offset, last_offset FROM deterministic_committed_ranges
-                WHERE scope_key = ? AND topic = ? AND partition_id = ? AND last_offset < ?
-                """,
-                (scope_key, topic, partition, committed_offset),
-            ).fetchall()
-            for first, last in ranges:
-                if any(int(first) <= offset <= int(last) for offset in referenced_deterministic):
-                    continue
-                conn.execute(
-                    """
-                    DELETE FROM deterministic_committed_ranges
-                    WHERE scope_key = ? AND topic = ? AND partition_id = ?
-                      AND first_offset = ? AND last_offset = ?
-                    """,
-                    (scope_key, topic, partition, int(first), int(last)),
-                )
-        else:
+            referenced_partition, referenced_offset, referenced_copy = parsed
+            if referenced_copy == deterministic_copy_id(topic, referenced_partition, referenced_offset):
+                referenced_deterministic.setdefault(referenced_partition, set()).add(referenced_offset)
+        deterministic_ranges = conn.execute(
+            """
+            SELECT d.partition_id, d.first_offset, d.last_offset
+            FROM deterministic_committed_ranges d
+            JOIN checkpoints cp
+              ON cp.scope_key = d.scope_key
+             AND cp.topic = d.topic
+             AND cp.partition_id = d.partition_id
+            WHERE d.scope_key = ? AND d.topic = ?
+              AND d.last_offset < cp.committed_offset
+            """,
+            (scope_key, topic),
+        ).fetchall()
+        for range_partition, first, last in deterministic_ranges:
+            referenced = referenced_deterministic.get(int(range_partition), ())
+            if any(int(first) <= offset <= int(last) for offset in referenced):
+                continue
             conn.execute(
                 """
                 DELETE FROM deterministic_committed_ranges
-                WHERE scope_key = ? AND topic = ? AND partition_id = ? AND last_offset < ?
+                WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                  AND first_offset = ? AND last_offset = ?
                 """,
-                (scope_key, topic, partition, committed_offset),
+                (scope_key, topic, int(range_partition), int(first), int(last)),
             )
         rows = conn.execute(
             "SELECT flush_id, ranges_json FROM flushes WHERE scope_key = ? AND state NOT IN (?, ?)",

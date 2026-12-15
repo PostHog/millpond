@@ -1296,10 +1296,8 @@ def _flush(
                 "refusing to credit unproven copies"
             )
         recovery.ensure_bound(sink, consolidated.schema)
-        staged_recovery = (
-            isinstance(sink, staged.StagedSink)
-            or staged.COPY_ID_COLUMN in consolidated.column_names
-            or any(isinstance(item, (tuple, list)) and len(item) == 4 for item in pending_deliveries)
+        staged_recovery = isinstance(sink, staged.StagedSink) or any(
+            isinstance(item, (tuple, list)) and len(item) == 4 for item in pending_deliveries
         )
         if staged_recovery:
             if not isinstance(sink, staged.StagedSink):

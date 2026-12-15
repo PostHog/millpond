@@ -619,6 +619,32 @@ class TestCheckpointRecovery:
         assert ledger.advance_checkpoint(token, "events", 0) == 12
         ledger.close()
 
+    def test_cross_partition_staged_duplicate_credits_both_checkpoints(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        scope = _scope()
+        token = ledger.acquire(scope, "w1")
+        ledger.initialize_checkpoint(token, "events", 0, start_offset=0)
+        ledger.initialize_checkpoint(token, "events", 1, start_offset=0)
+        ledger.record_deliveries(token, [("events", 0, 0, ("c1",)), ("events", 1, 0, ("c1",))])
+        kept = StagedPlanCopy("events", 0, 0, 7, "s1", "c1")
+        duplicate = StagedPlanCopy("events", 1, 0, 7, "s1", "c1")
+        attempt = ledger.begin_flush(
+            token,
+            [("events", 0, 0, 0), ("events", 1, 0, 0)],
+            planned_copies=[kept.projection, duplicate.projection],
+            staged_plan=[kept, duplicate],
+            already_handled_copies=[(duplicate.projection, kept.projection)],
+            exact=True,
+        )
+        ledger.mark_submitted(token, attempt)
+        ledger.mark_committed(token, attempt, published_copies=[kept])
+        assert ledger.advance_checkpoint(token, "events", 0) == 1
+        assert ledger.advance_checkpoint(token, "events", 1) == 1
+        assert ledger.checkpoint(scope, "events", 0).committed_offset == 1
+        assert ledger.checkpoint(scope, "events", 1).committed_offset == 1
+        assert ledger._conn.execute("SELECT count(*) FROM committed_copies").fetchone()[0] == 0
+        ledger.close()
+
     def test_ordinary_recovery_attempt_persists_no_staged_plan(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
         scope = _scope()
@@ -1981,6 +2007,39 @@ class TestMainFlushRecoveryPath:
         cfg.filter_keep_field = None
         cfg.filter_drop_field = None
         return cfg
+
+    def test_plain_recovery_batch_with_copy_id_column_uses_ordinary_path(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope)
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        kafka = MagicMock()
+        table = pa.table(
+            {
+                "team_id": [7],
+                "source_id": ["source-1"],
+                "copy_id": ["copy-1"],
+                "event": ["pageview"],
+            }
+        )
+        with patch("millpond.main.time"), patch("millpond.main.server"), patch("millpond.main.metrics"):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                table,
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10)],
+            )
+        assert len(sink.writes) == 1
+        assert "commit_plan" not in sink.writes[0][1]
+        assert ctrl.checkpoint("events", 0).committed_offset == 11
+        assert ledger.is_committed(scope, "events", 0, 10)
+        ctrl.close()
 
     def test_flush_rejects_commit_key_not_bound_to_planned_copies(self, tmp_path):
         scope = _scope()

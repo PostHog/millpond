@@ -5342,6 +5342,58 @@ class TestStagedRecoveryLive:
             ctrl.close()
             inner.close()
 
+    def test_staged_recovery_accounts_identical_duplicate_across_partitions(self, hog_stack, client, tmp_path):
+        from millpond.recovery import RecoveryController
+
+        cfg = _fresh(sort_by=None)
+        topic = cfg.topic
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        message = orjson.dumps(
+            {
+                "uuid": "event-dup",
+                "event": "pageview",
+                "team_id": 7,
+                "source_id": "s1",
+                "copy_id": "c1",
+            }
+        )
+        conversion = staged.convert([message, message])
+        table = conversion.table
+        assert table is not None and table.num_rows == 2
+        inner = HoglakeSink(cfg)
+        sink = self._sink(inner, clock)
+        ctrl = RecoveryController.open(
+            tmp_path / "recovery.db",
+            sink,
+            "w1",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        kafka = MagicMock()
+        try:
+            _flush(
+                sink,
+                cfg,
+                kafka,
+                table,
+                table.nbytes,
+                len(table),
+                {(topic, 0): (0, 0), (topic, 1): (0, 0)},
+                1.0,
+                "size",
+                recovery=ctrl,
+                pending_deliveries=[(topic, 0, 0, "c1"), (topic, 1, 0, "c1")],
+            )
+            assert ctrl.checkpoint(topic, 0).committed_offset == 1
+            assert ctrl.checkpoint(topic, 1).committed_offset == 1
+            assert ctrl.is_committed(topic, 0, 0)
+            assert not ctrl.is_committed(topic, 1, 0)
+            assert _record_count(client, cfg) == 1
+            assert _read_all(client, cfg).column("event").to_pylist() == ["pageview"]
+        finally:
+            ctrl.close()
+            inner.close()
+
     @pytest.mark.parametrize("old_receipts_active", [False, True])
     def test_staged_recovery_changed_boundary_publishes_only_new_rows(
         self, hog_stack, client, tmp_path, monkeypatch, old_receipts_active

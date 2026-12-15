@@ -8780,6 +8780,8 @@ class TestStagedPreparedReconciliation:
         catalog.commit_prepared.assert_not_called()
 
     def test_staged_pinned_binding_drop_after_receipt_miss_does_not_create_table(self, monkeypatch):
+        from millpond.recovery import DestinationChangedError
+
         inner, _client, catalog, ns, table = _sink(columns=self._columns())
         conversion = self._conversion()
         clock = datetime(2026, 3, 1, tzinfo=UTC)
@@ -8792,11 +8794,12 @@ class TestStagedPreparedReconciliation:
         def drop_after_probe(commit_key, *, expected_table_uuid=None):
             result = original(commit_key, expected_table_uuid=expected_table_uuid)
             assert result is False
+            inner.reset_caches()
             ns.table.side_effect = NotFoundError("missing", status_code=404)
             return result
 
         monkeypatch.setattr(inner, "reconcile_staged_receipt", drop_after_probe)
-        with pytest.raises(hoglake.HoglakeSinkError, match="missing"):
+        with pytest.raises(DestinationChangedError, match="missing"):
             sink.write(
                 conversion.table,
                 kafka_offsets=(("events_json", 0, 0, 0),),
