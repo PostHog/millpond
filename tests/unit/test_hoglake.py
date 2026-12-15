@@ -8432,6 +8432,30 @@ class TestStagedPreparedReconciliation:
         assert sink.commit_key(scope, ranges, planned_copies=planned) == key
         assert sink.commit_key_matches(scope, ranges, planned, key)
 
+    def test_staged_commit_key_binds_stream_identity(self):
+        inner, _client, _catalog, _ns, _table = _sink(columns=self._columns())
+        sink = staged.StagedSink(inner, receipt_lookup=lambda keys: ())
+        offsets = (("events_json", 0, 0, 0),)
+        planned = [SimpleNamespace(topic="events_json", partition=0, offset=0, copy_id="c1")]
+        scope_a = SimpleNamespace(generation=TABLE_UUID, stream_identity="stream-a")
+        scope_b = SimpleNamespace(generation=TABLE_UUID, stream_identity="stream-b")
+        key_a = sink.commit_key(scope_a, offsets, planned_copies=planned)
+        key_b = sink.commit_key(scope_b, offsets, planned_copies=planned)
+        assert key_a is not None and key_b is not None
+        assert key_a != key_b
+        assert sink.commit_key_matches(scope_a, offsets, planned, key_a)
+        assert sink.commit_key_matches(scope_b, offsets, planned, key_b)
+        assert not sink.commit_key_matches(scope_b, offsets, planned, key_a)
+        assert not sink.commit_key_matches(scope_a, offsets, planned, key_b)
+        identities = staged._staged_copy_identities(planned)
+        assert (
+            inner.staged_commit_key(TABLE_UUID, offsets, identities, stream_identity="stream-a")
+            == key_a
+        )
+        assert not inner.staged_commit_key_matches(
+            TABLE_UUID, offsets, identities, key_a, stream_identity="stream-b"
+        )
+
     def test_staged_explicit_commit_key_replays_fresh_sink_receipt(self):
         inner, client, catalog, ns, table = _sink(columns=self._columns())
         conversion = self._conversion()

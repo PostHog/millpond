@@ -452,7 +452,7 @@ _WRITE_BASE_DELAY_S = 1.0
 # Never change it: doing so re-randomizes every in-flight flush's
 # identity and reopens the duplicate window for exactly one restart.
 _IDEMPOTENCY_NAMESPACE = uuid.UUID("6f1b6d2e-4c5a-5f3e-9b7a-2d8c1e0a4f77")
-STAGED_COMMIT_KEY_VERSION = "staged-v1"
+STAGED_COMMIT_KEY_VERSION = "staged-v2"
 
 
 def derive_staged_commit_key(
@@ -463,8 +463,13 @@ def derive_staged_commit_key(
     table_uuid: str | None,
     kafka_offsets: Iterable[Iterable[object]] | None,
     identities: Iterable[Iterable[object]] | None = None,
+    stream_identity: str | None = None,
 ) -> str | None:
-    """Derive the versioned staged-only commit key from generation and delivered identities."""
+    """Derive the versioned staged-only commit key from generation and delivered identities.
+
+    ``stream_identity`` binds the key to the Kafka cluster/topic incarnation so a
+    receipt from another stream cannot be credited to this destination plan.
+    """
     if not isinstance(table_uuid, str) or not table_uuid or not kafka_offsets:
         return None
     normalized_offsets: list[tuple[str, int, int, int]] = []
@@ -491,6 +496,7 @@ def derive_staged_commit_key(
         "namespace": namespace,
         "table": table,
         "table_uuid": table_uuid,
+        "stream_identity": stream_identity,
         "kafka_offsets": [list(item) for item in offsets],
         "identities": normalized_identities,
     }
@@ -507,6 +513,7 @@ def staged_commit_key_matches(
     table_uuid: str | None,
     kafka_offsets: Iterable[Iterable[object]] | None,
     identities: Iterable[Iterable[object]] | None = None,
+    stream_identity: str | None = None,
 ) -> bool:
     """Whether ``commit_key`` names this exact staged publication plan."""
     expected = derive_staged_commit_key(
@@ -516,6 +523,7 @@ def staged_commit_key_matches(
         table_uuid=table_uuid,
         kafka_offsets=kafka_offsets,
         identities=identities,
+        stream_identity=stream_identity,
     )
     return commit_key is not None and expected is not None and commit_key == expected
 
@@ -2231,8 +2239,12 @@ class HoglakeSink:
         table_uuid: str | None,
         kafka_offsets: tuple[tuple[str, int, int, int], ...] | None,
         identities: Sequence[Sequence[object]] | None = None,
+        *,
+        stream_identity: str | None = None,
     ) -> str | None:
         """Versioned staged-only commit key bound to live generation and delivered identities."""
+        if stream_identity is None:
+            stream_identity = self._stream_identity
         return derive_staged_commit_key(
             catalog=self._cfg.hoglake_catalog,
             namespace=self._cfg.hoglake_namespace,
@@ -2240,6 +2252,7 @@ class HoglakeSink:
             table_uuid=table_uuid,
             kafka_offsets=kafka_offsets,
             identities=identities,
+            stream_identity=stream_identity,
         )
 
     def staged_commit_key_matches(
@@ -2248,8 +2261,12 @@ class HoglakeSink:
         kafka_offsets: tuple[tuple[str, int, int, int], ...] | None,
         identities: Sequence[Sequence[object]] | None,
         commit_key: str | None,
+        *,
+        stream_identity: str | None = None,
     ) -> bool:
         """Whether a key names this exact staged publication plan."""
+        if stream_identity is None:
+            stream_identity = self._stream_identity
         return staged_commit_key_matches(
             commit_key,
             catalog=self._cfg.hoglake_catalog,
@@ -2258,6 +2275,7 @@ class HoglakeSink:
             table_uuid=table_uuid,
             kafka_offsets=kafka_offsets,
             identities=identities,
+            stream_identity=stream_identity,
         )
 
     def reconcile_staged_receipt(self, commit_key: str, *, expected_table_uuid: str | None = None) -> bool:

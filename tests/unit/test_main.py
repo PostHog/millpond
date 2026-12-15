@@ -573,6 +573,26 @@ class _RecordingSink:
         self.closed = True
 
 
+class _FakeStagedRecovery:
+    scope = None
+    token = None
+
+    def consume_bootstrap_sparse(self):
+        pass
+
+    def record_fetch_positions(self, *args, **kwargs):
+        pass
+
+    def record_sparse_ranges(self, *args, **kwargs):
+        pass
+
+    def record_sparse_range(self, *args, **kwargs):
+        pass
+
+    def close(self):
+        pass
+
+
 def _run_staged_main(monkeypatch, polls, *, shutdown_on_call, flush_size, receipt_lookup=None, lag_calls=None):
     handlers = {}
 
@@ -588,6 +608,8 @@ def _run_staged_main(monkeypatch, polls, *, shutdown_on_call, flush_size, receip
     cfg = MagicMock()
     for key, value in {
         "clock_receipts_dsn": "postgresql://readonly",
+        "recovery_state_path": "/tmp/millpond-staged-test-recovery.db",
+        "replica_count": 1,
         "destination": "hoglake",
         "topic": "events_json",
         "table_label": "events",
@@ -617,6 +639,18 @@ def _run_staged_main(monkeypatch, polls, *, shutdown_on_call, flush_size, receip
     monkeypatch.setattr(main_module, "backpressure", MagicMock())
     monkeypatch.setattr(main_module, "include_values", MagicMock())
     monkeypatch.setattr(main_module, "_build_sink", lambda cfg, *, stream_identity=None: sink)
+    recovery = _FakeStagedRecovery()
+    monkeypatch.setattr(main_module.recovery_mod.RecoveryController, "open", lambda *args, **kwargs: recovery)
+
+    def seed_offsets(_recovery, _kafka, _cfg, _admin):
+        positions = {}
+        for poll in polls:
+            for msg in poll:
+                key = (msg.topic(), msg.partition())
+                positions[key] = min(positions.get(key, msg.offset()), msg.offset())
+        return positions
+
+    monkeypatch.setattr(main_module, "_seed_recovery_checkpoints", seed_offsets)
     if lag_calls is not None:
 
         def record_lag(_kafka, _admin, positions, _reset):
@@ -632,6 +666,19 @@ def _run_staged_main(monkeypatch, polls, *, shutdown_on_call, flush_size, receip
 
 
 class TestStagedMainWiring:
+    def test_main_requires_durable_recovery_for_staged_mode(self, monkeypatch):
+        cfg = MagicMock()
+        cfg.clock_receipts_dsn = "postgresql://readonly"
+        cfg.recovery_state_path = None
+        cfg.destination = "hoglake"
+        cfg.filter_keep_field = None
+        cfg.filter_drop_field = None
+        cfg.replica_count = 1
+        monkeypatch.setattr(main_module, "config", MagicMock(load=MagicMock(return_value=cfg)))
+        monkeypatch.setattr(main_module, "logging_config", MagicMock())
+        with pytest.raises(RuntimeError, match="staged publication requires MILLPOND_RECOVERY_STATE_PATH"):
+            main_module.main()
+
     @patch("millpond.main.metrics")
     def test_convert_staged_batch_returns_table_and_observes(self, mock_metrics):
         table = _convert_staged_batch([b'{"team_id":7,"source_id":"s","copy_id":"c","event":"e"}'])

@@ -736,6 +736,57 @@ def receipt_keys(table: pa.Table | None, *, target_generation: str) -> tuple[Rec
     return _unique_receipt_keys(_row_keys(table, target_generation))
 
 
+def _classify_duplicate_groups(
+    table: pa.Table,
+    groups: Mapping[ReceiptKey, list[int]],
+) -> tuple[dict[int, int], list[list[int]]]:
+    """Split same-key row groups into identical drops and conflicting groups.
+
+    Identical duplicates collapse to the first row; the returned map points
+    every dropped row index at its kept row index. Conflicting groups retain
+    every row index so callers can hold them as conflicting duplicates.
+    """
+    duplicate_groups = [indices for indices in groups.values() if len(indices) > 1]
+    payload_index = table.schema.get_field_index(SOURCE_PAYLOAD_COLUMN)
+    payloads = table.column(payload_index).to_pylist() if duplicate_groups and payload_index >= 0 else None
+    drops: dict[int, int] = {}
+    conflicts: list[list[int]] = []
+    for indices in duplicate_groups:
+        if payloads is not None and all(isinstance(payloads[i], str) and payloads[i] for i in indices):
+            identical = len({payloads[i] for i in indices}) == 1
+        else:
+            rows = table.take(indices)
+            first = rows.slice(0, 1)
+            identical = all(rows.slice(i, 1).equals(first) for i in range(1, len(indices)))
+        if identical:
+            for index in indices[1:]:
+                drops[index] = indices[0]
+        else:
+            conflicts.append(indices)
+    return drops, conflicts
+
+
+def identical_duplicate_drops(table: pa.Table, *, target_generation: str) -> dict[int, int]:
+    """Map each dropped identical duplicate row to the row that publication keeps.
+
+    A duplicate group shares the exact receipt key ``(team_id, source_id,
+    copy_id)`` and has identical row contents. Publication collapses the group
+    to its first row, so recovery must account for the dropped delivery
+    offsets separately from the published copy.
+    """
+    _validate_target_generation(target_generation)
+    _validate_table(table)
+    if table.num_rows == 0:
+        return {}
+    groups: dict[ReceiptKey, list[int]] = {}
+    for index, (key, reason) in enumerate(_row_keys(table, target_generation)):
+        if key is None or reason is not None:
+            continue
+        groups.setdefault(key, []).append(index)
+    drops, _conflicts = _classify_duplicate_groups(table, groups)
+    return drops
+
+
 @dataclass(frozen=True)
 class _ReceiptJoinPlan:
     ready_clock: dict[int, datetime | None]
@@ -788,25 +839,15 @@ def _plan_receipt_join(
     groups: dict[ReceiptKey, list[int]] = {}
     for index, key in ready_keys.items():
         groups.setdefault(key, []).append(index)
-    duplicate_groups = [indices for indices in groups.values() if len(indices) > 1]
-    payload_index = table.schema.get_field_index(SOURCE_PAYLOAD_COLUMN)
-    payloads = table.column(payload_index).to_pylist() if duplicate_groups and payload_index >= 0 else None
-    for indices in duplicate_groups:
-        if payloads is not None and all(isinstance(payloads[i], str) and payloads[i] for i in indices):
-            identical = len({payloads[i] for i in indices}) == 1
-        else:
-            rows = table.take(indices)
-            first = rows.slice(0, 1)
-            identical = all(rows.slice(i, 1).equals(first) for i in range(1, len(indices)))
-        if identical:
-            for index in indices[1:]:
-                ready_clock.pop(index)
-                ready_keys.pop(index)
-        else:
-            for index in indices:
-                ready_clock.pop(index)
-                ready_keys.pop(index)
-                blocked_reason[index] = REASON_CONFLICTING_DUPLICATES
+    drops, conflicts = _classify_duplicate_groups(table, groups)
+    for index in drops:
+        ready_clock.pop(index)
+        ready_keys.pop(index)
+    for indices in conflicts:
+        for index in indices:
+            ready_clock.pop(index)
+            ready_keys.pop(index)
+            blocked_reason[index] = REASON_CONFLICTING_DUPLICATES
 
     return _ReceiptJoinPlan(ready_clock=ready_clock, ready_keys=ready_keys, blocked_reason=blocked_reason)
 
@@ -1054,7 +1095,15 @@ class StagedSink:
             if planned_copies is None:
                 return None
             identities = _staged_copy_identities(planned_copies)
-            return staged_key_fn(getattr(scope, "generation", None), kafka_offsets, identities)
+            stream_identity = getattr(scope, "stream_identity", None)
+            if not isinstance(stream_identity, str):
+                stream_identity = None
+            return staged_key_fn(
+                getattr(scope, "generation", None),
+                kafka_offsets,
+                identities,
+                stream_identity=stream_identity,
+            )
         inner_commit = getattr(self._sink, "commit_key", None)
         if callable(inner_commit):
             return inner_commit(scope, kafka_offsets, planned_copies=planned_copies)
@@ -1071,10 +1120,14 @@ class StagedSink:
             return False
         staged_key_fn = getattr(self._sink, "staged_commit_key", None)
         if callable(staged_key_fn):
+            stream_identity = getattr(scope, "stream_identity", None)
+            if not isinstance(stream_identity, str):
+                stream_identity = None
             expected = staged_key_fn(
                 getattr(scope, "generation", None),
                 kafka_offsets,
                 _staged_copy_identities(planned_copies),
+                stream_identity=stream_identity,
             )
             return expected is not None and commit_key == expected
         inner_matches = getattr(self._sink, "commit_key_matches", None)

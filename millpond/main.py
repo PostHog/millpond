@@ -248,12 +248,6 @@ def _convert_staged_buffer(
                     "typed coercion would change supplied uuid"
                 )
         table = coerced
-        try:
-            staged.StagedSink.row_copy_ids(table)
-        except (TypeError, ValueError) as exc:
-            raise staged.StagingConversionHeld(
-                f"holding staged conversion of {len(buffer.values)} message(s): invalid copy_id"
-            ) from exc
     _merge_offsets(offsets, buffer.deliveries)
     buffer.clear()
     return table
@@ -1274,6 +1268,11 @@ def _flush(
     staged_recovery = False
     staged_input_copy_ids: tuple[str, ...] = ()
     expected_published_copy_ids: tuple[str, ...] = ()
+    expected_published_copies: tuple[recovery_mod.PublishedCopy, ...] = ()
+    already_handled_copies: tuple[
+        tuple[recovery_mod.PublishedCopy, recovery_mod.PublishedCopy], ...
+    ] = ()
+    expected_published_count = pending_records
     deliveries_to_record = None
     ranges = ()
     if recovery is not None:
@@ -1373,19 +1372,51 @@ def _flush(
         # through the exact permutation returned by _sort_indices; it must
         # preserve every bound copy identity.
         if sort_indices is None:
-            expected_published_copy_ids = staged_input_copy_ids
+            sorted_copies = planned_copies
         else:
-            expected_published_copy_ids = tuple(staged_input_copy_ids[index] for index in sort_indices.to_pylist())
+            permutation = sort_indices.to_pylist()
+            sorted_copies = tuple(planned_copies[index] for index in permutation)
+            expected_sorted_copy_ids = tuple(copy.copy_id for copy in sorted_copies)
             try:
                 sorted_copy_ids = staged.StagedSink.row_copy_ids(consolidated)
             except (TypeError, ValueError) as exc:
                 raise recovery_mod.UnsupportedRecoveryTransformError(
                     f"sorted staged batch does not carry valid copy identities: {exc}"
                 ) from exc
-            if sorted_copy_ids != expected_published_copy_ids:
+            if sorted_copy_ids != expected_sorted_copy_ids:
                 raise recovery_mod.UnsupportedRecoveryTransformError(
                     "sorted staged row copy IDs do not match the sort permutation of the delivered copies"
                 )
+        # Staged receipt joins collapse identical duplicate rows sharing one
+        # receipt key. Account for the dropped delivery offsets as verified
+        # already-handled copies of the published row before the sink runs,
+        # so publication never returns fewer rows than the recovery plan
+        # expects and the checkpoint can advance across every offset.
+        try:
+            duplicate_drops = staged.identical_duplicate_drops(
+                consolidated,
+                target_generation=recovery.scope.generation,
+            )
+        except (TypeError, ValueError) as exc:
+            raise recovery_mod.UnsupportedRecoveryTransformError(
+                f"staged batch duplicate identities could not be verified: {exc}"
+            ) from exc
+        handled: list[tuple[recovery_mod.PublishedCopy, recovery_mod.PublishedCopy]] = []
+        for dropped_index, kept_index in sorted(duplicate_drops.items()):
+            duplicate = sorted_copies[dropped_index]
+            committed = sorted_copies[kept_index]
+            if duplicate.copy_id != committed.copy_id:
+                raise recovery_mod.UnsupportedRecoveryTransformError(
+                    "collapsed staged duplicate does not reference a published copy with the same copy_id"
+                )
+            handled.append((duplicate, committed))
+        already_handled_copies = tuple(handled)
+        handled_indices = set(duplicate_drops)
+        expected_published_copies = tuple(
+            sorted_copies[index] for index in range(len(sorted_copies)) if index not in handled_indices
+        )
+        expected_published_copy_ids = tuple(copy.copy_id for copy in expected_published_copies)
+        expected_published_count = len(expected_published_copies)
 
     if recovery is not None:
         exactness = getattr(sink, "row_exactness_problem", None)
@@ -1415,6 +1446,7 @@ def _flush(
             ranges,
             commit_key=commit_key,
             planned_copies=planned_copies,
+            already_handled_copies=already_handled_copies,
             exact=True,
         )
         commit_key = attempt.commit_key or commit_key
@@ -1525,12 +1557,13 @@ def _flush(
                         "replayed staged commit key does not bind the planned copy identities; "
                         "refusing to advance the checkpoint"
                     )
-        if replayed or records_written == pending_records:
-            published = planned_copies
+        if replayed or records_written == expected_published_count:
+            published = expected_published_copies if staged_recovery else planned_copies
         else:
             recovery.mark_unproven(attempt)
             raise recovery_mod.UnsupportedRecoveryTransformError(
-                f"sink published {records_written} of {pending_records} rows; refusing to credit unproven copies"
+                f"sink published {records_written} of {expected_published_count} rows; "
+                "refusing to credit unproven copies"
             )
         recovery.commit_flush(attempt, published_copies=published)
         tp_offsets = []
@@ -1827,6 +1860,11 @@ def main():
             "MILLPOND_RECOVERY_STATE_PATH requires REPLICA_COUNT=1: destination-scoped ownership "
             "fencing is not partition-aware across replicas"
         )
+    if _staged_receipts_dsn(cfg) is not None and not recovery_enabled:
+        raise RuntimeError(
+            "staged publication requires MILLPOND_RECOVERY_STATE_PATH: durable recovery reconciles "
+            "published flush boundaries across restarts"
+        )
     # metrics.init() FIRST so a failure in OTLP setup (DNS lookup at
     # OTLPLogExporter construction, malformed token, etc.) doesn't take
     # out the /metrics endpoint — operators still get the writer's
@@ -1927,13 +1965,13 @@ def main():
 
         def append_staged(table: pa.Table, deliveries: list[tuple[str, int, int]]) -> None:
             nonlocal pending_bytes, pending_records
-            copy_ids = staged.StagedSink.row_copy_ids(table)
-            if len(copy_ids) != len(deliveries):
-                raise staged.StagingConversionHeld(
-                    f"holding staged conversion of {len(deliveries)} message(s): "
-                    f"converted {len(copy_ids)} copy identities"
-                )
             if recovery is not None:
+                copy_ids = staged.StagedSink.row_copy_ids(table)
+                if len(copy_ids) != len(deliveries):
+                    raise staged.StagingConversionHeld(
+                        f"holding staged conversion of {len(deliveries)} message(s): "
+                        f"converted {len(copy_ids)} copy identities"
+                    )
                 pending_deliveries.extend(
                     (topic, partition, offset, copy_id)
                     for (topic, partition, offset), copy_id in zip(deliveries, copy_ids, strict=True)

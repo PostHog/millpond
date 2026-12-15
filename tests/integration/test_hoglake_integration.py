@@ -3810,10 +3810,12 @@ class TestStagedSink:
             inner.close()
 
     def test_main_normal_and_final_flush_hold_incompatible_polls_without_snapshots(
-        self, hog_stack, client, monkeypatch, caplog
+        self, hog_stack, client, tmp_path, monkeypatch, caplog
     ):
         cfg = _fresh()
         cfg.clock_receipts_dsn = "postgresql://readonly"
+        cfg.recovery_state_path = str(tmp_path / "recovery.db")
+        cfg.replica_count = 1
         cfg.http_port = 0
         cfg.topic = "events_json"
         cfg.broker_source = "test"
@@ -3874,6 +3876,19 @@ class TestStagedSink:
         monkeypatch.setattr(
             "millpond.clock_receipts.PostgresClockReceipts",
             lambda dsn: receipts,
+        )
+        recovery = MagicMock()
+        recovery.scope = None
+        recovery.token = None
+        monkeypatch.setattr(
+            main_module.recovery_mod.RecoveryController,
+            "open",
+            lambda *args, **kwargs: recovery,
+        )
+        monkeypatch.setattr(
+            main_module,
+            "_seed_recovery_checkpoints",
+            lambda *args, **kwargs: {("events_json", 0): 0},
         )
 
         with caplog.at_level(logging.WARNING):
@@ -5031,3 +5046,216 @@ class TestStagedRecoveryLive:
         finally:
             ctrl.close()
             inner.close()
+
+    def test_staged_recovery_accounts_identical_duplicate_as_already_handled(self, hog_stack, client, tmp_path):
+        from millpond.recovery import RecoveryController
+
+        cfg = _fresh(sort_by=None)
+        topic = cfg.topic
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        message = orjson.dumps(
+            {
+                "uuid": "event-dup",
+                "event": "pageview",
+                "team_id": 7,
+                "source_id": "s1",
+                "copy_id": "c1",
+            }
+        )
+        conversion = staged.convert([message, message])
+        table = conversion.table
+        assert table is not None and table.num_rows == 2
+        inner = HoglakeSink(cfg)
+        sink = self._sink(inner, clock)
+        ctrl = RecoveryController.open(
+            tmp_path / "recovery.db",
+            sink,
+            "w1",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        kafka = MagicMock()
+        try:
+            _flush(
+                sink,
+                cfg,
+                kafka,
+                table,
+                table.nbytes,
+                len(table),
+                {(topic, 0): (0, 1)},
+                1.0,
+                "size",
+                recovery=ctrl,
+                pending_deliveries=[(topic, 0, 0, "c1"), (topic, 0, 1, "c1")],
+            )
+            assert ctrl.checkpoint(topic, 0).committed_offset == 2
+            assert ctrl.is_committed(topic, 0, 0)
+            assert not ctrl.is_committed(topic, 0, 1)
+            assert _record_count(client, cfg) == 1
+            assert _read_all(client, cfg).column("event").to_pylist() == ["pageview"]
+
+            later = self._conversion(("copy-next",), events=("next",))
+            _flush(
+                sink,
+                cfg,
+                kafka,
+                later,
+                later.nbytes,
+                len(later),
+                {(topic, 0): (2, 2)},
+                1.0,
+                "size",
+                recovery=ctrl,
+                pending_deliveries=[(topic, 0, 2, "copy-next")],
+            )
+            assert ctrl.checkpoint(topic, 0).committed_offset == 3
+            assert _record_count(client, cfg) == 2
+            assert sorted(_read_all(client, cfg).column("event").to_pylist()) == ["next", "pageview"]
+        finally:
+            ctrl.close()
+            inner.close()
+
+    @pytest.mark.parametrize("old_receipts_active", [False, True])
+    def test_staged_recovery_changed_boundary_publishes_only_new_rows(
+        self, hog_stack, client, tmp_path, monkeypatch, old_receipts_active
+    ):
+        from confluent_kafka import TopicPartition
+
+        from millpond.recovery import PublishedCopy, RecoveryController
+
+        cfg = _fresh(sort_by=None)
+        topic = cfg.topic
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        state = tmp_path / "recovery.db"
+
+        def table_for(start: int, stop: int) -> pa.Table:
+            messages = [
+                orjson.dumps(
+                    {
+                        "uuid": f"event-{offset}",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": f"source-{offset}",
+                        "copy_id": f"copy-{offset}",
+                    }
+                )
+                for offset in range(start, stop)
+            ]
+            conversion = staged.convert(messages)
+            assert conversion.table is not None
+            return conversion.table
+
+        def receipts(keys, *, include_old: bool):
+            found = []
+            for key in keys:
+                offset = int(key.copy_id.removeprefix("copy-"))
+                if offset < 100 and not include_old:
+                    continue
+                found.append(
+                    staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                )
+            return found
+
+        old_table = table_for(0, 100)
+        inner = HoglakeSink(cfg)
+        sink = staged.StagedSink(inner, receipt_lookup=lambda keys: receipts(keys, include_old=True))
+        ctrl = RecoveryController.open(
+            state,
+            sink,
+            "w1",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        try:
+            scope = ctrl.ensure_bound(sink, old_table.schema)
+            deliveries = [(topic, 0, offset, f"copy-{offset}") for offset in range(100)]
+            ctrl.record_deliveries([(t, p, o, (copy_id,)) for t, p, o, copy_id in deliveries])
+            ranges = ((topic, 0, 0, 99),)
+            planned = tuple(PublishedCopy(t, p, o, copy_id) for t, p, o, copy_id in deliveries)
+            key = sink.commit_key(scope, ranges, planned_copies=planned)
+            attempt = ctrl.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
+            assert (
+                sink.write(
+                    old_table,
+                    kafka_offsets=ranges,
+                    commit_key=key,
+                    expected_table_uuid=scope.generation,
+                    require_all_rows=True,
+                    on_commit_submit=lambda: ctrl.mark_submitted(attempt),
+                )
+                == 100
+            )
+            # Crash after Hoglake publishes 0-99, before the ledger records
+            # the commit and before Kafka commits the offsets.
+            assert ctrl.ledger.pending_flushes(scope)[0].state == "uncertain"
+            assert _record_count(client, cfg) == 100
+        finally:
+            ctrl.close()
+            inner.close()
+
+        restart_lookups: list[str] = []
+
+        def restart_lookup(keys):
+            frozen = tuple(keys)
+            restart_lookups.extend(key.copy_id for key in frozen)
+            return receipts(frozen, include_old=old_receipts_active)
+
+        restarted_inner = HoglakeSink(cfg)
+        restarted_sink = staged.StagedSink(restarted_inner, receipt_lookup=restart_lookup)
+        restarted = RecoveryController.open(
+            state,
+            restarted_sink,
+            "w2",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        try:
+            assert restarted.checkpoint(topic, 0).committed_offset == 100
+            assert _record_count(client, cfg) == 100
+
+            kafka = MagicMock()
+            assigned = [TopicPartition(topic, 0)]
+            kafka.assignment.return_value = assigned
+            kafka.committed.return_value = [TopicPartition(topic, 0, -1)]
+            monkeypatch.setattr(
+                main_module.consumer,
+                "query_watermarks",
+                lambda admin, tps: {0: (0, 150)},
+            )
+            positions = main_module._seed_recovery_checkpoints(restarted, kafka, cfg, MagicMock())
+            assert positions == {(topic, 0): 100}
+            seeded_commit = kafka.commit.call_args.kwargs["offsets"]
+            assert [(tp.topic, tp.partition, tp.offset) for tp in seeded_commit] == [(topic, 0, 100)]
+            seeded_assign = kafka.assign.call_args.args[0]
+            assert [(tp.topic, tp.partition, tp.offset) for tp in seeded_assign] == [(topic, 0, 100)]
+
+            new_table = table_for(100, 150)
+            metrics_mock = MagicMock()
+            monkeypatch.setattr(main_module, "metrics", metrics_mock)
+            _flush(
+                restarted_sink,
+                cfg,
+                kafka,
+                new_table,
+                new_table.nbytes,
+                len(new_table),
+                {(topic, 0): (100, 149)},
+                1.0,
+                "size",
+                recovery=restarted,
+                pending_deliveries=[(topic, 0, offset, f"copy-{offset}") for offset in range(100, 150)],
+            )
+            assert restarted.checkpoint(topic, 0).committed_offset == 150
+            assert _record_count(client, cfg) == 150
+            assert len(_snapshots(client, cfg)) == 2
+            assert sorted(_read_all(client, cfg).column("uuid").to_pylist()) == sorted(
+                f"event-{offset}" for offset in range(150)
+            )
+            assert set(restart_lookups) == {f"copy-{offset}" for offset in range(100, 150)}
+            metrics_mock.records_written_total.inc.assert_called_once_with(50)
+            committed = kafka.commit.call_args.kwargs["offsets"]
+            assert [(tp.topic, tp.partition, tp.offset) for tp in committed] == [(topic, 0, 150)]
+        finally:
+            restarted.close()
+            restarted_inner.close()

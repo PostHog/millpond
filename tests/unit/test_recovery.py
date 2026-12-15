@@ -545,6 +545,35 @@ class TestCheckpointRecovery:
         assert ledger.uncommitted_ranges(scope, "events", 0, 10, 12) == [(11, 11)]
         ledger.close()
 
+    def test_mark_committed_records_identical_duplicate_as_already_handled(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        scope = _scope()
+        token = ledger.acquire(scope, "w1")
+        ledger.initialize_checkpoint(token, "events", 0, start_offset=10)
+        ledger.record_deliveries(token, [("events", 0, 10, ("c1",)), ("events", 0, 11, ("c1",))])
+        kept = _copy("events", 0, 10, "c1")
+        duplicate = _copy("events", 0, 11, "c1")
+        planned = [kept, duplicate]
+        attempt = ledger.begin_flush(
+            token,
+            [("events", 0, 10, 11)],
+            planned_copies=planned,
+            already_handled_copies=[(duplicate, kept)],
+            exact=True,
+        )
+        assert attempt.already_handled_copies == ((duplicate, kept),)
+        assert attempt.published_plan_copies == (kept,)
+        ledger.mark_committed(token, attempt, published_copies=[kept])
+        assert ledger.committed_intervals(scope, "events", 0) == [(10, 10)]
+        assert ledger.is_committed(scope, "events", 0, 10)
+        assert not ledger.is_committed(scope, "events", 0, 11)
+        outcome = ledger._conn.execute(
+            "SELECT outcome, reason FROM outcomes WHERE offset_value = 11"
+        ).fetchone()
+        assert outcome == ("already_handled", "committed-copy:events:0:10:c1")
+        assert ledger.advance_checkpoint(token, "events", 0) == 12
+        ledger.close()
+
     def test_generic_outcome_requires_plan_and_interval_evidence(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
         token = ledger.acquire(_scope(), "w1")
@@ -934,6 +963,37 @@ class TestCommitReconciliation:
         assert ctrl2.checkpoint("events", 0).committed_offset == 11
         assert ctrl2.advance_checkpoint("events", 0) == 11
         assert sink2.writes == []
+        ctrl2.close()
+
+    def test_reconcile_pending_records_duplicate_delivery_as_already_handled(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope, outcomes=["committed"])
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        ctrl.ensure_bound(sink)
+        ctrl.record_deliveries([("events", 0, 10, ("c1",)), ("events", 0, 11, ("c1",))])
+        kept = _copy("events", 0, 10, "c1")
+        duplicate = _copy("events", 0, 11, "c1")
+        planned = [kept, duplicate]
+        ranges = [("events", 0, 10, 11)]
+        key = derive_commit_key(scope, ranges, planned_copies=planned)
+        attempt = ctrl.begin_flush(
+            ranges,
+            commit_key=key,
+            planned_copies=planned,
+            already_handled_copies=[(duplicate, kept)],
+            exact=True,
+        )
+        ctrl.mark_submitted(attempt)
+        ctrl.close()
+
+        sink2 = _FakeSink(scope, outcomes=["committed"])
+        ctrl2 = RecoveryController.open(tmp_path / "state.db", sink2, "w2", reconcile_wait_s=0)
+        ledger2 = ctrl2.ledger
+        assert ledger2.pending_flushes(scope) == []
+        assert ledger2.is_committed(scope, "events", 0, 10)
+        assert not ledger2.is_committed(scope, "events", 0, 11)
+        assert ctrl2.checkpoint("events", 0).committed_offset == 12
         ctrl2.close()
 
     def test_hard_stop_during_preparation_aborts_without_receipt_lookup(self, tmp_path):

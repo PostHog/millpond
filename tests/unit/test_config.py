@@ -97,9 +97,18 @@ class TestLoad:
 
     def test_staged_env_loads(self, monkeypatch):
         self._enable_hoglake(monkeypatch)
+        monkeypatch.setenv("REPLICA_COUNT", "1")
+        monkeypatch.setenv("POD_NAME", "millpond-events-0")
         monkeypatch.setenv("MILLPOND_CLOCK_RECEIPTS_DSN", "postgresql://readonly/db")
+        monkeypatch.setenv("MILLPOND_RECOVERY_STATE_PATH", "/var/lib/millpond/recovery.db")
         cfg = load()
         assert cfg.clock_receipts_dsn == "postgresql://readonly/db"
+
+    def test_staged_requires_durable_recovery(self, monkeypatch):
+        self._enable_hoglake(monkeypatch)
+        monkeypatch.setenv("MILLPOND_CLOCK_RECEIPTS_DSN", "postgresql://readonly/db")
+        with pytest.raises(RuntimeError, match="MILLPOND_RECOVERY_STATE_PATH"):
+            load()
 
     @pytest.mark.parametrize(
         ("typed", "defaults"),
@@ -110,7 +119,10 @@ class TestLoad:
     )
     def test_staged_rejects_receipt_column_defaults_case_insensitively(self, monkeypatch, typed, defaults):
         self._enable_hoglake(monkeypatch)
+        monkeypatch.setenv("REPLICA_COUNT", "1")
+        monkeypatch.setenv("POD_NAME", "millpond-events-0")
         monkeypatch.setenv("MILLPOND_CLOCK_RECEIPTS_DSN", "postgresql://readonly/db")
+        monkeypatch.setenv("MILLPOND_RECOVERY_STATE_PATH", "/var/lib/millpond/recovery.db")
         monkeypatch.setenv("MILLPOND_TYPED_COLUMNS", typed)
         monkeypatch.setenv("MILLPOND_COLUMN_DEFAULTS", defaults)
         with pytest.raises(RuntimeError, match="receipt-owned column"):

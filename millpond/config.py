@@ -1774,6 +1774,11 @@ def load() -> Config:
             raise RuntimeError("MILLPOND_CLOCK_RECEIPTS_DSN requires MILLPOND_DESTINATION=hoglake")
         if filter_keep_field is not None or filter_drop_field is not None:
             raise RuntimeError("MILLPOND_CLOCK_RECEIPTS_DSN cannot be used with record filters")
+        if recovery_state_path is None:
+            raise RuntimeError(
+                "MILLPOND_CLOCK_RECEIPTS_DSN requires MILLPOND_RECOVERY_STATE_PATH: staged publication "
+                "needs durable writer recovery to reconcile published flush boundaries across restarts"
+            )
         staged_owned = {
             "inserted_at",
             "_source_inserted_at_version",

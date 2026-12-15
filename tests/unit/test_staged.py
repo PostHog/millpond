@@ -1152,6 +1152,25 @@ class TestStagedSink:
         assert published.num_rows == 1
         assert staged.SOURCE_PAYLOAD_COLUMN not in published.column_names
 
+    def test_identical_duplicate_drops_map_dropped_rows_to_kept_row(self):
+        conversion = staged.convert(
+            [
+                _message(source_id="s1", copy_id="c1"),
+                _message(source_id="s1", copy_id="c1"),
+            ]
+        )
+        assert conversion.table is not None
+        assert staged.identical_duplicate_drops(conversion.table, target_generation="events-v1") == {1: 0}
+
+        conflicting = staged.convert(
+            [
+                _message(source_id="s1", copy_id="c1", event="a"),
+                _message(source_id="s1", copy_id="c1", event="b"),
+            ]
+        )
+        assert conflicting.table is not None
+        assert staged.identical_duplicate_drops(conflicting.table, target_generation="events-v1") == {}
+
     def test_staged_sink_holds_copies_that_only_collide_after_conversion(self):
         inner = _FakeSink()
         receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)
