@@ -37,6 +37,8 @@ STAGED_TABLE_METADATA_VALUE = b"v1"
 MAX_CANONICAL_OBJECT_MEMBERS = 100_000
 MAX_CANONICAL_TOTAL_OBJECT_MEMBERS = 500_000
 MAX_CANONICAL_CONTAINERS = 100_000
+MAX_CANONICAL_SCALAR_ELEMENTS = 100_000
+MAX_CANONICAL_NUMBER_BYTES = 64 * 1024
 MAX_SCAN_FAILURE_PARSE_BYTES = 64 * 1024
 INSERTED_AT_COLUMN = "inserted_at"
 SOURCE_INSERTED_AT_VERSION_COLUMN = "_source_inserted_at_version"
@@ -229,6 +231,8 @@ def _normalize_inserted_at(value: object) -> tuple[bool, datetime | None]:
 
 
 def _canonical_json_number(token: bytes) -> bytes:
+    if len(token) > MAX_CANONICAL_NUMBER_BYTES:
+        raise _CanonicalPayloadLimitError("JSON number token limit exceeded")
     try:
         number = Decimal(token.decode("ascii"))
         sign, digits, exponent = number.as_tuple()
@@ -252,6 +256,7 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
     captured: bytes | None = None
     total_object_members = 0
     container_count = 0
+    scalar_array_elements = 0
 
     def consume_container() -> None:
         nonlocal container_count
@@ -265,6 +270,7 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
         return index
 
     def scan_into(index: int, target, *, top_level: bool = False) -> int:
+        nonlocal scalar_array_elements
         index = skip_ws(index)
         if index >= len(raw):
             raise ValueError("missing JSON value")
@@ -287,7 +293,14 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
                 target.update(b"e")
                 return index + 1
             while True:
-                index = scan_into(index, target)
+                element_index = skip_ws(index)
+                if element_index >= len(raw):
+                    raise ValueError("unterminated JSON array")
+                if raw[element_index] not in (0x7B, 0x5B):
+                    if scalar_array_elements >= MAX_CANONICAL_SCALAR_ELEMENTS:
+                        raise _CanonicalPayloadLimitError("JSON scalar array element limit exceeded")
+                    scalar_array_elements += 1
+                index = scan_into(element_index, target)
                 index = skip_ws(index)
                 if index >= len(raw):
                     raise ValueError("unterminated JSON array")
@@ -310,6 +323,8 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
         end = index
         while end < len(raw) and raw[end] not in b" \t\r\n,]}":
             end += 1
+            if end - index > MAX_CANONICAL_NUMBER_BYTES:
+                raise _CanonicalPayloadLimitError("JSON number token limit exceeded")
         token = raw[index:end]
         if not token:
             raise ValueError("missing JSON value")
@@ -756,12 +771,9 @@ def _row_keys(table: pa.Table, target_generation: str) -> list[tuple[ReceiptKey 
     return keys
 
 
-def _staged_identities(table: pa.Table, target_generation: str) -> tuple[tuple[str, str, str], ...] | None:
-    """Exact delivered identities for a staged publication, or None if invalid."""
-    try:
-        row_keys = _row_keys(table, target_generation)
-    except Exception:
-        return None
+def _identities_from_row_keys(
+    row_keys: Iterable[tuple[ReceiptKey | None, str | None]],
+) -> tuple[tuple[str, str, str], ...] | None:
     identities: list[tuple[str, str, str]] = []
     for key, reason in row_keys:
         if key is None or reason is not None:
@@ -771,16 +783,59 @@ def _staged_identities(table: pa.Table, target_generation: str) -> tuple[tuple[s
     return tuple(identities)
 
 
-def _staged_copy_identities(planned_copies: Iterable[object] | None) -> tuple[tuple[object, ...], ...]:
-    identities: list[tuple[object, ...]] = []
+def _staged_identities(table: pa.Table, target_generation: str) -> tuple[tuple[str, str, str], ...] | None:
+    """Exact delivered identities for a staged publication, or None if invalid."""
+    try:
+        row_keys = _row_keys(table, target_generation)
+    except Exception:
+        return None
+    return _identities_from_row_keys(row_keys)
+
+
+_STAGED_PLAN_ATTRS = ("topic", "partition", "offset", "team_id", "source_id", "copy_id")
+
+
+def _staged_copy_identities(
+    planned_copies: Iterable[object] | None,
+) -> tuple[tuple[str, int, int, str, str, str], ...]:
+    """Validate and normalize a staged publication plan.
+
+    Every entry must bind a Kafka coordinate to the exact staged copy
+    ``(team_id, source_id, copy_id)``. Ordinary four-field recovery copies do
+    not carry enough identity to prove a staged publication and are refused.
+    """
+    identities: list[tuple[str, int, int, str, str, str]] = []
     for item in planned_copies or ():
         to_wire = getattr(item, "to_wire", None)
         if callable(to_wire):
-            identities.append(tuple(to_wire()))
-        elif all(hasattr(item, attr) for attr in ("topic", "partition", "offset", "copy_id")):
-            identities.append((item.topic, item.partition, item.offset, item.copy_id))
+            values = tuple(to_wire())
+        elif all(hasattr(item, attr) for attr in _STAGED_PLAN_ATTRS):
+            values = tuple(getattr(item, attr) for attr in _STAGED_PLAN_ATTRS)
+        elif isinstance(item, (str, bytes, bytearray)):
+            raise ValueError("staged commit plan entry must be a six-field identity")
         else:
-            identities.append(tuple(item))
+            try:
+                values = tuple(item)
+            except TypeError as exc:
+                raise ValueError("staged commit plan entry must be a six-field identity") from exc
+        if len(values) != len(_STAGED_PLAN_ATTRS):
+            raise ValueError(
+                "staged commit plan entries require full "
+                "(topic, partition, offset, team_id, source_id, copy_id) identities"
+            )
+        topic, partition, offset, team_id, source_id, copy_id = values
+        if not isinstance(topic, str) or not topic or "\x00" in topic:
+            raise ValueError("staged commit plan entry has an invalid topic")
+        if type(partition) is not int or partition < 0:
+            raise ValueError("staged commit plan entry has an invalid partition")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("staged commit plan entry has an invalid offset")
+        team_key = _team_key(team_id)
+        if team_key is None:
+            raise ValueError("staged commit plan entry has an invalid team_id")
+        if not valid_receipt_id(source_id) or not valid_receipt_id(copy_id):
+            raise ValueError("staged commit plan entry has an invalid source_id or copy_id")
+        identities.append((topic, partition, offset, team_key, source_id, copy_id))
     return tuple(identities)
 
 
@@ -1120,7 +1175,10 @@ class StagedSink:
         if callable(staged_key_fn):
             if planned_copies is None:
                 return None
-            identities = _staged_copy_identities(planned_copies)
+            try:
+                identities = _staged_copy_identities(planned_copies)
+            except (TypeError, ValueError):
+                return None
             return staged_key_fn(
                 getattr(scope, "generation", None),
                 kafka_offsets,
@@ -1143,10 +1201,14 @@ class StagedSink:
             return False
         staged_key_fn = getattr(self._sink, "staged_commit_key", None)
         if callable(staged_key_fn):
+            try:
+                identities = _staged_copy_identities(planned_copies)
+            except (TypeError, ValueError):
+                return False
             expected = staged_key_fn(
                 getattr(scope, "generation", None),
                 kafka_offsets,
-                _staged_copy_identities(planned_copies),
+                identities,
                 stream_identity=getattr(scope, "stream_identity", None),
             )
             return expected is not None and commit_key == expected
@@ -1196,6 +1258,24 @@ class StagedSink:
         staged_key = commit_key
         staged_key_generation: str | None = None
         live_generation: str | None = None
+        decoded_generation: str | None = None
+        decoded_row_keys: list[tuple[ReceiptKey | None, str | None]] | None = None
+        decoded_identities: tuple[tuple[str, str, str], ...] | None = None
+
+        def decode_staged_rows(generation: str):
+            nonlocal decoded_generation, decoded_row_keys, decoded_identities
+            if decoded_generation != generation:
+                try:
+                    row_keys = _row_keys(batch, generation)
+                except Exception:
+                    decoded_row_keys = None
+                    decoded_identities = None
+                else:
+                    decoded_row_keys = row_keys
+                    decoded_identities = _identities_from_row_keys(row_keys)
+                decoded_generation = generation
+            return decoded_row_keys, decoded_identities
+
         if commit_key is not None:
             if not staged_key_supported or not kafka_offsets:
                 raise StagingEvidenceHeld("explicit staged commit key requires a live staged sink with Kafka offsets")
@@ -1211,7 +1291,13 @@ class StagedSink:
                 raise StagingGenerationHeld(
                     "live destination table is missing; refusing to reconcile an explicit staged commit key"
                 )
-            plan_identities = _staged_copy_identities(commit_plan)
+            try:
+                plan_identities = _staged_copy_identities(commit_plan)
+            except (TypeError, ValueError) as exc:
+                raise StagingEvidenceHeld(
+                    "explicit staged commit key requires full (topic, partition, offset, team_id, source_id, copy_id) "
+                    f"plan identities: {exc}"
+                ) from None
             expected_key = staged_key_fn(
                 live_generation,
                 kafka_offsets,
@@ -1223,9 +1309,13 @@ class StagedSink:
                     "explicit staged commit key does not match the live generation, offsets, "
                     "stream identity and verified copy plan"
                 )
-            batch_copy_ids = sorted(str(value) for value in batch.column(COPY_ID_COLUMN).to_pylist())
-            plan_copy_ids = sorted(str(identity[-1]) for identity in plan_identities)
-            if plan_copy_ids != batch_copy_ids:
+            _batch_row_keys, batch_identities = decode_staged_rows(live_generation)
+            if batch_identities is None:
+                raise StagingEvidenceHeld("explicit staged commit key copy plan does not match the staged rows")
+            plan_full_identities = sorted(
+                (team_id, source_id, copy_id) for _, _, _, team_id, source_id, copy_id in plan_identities
+            )
+            if plan_full_identities != list(batch_identities):
                 raise StagingEvidenceHeld("explicit staged commit key copy plan does not match the staged rows")
             staged_key_generation = live_generation
         reconcile = getattr(self._sink, "reconcile_prepared", None)
@@ -1256,7 +1346,7 @@ class StagedSink:
                         self._last_write_replayed = True
                         return 0
                 else:
-                    identities = _staged_identities(batch, live_generation)
+                    _batch_row_keys, identities = decode_staged_rows(live_generation)
                     if identities is not None:
                         derived = staged_key_fn(
                             live_generation,
@@ -1282,7 +1372,7 @@ class StagedSink:
                     "refusing to reuse a staged commit key from another incarnation"
                 )
             if staged_key is None:
-                identities = _staged_identities(batch, generation)
+                _batch_row_keys, identities = decode_staged_rows(generation)
                 if identities is not None:
                     derived = staged_key_fn(
                         generation,
@@ -1293,7 +1383,10 @@ class StagedSink:
                     if derived is not None:
                         staged_key = derived
                         staged_key_generation = generation
-        row_keys = _row_keys(batch, generation)
+        if decoded_generation == generation and decoded_row_keys is not None:
+            row_keys = decoded_row_keys
+        else:
+            row_keys = _row_keys(batch, generation)
         keys = _unique_receipt_keys(row_keys)
         try:
             plan = _plan_receipt_join(

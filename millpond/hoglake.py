@@ -2335,6 +2335,8 @@ class HoglakeSink:
         kafka_offsets: tuple[tuple[str, int, int, int], ...] | None = None,
         trigger: str | None = None,
         commit_key: str | None = None,
+        expected_table_uuid: str | None = None,
+        require_all_rows: bool = False,
     ) -> int:
         """Publish `batch` as ONE idempotent commit.
 
@@ -2359,6 +2361,8 @@ class HoglakeSink:
         this process published nothing and `records_written_total` must
         not claim otherwise.
         """
+        if expected_table_uuid is not None and (not isinstance(expected_table_uuid, str) or not expected_table_uuid):
+            raise HoglakeSinkError("expected_table_uuid must be a non-empty string")
         check_reserved_collision(batch.schema, RESERVED_COLUMNS, "Hoglake")
         # The batch AS HANDED IN, before the unwritable columns go and
         # before `_inserted_at` is stamped on, so a poison producer key
@@ -2378,6 +2382,10 @@ class HoglakeSink:
         batch = _drop_unwritable_columns(batch)
         self._check_required_schema(batch.schema)
         if had_columns and batch.num_columns == 0:
+            if require_all_rows:
+                raise HoglakeSinkError(
+                    "every column would be dropped as unwritable; publication requires every row to be published"
+                )
             # Every field was unwritable (poison producer). These records
             # ARE lost; skip the flush rather than crash-looping the
             # partition on the same batch forever.
@@ -2388,6 +2396,10 @@ class HoglakeSink:
             metrics.records_skipped_total.labels(reason="unsafe_field_name").inc(batch.num_rows)
             return 0
         if batch.num_rows == 0:
+            if require_all_rows:
+                raise HoglakeSinkError(
+                    "zero-row batch has no published copies to prove; publication requires every row to be published"
+                )
             # The Sink contract says this never happens (main.py gates on
             # pending_records > 0) — but a commit must register at least
             # one file with at least one row, so a zero-row batch would be
@@ -2405,6 +2417,13 @@ class HoglakeSink:
             # payload's name onto a table it was not prepared for. The
             # payload carries its own `expected_table_uuid`; the commit
             # is where that gets judged.
+            if expected_table_uuid is not None:
+                prepared_for = (self._prepared.get("appends") or [{}])[0].get("expected_table_uuid")
+                if prepared_for != expected_table_uuid:
+                    raise HoglakeSinkError(
+                        f"prepared payload targets table_uuid {prepared_for}, but this flush pins "
+                        f"generation {expected_table_uuid}; refusing to replay it"
+                    )
             if commit_key is None or self._prepared.get("idempotency_key") == commit_key:
                 return self._commit_prepared()
         # Anything still held at this point belongs to a flush that never
@@ -2414,7 +2433,15 @@ class HoglakeSink:
         self._discard_prepared("superseded by a new flush", reason="superseded")
 
         batch = self._stamp_inserted_at(batch)
-        table = self._ensure_table(batch.schema)
+        if expected_table_uuid is not None:
+            table = self._ensure_pinned_table(expected_table_uuid)
+        else:
+            table = self._ensure_table(batch.schema)
+        if expected_table_uuid is not None and self._table_uuid != expected_table_uuid:
+            raise HoglakeSinkError(
+                f"destination table generation changed to {self._table_uuid}, but this flush pins "
+                f"{expected_table_uuid}; refusing to prepare or commit"
+            )
         key = commit_key or self._flush_key(self._table_uuid, kafka_offsets)
         batch = self._evolve_and_align(table, batch)
         # `_evolve_and_align` holds the flush while any change it was held
@@ -2428,10 +2455,21 @@ class HoglakeSink:
         # lower bound on the next, which is the right direction to err.
         prepare_started = self._monotonic()
         try:
-            payload = self._prepare_with_self_heal(table, batch, key, facts)
+            payload = self._prepare_with_self_heal(
+                table,
+                batch,
+                key,
+                facts,
+                expected_table_uuid=expected_table_uuid,
+                require_all_rows=require_all_rows,
+            )
         finally:
             self._last_prepare_s = self._monotonic() - prepare_started
         if payload is None:
+            if require_all_rows:
+                raise HoglakeSinkError(
+                    "prepare produced no publishable groups; publication requires every row to be published"
+                )
             # Every group's object-prefix value was unplaceable (D3):
             # `_prepare` booked and logged the rows, nothing was uploaded,
             # and a commit must register at least one row — so there is
@@ -2446,13 +2484,29 @@ class HoglakeSink:
         self._prepared_sends = 0
         return self._commit_prepared()
 
-    def _prepare_with_self_heal(self, table, batch: pa.Table, key: str, facts: _FlushFacts) -> dict | None:
+    def _prepare_with_self_heal(
+        self,
+        table,
+        batch: pa.Table,
+        key: str,
+        facts: _FlushFacts,
+        *,
+        expected_table_uuid: str | None = None,
+        require_all_rows: bool = False,
+    ) -> dict | None:
         """`_prepare`, retried ONCE after an alignment refusal against a
         fresh read of the destination. Split out of `write()` so the
         whole of an attempt's local work — both prepares, when there are
         two — is timed as one for `write_flush_deadline`."""
         try:
-            return self._prepare(table, batch, key, facts)
+            return self._prepare(
+                table,
+                batch,
+                key,
+                facts,
+                expected_table_uuid=expected_table_uuid,
+                require_all_rows=require_all_rows,
+            )
         except ValidationError as e:
             # Concurrent-DDL race (found by the live integration suite):
             # another writer's add_column can land between this sink's
@@ -2476,8 +2530,20 @@ class HoglakeSink:
             # over every live file row of the table (~15M on prod-us).
             # This sink has never read one.
             self._adopt_info(table.info(totals=False))
+            if expected_table_uuid is not None and self._live_info.table_uuid != expected_table_uuid:
+                raise HoglakeSinkError(
+                    f"destination table generation changed to {self._live_info.table_uuid}, but this flush pins "
+                    f"{expected_table_uuid}; refusing to prepare under the predecessor's key"
+                )
             batch = self._null_fill_missing(batch)
-            return self._prepare(table, batch, key, facts)
+            return self._prepare(
+                table,
+                batch,
+                key,
+                facts,
+                expected_table_uuid=expected_table_uuid,
+                require_all_rows=require_all_rows,
+            )
 
     def reset_caches(self) -> None:
         """Drop the resolved table/schema handles so the next attempt
@@ -2909,7 +2975,16 @@ class HoglakeSink:
         )
         return str(uuid.uuid5(_IDEMPOTENCY_NAMESPACE, name))
 
-    def _prepare(self, table, batch: pa.Table, key: str, facts: _FlushFacts) -> dict | None:
+    def _prepare(
+        self,
+        table,
+        batch: pa.Table,
+        key: str,
+        facts: _FlushFacts,
+        *,
+        expected_table_uuid: str | None = None,
+        require_all_rows: bool = False,
+    ) -> dict | None:
         """Encode the batch's parquet, upload it, and return the commit
         request — WITHOUT publishing it. None when every partition group
         was unplaceable under the table's object prefix (D3): nothing was
@@ -3034,6 +3109,13 @@ class HoglakeSink:
         `_count_orphans` names uris and not a prefix.
         """
         info = self._table_info(table)
+        if expected_table_uuid is not None and (
+            self._table_uuid != expected_table_uuid or info.table_uuid != expected_table_uuid
+        ):
+            raise HoglakeSinkError(
+                f"destination table generation is {info.table_uuid}, but this flush pins "
+                f"{expected_table_uuid}; refusing to prepare"
+            )
         target = columns_to_arrow_schema(info.columns, variant="json")
         self._check_required_schema(target)
         report = VariantReport()
@@ -3057,6 +3139,14 @@ class HoglakeSink:
         aligned = batch.select(list(target.names)).cast(grouping)
         self._check_required_schema(aligned.schema)
         groups, skipped = _skip_unplaceable_groups(_partition_groups(aligned, info), info)
+        if skipped and require_all_rows:
+            rows = sum(skipped.values())
+            values = sorted(skipped, key=lambda v: (v is not None, v or ""))
+            listed = ", ".join("null" if v is None else repr(v) for v in values[:10])
+            raise HoglakeSinkError(
+                f"publication requires every row to be published, but {rows} row(s) in "
+                f"{len(skipped)} partition group(s) have unplaceable object-prefix values: {listed}"
+            )
         if skipped and self._require_row_exact:
             rows = sum(skipped.values())
             field = info.object_prefix_field or "<field>"
@@ -3127,7 +3217,7 @@ class HoglakeSink:
                 # `IncarnationChangedError` is retryable, so reset_caches
                 # re-resolves and `_reconcile_specs` finally runs against
                 # the table we are writing to.
-                expected_table_uuid=self._table_uuid,
+                expected_table_uuid=expected_table_uuid or self._table_uuid,
                 # Explicit, never left to pyhoglake: its default is
                 # pyarrow's SNAPPY. See config._hoglake_compression.
                 compression=self._cfg.hoglake_compression,
@@ -4063,6 +4153,43 @@ class HoglakeSink:
             self._cfg.hoglake_s3_endpoint or "AWS default",
             self._cfg.hoglake_s3_region or "unset",
         )
+
+    def _ensure_pinned_table(self, expected_table_uuid: str):
+        """Resolve an existing table pinned to one generation, never creating it."""
+        if self._table is not None and self._handle_needs_refresh:
+            self._refresh_handle()
+        if self._table is not None:
+            if self._table_uuid != expected_table_uuid:
+                raise HoglakeSinkError(
+                    f"destination table generation changed to {self._table_uuid}, but this flush pins "
+                    f"{expected_table_uuid}; refusing to prepare or commit"
+                )
+            return self._table
+        cfg = self._cfg
+        try:
+            table = _namespace_handle(self._catalog, cfg.hoglake_namespace).table(cfg.hoglake_table)
+        except NotFoundError as e:
+            raise HoglakeSinkError(
+                f"destination table {cfg.hoglake_namespace}.{cfg.hoglake_table} is missing, "
+                f"but this flush pins generation {expected_table_uuid}; refusing to recreate it"
+            ) from e
+        if table.table_uuid != expected_table_uuid:
+            raise HoglakeSinkError(
+                f"destination table generation changed to {table.table_uuid}, but this flush pins "
+                f"{expected_table_uuid}; refusing to prepare or commit"
+            )
+        log.info("Hoglake table %s.%s already exists", cfg.hoglake_namespace, cfg.hoglake_table)
+        info = table.info(totals=False)
+        if info.table_uuid != expected_table_uuid:
+            raise HoglakeSinkError(
+                f"destination table generation changed to {info.table_uuid}, but this flush pins "
+                f"{expected_table_uuid}; refusing to prepare or commit"
+            )
+        self._adopt_info(info)
+        self._reconcile_specs(table, info)
+        self._table = table
+        self._table_uuid = table.table_uuid
+        return table
 
     def _ensure_table(self, batch_schema: pa.Schema):
         """Resolve (or create) namespace -> table, tolerating concurrent
