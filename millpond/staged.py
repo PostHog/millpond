@@ -16,6 +16,7 @@ budget is changed.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 import re
@@ -1059,18 +1060,61 @@ class StagedSink:
         return self._generation
 
     def _resolve_generation(self, batch: pa.Table) -> str:
+        expected = self._generation or self._target_generation
+        if expected is not None:
+            pinned = getattr(self._sink, "prepare_pinned_generation", None)
+            if callable(pinned):
+                try:
+                    pinned_generation = pinned(expected)
+                except Exception as exc:
+                    if getattr(exc, "generation_changed", False):
+                        raise StagingGenerationHeld(str(exc)) from None
+                    raise
+                if valid_receipt_id(pinned_generation):
+                    return self._accept_generation(pinned_generation)
+            prepare = getattr(self._sink, "prepare_staged_generation", None)
+            if callable(prepare):
+                try:
+                    parameters = inspect.signature(prepare).parameters
+                except (TypeError, ValueError):
+                    parameters = {}
+                if "expected_table_uuid" in parameters:
+                    try:
+                        return self._accept_generation(
+                            prepare(_published_schema(batch.schema), expected_table_uuid=expected)
+                        )
+                    except Exception as exc:
+                        if getattr(exc, "generation_changed", False):
+                            raise StagingGenerationHeld(str(exc)) from None
+                        raise
+                try:
+                    generation = prepare(_published_schema(batch.schema))
+                except Exception as exc:
+                    if getattr(exc, "generation_changed", False):
+                        raise StagingGenerationHeld(str(exc)) from None
+                    raise
+                if generation != expected:
+                    raise StagingGenerationHeld(
+                        f"destination table generation changed from {expected} to {generation}; "
+                        "refusing staged publication against a recreated destination"
+                    )
+                return self._accept_generation(generation)
+            return self._accept_generation(expected)
         prepare = getattr(self._sink, "prepare_staged_generation", None)
         if callable(prepare):
-            return self._accept_generation(prepare(_published_schema(batch.schema)))
+            try:
+                return self._accept_generation(prepare(_published_schema(batch.schema)))
+            except Exception as exc:
+                if getattr(exc, "generation_changed", False):
+                    raise StagingGenerationHeld(str(exc)) from None
+                raise
         live = getattr(self._sink, "staged_generation", None)
         if callable(live):
             generation = live()
             if generation is None:
                 raise StagingGenerationHeld("live destination table is missing; refusing staged publication")
             return self._accept_generation(generation)
-        if self._target_generation is None:
-            raise StagingGenerationHeld("destination sink did not report a table generation")
-        return self._target_generation
+        raise StagingGenerationHeld("destination sink did not report a table generation")
 
     def write(self, batch: pa.Table | StagedConversion, **write_kwargs) -> int:
         if isinstance(batch, StagedConversion):
@@ -1135,7 +1179,12 @@ class StagedSink:
             if staged_key is not None:
                 write_kwargs["commit_key"] = staged_key
             write_kwargs["expected_table_uuid"] = generation
-        return self._sink.write(published, **write_kwargs)
+        try:
+            return self._sink.write(published, **write_kwargs)
+        except Exception as exc:
+            if getattr(exc, "generation_changed", False):
+                raise StagingGenerationHeld(str(exc)) from None
+            raise
 
     def reset_caches(self) -> None:
         self._sink.reset_caches()

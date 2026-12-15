@@ -73,6 +73,7 @@ matters at 3am:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -83,7 +84,7 @@ import uuid
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from urllib.parse import quote
+from functools import cmp_to_key
 
 import httpx
 import pyarrow as pa
@@ -448,6 +449,62 @@ _IDEMPOTENCY_NAMESPACE = uuid.UUID("6f1b6d2e-4c5a-5f3e-9b7a-2d8c1e0a4f77")
 STAGED_COMMIT_KEY_VERSION = "staged-v2"
 
 
+def _iter_json_ascii_string_chunks(value: str):
+    """Yield the JSON ASCII string encoding in bounded chunks."""
+    yield '"'
+    for start in range(0, len(value), 4096):
+        encoded = json.encoder.encode_basestring_ascii(value[start : start + 4096])
+        yield encoded[1:-1]
+    yield '"'
+
+
+def _iter_json_identity_chunks(identity: Iterable[object]):
+    yield "["
+    first = True
+    for part in identity:
+        if not first:
+            yield ","
+        first = False
+        if isinstance(part, str):
+            yield from _iter_json_ascii_string_chunks(part)
+        else:
+            yield str(part)
+    yield "]"
+
+
+def _compare_identity_streams(left: Iterable[str], right: Iterable[str]) -> int:
+    left_iter = iter(left)
+    right_iter = iter(right)
+    left_chunk = next(left_iter, None)
+    right_chunk = next(right_iter, None)
+    while left_chunk is not None and right_chunk is not None:
+        if left_chunk == right_chunk:
+            left_chunk = next(left_iter, None)
+            right_chunk = next(right_iter, None)
+            continue
+        common = min(len(left_chunk), len(right_chunk))
+        for index in range(common):
+            if left_chunk[index] != right_chunk[index]:
+                return -1 if left_chunk[index] < right_chunk[index] else 1
+        if len(left_chunk) < len(right_chunk):
+            right_chunk = right_chunk[common:]
+            left_chunk = next(left_iter, None)
+        elif len(right_chunk) < len(left_chunk):
+            left_chunk = left_chunk[common:]
+            right_chunk = next(right_iter, None)
+        else:
+            left_chunk = next(left_iter, None)
+            right_chunk = next(right_iter, None)
+    if left_chunk is None and right_chunk is None:
+        return 0
+    return -1 if left_chunk is None else 1
+
+
+def _update_json_string(hasher, value: str) -> None:
+    for chunk in _iter_json_ascii_string_chunks(value):
+        hasher.update(chunk.encode("ascii"))
+
+
 def derive_staged_commit_key(
     *,
     catalog: str,
@@ -457,7 +514,12 @@ def derive_staged_commit_key(
     kafka_offsets: Iterable[Iterable[object]] | None,
     identities: Iterable[Iterable[object]] | None = None,
 ) -> str | None:
-    """Derive a staged-only commit key from the table generation and delivered copies."""
+    """Derive the staged-only commit key from generation and delivered copies.
+
+    The hashed JSON name is byte-identical to the original json.dumps payload
+    encoding, so persisted staged plans keep the same key while identities are
+    sorted and serialized in bounded memory.
+    """
     if not isinstance(table_uuid, str) or not table_uuid or not kafka_offsets:
         return None
     normalized_offsets: list[tuple[str, int, int, int]] = []
@@ -476,19 +538,39 @@ def derive_staged_commit_key(
             [part if isinstance(part, (str, int)) and not isinstance(part, bool) else str(part) for part in item]
         )
     normalized_identities.sort(
-        key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        key=cmp_to_key(
+            lambda left, right: _compare_identity_streams(
+                _iter_json_identity_chunks(left),
+                _iter_json_identity_chunks(right),
+            )
+        )
     )
-    payload = {
-        "version": STAGED_COMMIT_KEY_VERSION,
-        "catalog": catalog,
-        "namespace": namespace,
-        "table": table,
-        "table_uuid": table_uuid,
-        "kafka_offsets": [list(item) for item in offsets],
-        "identities": normalized_identities,
-    }
-    name = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return str(uuid.uuid5(_IDEMPOTENCY_NAMESPACE, name))
+    hasher = hashlib.sha1(_IDEMPOTENCY_NAMESPACE.bytes)
+    hasher.update(b'{"catalog":')
+    _update_json_string(hasher, catalog)
+    hasher.update(b',"identities":[')
+    for index, identity in enumerate(normalized_identities):
+        if index:
+            hasher.update(b",")
+        for chunk in _iter_json_identity_chunks(identity):
+            hasher.update(chunk.encode("ascii"))
+    hasher.update(b'],"kafka_offsets":[')
+    for index, (topic, partition, first, last) in enumerate(offsets):
+        if index:
+            hasher.update(b",")
+        hasher.update(b"[")
+        _update_json_string(hasher, topic)
+        hasher.update(f",{partition},{first},{last}]".encode("ascii"))
+    hasher.update(b'],"namespace":')
+    _update_json_string(hasher, namespace)
+    hasher.update(b',"table":')
+    _update_json_string(hasher, table)
+    hasher.update(b',"table_uuid":')
+    _update_json_string(hasher, table_uuid)
+    hasher.update(b',"version":')
+    _update_json_string(hasher, STAGED_COMMIT_KEY_VERSION)
+    hasher.update(b"}")
+    return str(uuid.UUID(bytes=hasher.digest()[:16], version=5))
 
 
 # The server's 422 when a key is replayed with a payload that is not the
@@ -944,9 +1026,10 @@ class HoglakeSinkError(RuntimeError):
     partition spec changing under an already-prepared payload.
     """
 
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    def __init__(self, message: str, *, retryable: bool = False, generation_changed: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.generation_changed = generation_changed
 
 
 def is_retryable(exc: BaseException) -> bool:
@@ -2099,26 +2182,6 @@ class HoglakeSink:
             self._adopt_info(table.info(totals=False))
         return table.table_uuid
 
-    def _live_destination_table_uuid(self) -> str | None:
-        """Read the live destination incarnation without totals or touching the writer handle."""
-        cfg = self._cfg
-        try:
-            namespace = _namespace_handle(self._catalog, cfg.hoglake_namespace)
-            body = namespace._catalog._client._request(
-                "GET",
-                namespace._path(f"/tables/{quote(cfg.hoglake_table, safe='')}"),
-                params={"totals": "false"},
-            )
-        except NotFoundError:
-            return None
-        if not isinstance(body, Mapping):
-            return None
-        table_uuid = body.get("table_uuid")
-        return table_uuid if isinstance(table_uuid, str) and table_uuid else None
-
-    def live_staged_generation(self) -> str | None:
-        return self._live_destination_table_uuid()
-
     def staged_commit_key(
         self,
         table_uuid: str | None,
@@ -2219,7 +2282,8 @@ class HoglakeSink:
                 if prepared_for != expected_table_uuid:
                     raise HoglakeSinkError(
                         f"prepared payload targets table_uuid {prepared_for}, but this flush pins "
-                        f"{expected_table_uuid}; refusing to replay it"
+                        f"{expected_table_uuid}; refusing to replay it",
+                        generation_changed=True,
                     )
             if commit_key is not None and self._prepared.get("idempotency_key") != commit_key:
                 self._discard_prepared("superseded by a different staged commit key", reason="superseded")
@@ -2239,7 +2303,8 @@ class HoglakeSink:
         if expected_table_uuid is not None and self._table_uuid != expected_table_uuid:
             raise HoglakeSinkError(
                 f"destination table generation changed to {self._table_uuid}, but this flush pins "
-                f"{expected_table_uuid}; refusing to prepare or commit"
+                f"{expected_table_uuid}; refusing to prepare or commit",
+                generation_changed=True,
             )
         key = commit_key or self._flush_key(self._table_uuid, kafka_offsets)
         batch = self._evolve_and_align(table, batch)
@@ -2322,7 +2387,8 @@ class HoglakeSink:
             if expected_table_uuid is not None and self._live_info.table_uuid != expected_table_uuid:
                 raise HoglakeSinkError(
                     f"destination table generation changed to {self._live_info.table_uuid}, but this flush pins "
-                    f"{expected_table_uuid}; refusing to prepare under the predecessor's key"
+                    f"{expected_table_uuid}; refusing to prepare under the predecessor's key",
+                    generation_changed=True,
                 )
             batch = self._null_fill_missing(batch)
             return self._prepare(table, batch, key, facts, **prepare_kwargs)
@@ -2895,7 +2961,8 @@ class HoglakeSink:
         ):
             raise HoglakeSinkError(
                 f"destination table generation is {info.table_uuid}, but this flush pins "
-                f"{expected_table_uuid}; refusing to prepare"
+                f"{expected_table_uuid}; refusing to prepare",
+                generation_changed=True,
             )
         target = columns_to_arrow_schema(info.columns, variant="json")
         self._check_required_schema(target)
@@ -3935,7 +4002,8 @@ class HoglakeSink:
             if self._table_uuid != expected_table_uuid:
                 raise HoglakeSinkError(
                     f"destination table generation changed to {self._table_uuid}, but this flush pins "
-                    f"{expected_table_uuid}; refusing to prepare or commit"
+                    f"{expected_table_uuid}; refusing to prepare or commit",
+                    generation_changed=True,
                 )
             return self._table
         cfg = self._cfg
@@ -3944,19 +4012,22 @@ class HoglakeSink:
         except NotFoundError as e:
             raise HoglakeSinkError(
                 f"destination table {cfg.hoglake_namespace}.{cfg.hoglake_table} is missing, "
-                f"but this flush pins generation {expected_table_uuid}; refusing to recreate it"
+                f"but this flush pins generation {expected_table_uuid}; refusing to recreate it",
+                generation_changed=True,
             ) from e
         if table.table_uuid != expected_table_uuid:
             raise HoglakeSinkError(
                 f"destination table generation changed to {table.table_uuid}, but this flush pins "
-                f"{expected_table_uuid}; refusing to prepare or commit"
+                f"{expected_table_uuid}; refusing to prepare or commit",
+                generation_changed=True,
             )
         log.info("Hoglake table %s.%s already exists", cfg.hoglake_namespace, cfg.hoglake_table)
         info = table.info(totals=False)
         if info.table_uuid != expected_table_uuid:
             raise HoglakeSinkError(
                 f"destination table generation changed to {info.table_uuid}, but this flush pins "
-                f"{expected_table_uuid}; refusing to prepare or commit"
+                f"{expected_table_uuid}; refusing to prepare or commit",
+                generation_changed=True,
             )
         self._adopt_info(info)
         self._reconcile_specs(table, info)

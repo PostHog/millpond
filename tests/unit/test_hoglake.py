@@ -6,6 +6,7 @@ server round-trips live in tests/integration/test_hoglake_integration.py.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import uuid
@@ -8265,3 +8266,75 @@ class TestClientCredentialsAuth:
 
     def test_no_credential_means_no_auth_object_at_all(self):
         assert hoglake.make_catalog_auth(_cfg()) is None
+
+
+class TestStagedCommitKeyCompatibility:
+    @staticmethod
+    def _legacy_key(catalog, namespace, table, table_uuid, kafka_offsets, identities):
+        normalized_offsets = []
+        for item in kafka_offsets:
+            to_wire = getattr(item, "to_wire", None)
+            if callable(to_wire):
+                item = to_wire()
+            topic, partition, first, last = item
+            normalized_offsets.append((str(topic), int(partition), int(first), int(last)))
+        normalized_identities = [
+            [part if isinstance(part, (str, int)) and not isinstance(part, bool) else str(part) for part in item]
+            for item in identities
+        ]
+        normalized_identities.sort(
+            key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        )
+        payload = {
+            "version": hoglake.STAGED_COMMIT_KEY_VERSION,
+            "catalog": catalog,
+            "namespace": namespace,
+            "table": table,
+            "table_uuid": table_uuid,
+            "kafka_offsets": [list(item) for item in sorted(normalized_offsets)],
+            "identities": normalized_identities,
+        }
+        name = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        return str(uuid.uuid5(hoglake._IDEMPOTENCY_NAMESPACE, name))
+
+    def test_staged_key_preserves_legacy_encoding_for_escape_heavy_identities(self):
+        identities = [
+            ["7", 's\x00\t\n"\\\x1f', "c1"],
+            ["7", "sé€😀", "c2"],
+            ["7", "s", "01"],
+            ["7", "s", "1"],
+            [7, "s", "c3"],
+            [8, "s", "c4"],
+            ["7", "s", "c5", 100],
+            ["7", "s", "c5", 1],
+        ]
+        offsets = [("topic\x00é", 0, 0, 9), ("topic", 1, 10, 100)]
+        kwargs = dict(
+            catalog="cat",
+            namespace="ns",
+            table="tbl",
+            table_uuid="0e0b6c8e-0000-0000-0000-000000000001",
+            kafka_offsets=offsets,
+            identities=identities,
+        )
+        assert hoglake.derive_staged_commit_key(**kwargs) == self._legacy_key(**kwargs)
+
+    def test_staged_key_large_escape_heavy_identities_are_bounded_and_compatible(self):
+        identities = [["7", f"s{i}", ('\x00\x01\t\n"\\' * 512) + f"é😀{i}"] for i in range(512)]
+        kwargs = dict(
+            catalog="cat",
+            namespace="ns",
+            table="tbl",
+            table_uuid="0e0b6c8e-0000-0000-0000-000000000001",
+            kafka_offsets=[("topic", 0, 0, 511)],
+            identities=identities,
+        )
+        expected = self._legacy_key(**kwargs)
+        import tracemalloc
+
+        tracemalloc.start()
+        actual = hoglake.derive_staged_commit_key(**kwargs)
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert actual == expected
+        assert peak < 16 * 1024 * 1024
