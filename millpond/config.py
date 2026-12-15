@@ -275,6 +275,10 @@ class Config:
     hoglake_auth_audience: str | None = None
     hoglake_auth_token: str | None = None
     hoglake_auth_token_file: str | None = None
+    # Optional staged receipt publication. When set, the sink wraps staged rows
+    # and looks up receipts read-only against the actual destination table UUID.
+    # Unset leaves the existing main path unchanged.
+    clock_receipts_dsn: str | None = None
 
     @property
     def hoglake_auth_source(self) -> str:
@@ -1741,6 +1745,12 @@ def load() -> Config:
             )
     _require_uuid_filter_values(typed_columns, filter_keep_field, filter_values, "MILLPOND_FILTER_VALUES")
     _require_uuid_filter_values(typed_columns, filter_drop_field, filter_drop_values, "MILLPOND_FILTER_DROP_VALUES")
+    clock_receipts_dsn = os.environ.get("MILLPOND_CLOCK_RECEIPTS_DSN", "").strip() or None
+    if clock_receipts_dsn is not None:
+        if destination != "hoglake":
+            raise RuntimeError("MILLPOND_CLOCK_RECEIPTS_DSN requires MILLPOND_DESTINATION=hoglake")
+        if filter_keep_field is not None or filter_drop_field is not None:
+            raise RuntimeError("MILLPOND_CLOCK_RECEIPTS_DSN cannot be used with record filters")
     variant_columns = _load_variant_columns()
     if destination == "hoglake" and variant_columns is not None:
         # MILLPOND_VARIANT_COLUMNS is the DuckLake dual-write: a `_variant`
@@ -1819,6 +1829,7 @@ def load() -> Config:
         service_namespace=os.environ.get("MILLPOND_SERVICE_NAMESPACE", "millpond"),
         service_instance_id=os.environ.get("MILLPOND_SERVICE_INSTANCE_ID") or None,
         service_version=os.environ.get("MILLPOND_SERVICE_VERSION", _default_service_version()),
+        clock_receipts_dsn=clock_receipts_dsn,
     )
 
     log.info(

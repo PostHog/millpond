@@ -1,5 +1,6 @@
 import logging
 import os
+import signal
 import subprocess
 import sys
 import textwrap
@@ -11,9 +12,15 @@ import pyarrow as pa
 import pytest
 from confluent_kafka import KafkaException
 
+from millpond import main as main_module
+from millpond import staged
 from millpond.main import (
     _RETRY_AFTER_MAX_S,
+    _StagedConversionBuffer,
+    _build_sink,
     _convert_batch,
+    _convert_staged_batch,
+    _convert_staged_buffer,
     _flush,
     _sink_write_kwargs,
     _update_lag_metrics,
@@ -473,6 +480,437 @@ class TestArrowConversionTiming:
         table = _convert_batch([b"garbage"])
         assert table is None
         mock_metrics.arrow_conversion_seconds.observe.assert_not_called()
+
+
+class _StagedMessage:
+    def __init__(self, topic, partition, offset, value):
+        self._topic = topic
+        self._partition = partition
+        self._offset = offset
+        self._value = value
+
+    def error(self):
+        return None
+
+    def topic(self):
+        return self._topic
+
+    def partition(self):
+        return self._partition
+
+    def offset(self):
+        return self._offset
+
+    def value(self):
+        return self._value
+
+
+class _StagedKafka:
+    def __init__(self, polls, shutdown_on_call, shutdown):
+        self._polls = list(polls)
+        self._shutdown_on_call = shutdown_on_call
+        self._shutdown = shutdown
+        self.calls = 0
+        self.commits = []
+        self.closed = False
+
+    def consume(self, num_messages, timeout):
+        self.calls += 1
+        if self.calls == self._shutdown_on_call:
+            self._shutdown()
+        return self._polls.pop(0) if self._polls else []
+
+    def assignment(self):
+        return []
+
+    def position(self, tps):
+        return []
+
+    def pause(self, tps):
+        pass
+
+    def resume(self, tps):
+        pass
+
+    def seek(self, tp):
+        pass
+
+    def commit(self, *, offsets, asynchronous):
+        self.commits.append((offsets, asynchronous))
+
+    def close(self):
+        self.closed = True
+
+
+class _RecordingSink:
+    def __init__(self):
+        self.writes = []
+        self.closed = False
+
+    def require_columns(self, columns):
+        pass
+
+    def require_columns_when_present(self, columns):
+        pass
+
+    def prepare_staged_generation(self, schema):
+        return "0e0b6c8e-0000-0000-0000-000000000001"
+
+    def staged_generation(self):
+        return "0e0b6c8e-0000-0000-0000-000000000001"
+
+    def row_exactness_problem(self, batch):
+        return None
+
+    def write(self, batch, **kwargs):
+        self.writes.append((batch, kwargs))
+        return batch.num_rows
+
+    def reset_caches(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+def _run_staged_main(monkeypatch, polls, *, shutdown_on_call, flush_size):
+    handlers = {}
+
+    def capture_signal(sig, handler):
+        handlers[sig] = handler
+
+    def trigger_shutdown():
+        handlers[signal.SIGTERM](signal.SIGTERM, None)
+
+    kafka = _StagedKafka(polls, shutdown_on_call, trigger_shutdown)
+    inner = _RecordingSink()
+    sink = staged.StagedSink(inner, receipt_lookup=lambda keys: ())
+    cfg = MagicMock()
+    for key, value in {
+        "clock_receipts_dsn": "postgresql://readonly",
+        "destination": "hoglake",
+        "topic": "events_json",
+        "table_label": "events",
+        "broker_source": "test",
+        "http_port": 0,
+        "posthog_project_token": None,
+        "flush_interval_s": 3600.0,
+        "flush_size": flush_size,
+        "consume_batch_size": 100,
+        "auto_offset_reset": "earliest",
+        "sort_by": None,
+        "typed_columns": None,
+        "column_defaults": None,
+        "filter_keep_field": None,
+        "filter_drop_field": None,
+    }.items():
+        setattr(cfg, key, value)
+
+    consumer = MagicMock()
+    consumer.create.return_value = kafka
+    consumer.make_admin_client.return_value = MagicMock()
+    monkeypatch.setattr(main_module, "config", MagicMock(load=MagicMock(return_value=cfg)))
+    monkeypatch.setattr(main_module, "metrics", MagicMock())
+    monkeypatch.setattr(main_module, "logging_config", MagicMock())
+    monkeypatch.setattr(main_module, "server", MagicMock())
+    monkeypatch.setattr(main_module, "consumer", consumer)
+    monkeypatch.setattr(main_module, "backpressure", MagicMock())
+    monkeypatch.setattr(main_module, "include_values", MagicMock())
+    monkeypatch.setattr(main_module, "_build_sink", lambda cfg: sink)
+    monkeypatch.setattr(main_module, "_update_lag_metrics", lambda *args, **kwargs: None)
+    monkeypatch.setattr(signal, "signal", capture_signal)
+
+    assert main_module.main() == 0
+    return kafka, inner
+
+
+class TestStagedMainWiring:
+    @patch("millpond.main.metrics")
+    def test_convert_staged_batch_returns_table_and_observes(self, mock_metrics):
+        table = _convert_staged_batch([b'{"team_id":7,"source_id":"s","copy_id":"c","event":"e"}'])
+
+        assert table is not None
+        assert table.column("source_id").to_pylist() == ["s"]
+        mock_metrics.arrow_conversion_seconds.observe.assert_called_once()
+
+    @patch("millpond.main.metrics")
+    def test_conversion_rejections_hold_without_offsets_or_buffer_clear(self, mock_metrics):
+        buffer = _StagedConversionBuffer()
+        buffer.add(b'{"team_id":7,"source_id":"s","copy_id":"c"}', "t", 0, 10)
+        buffer.add(b'{"team_id":7,"source_id":"","copy_id":"c"}', "t", 0, 11)
+        offsets = {}
+
+        with pytest.raises(staged.StagingConversionHeld) as held:
+            _convert_staged_buffer(buffer, MagicMock(spec=["write"]), MagicMock(typed_columns=None), offsets)
+
+        assert held.value.hold_reason == "staging_conversion"
+        assert "invalid_source_id=1" in str(held.value)
+        assert offsets == {}
+        assert buffer.held is True
+        assert buffer.deliveries == [("t", 0, 10), ("t", 0, 11)]
+
+    @patch("millpond.main.metrics")
+    def test_conversion_exception_is_held_without_checkpoint(self, mock_metrics):
+        buffer = _StagedConversionBuffer()
+        buffer.add(b"not json", "t", 0, 5)
+        offsets = {}
+
+        with pytest.raises(staged.StagingConversionHeld) as held:
+            _convert_staged_buffer(buffer, MagicMock(spec=["write"]), MagicMock(typed_columns=None), offsets)
+
+        assert "json_parse=1" in str(held.value)
+        assert offsets == {}
+        assert buffer.held is True
+
+    @patch("millpond.main.metrics")
+    def test_clean_poll_then_fully_rejected_poll_keeps_rejected_offset_buffered(self, mock_metrics):
+        buffer = _StagedConversionBuffer()
+        sink = MagicMock(spec=["write"])
+        cfg = MagicMock(typed_columns=None)
+        offsets = {}
+        buffer.add(b'{"team_id":7,"source_id":"s1","copy_id":"c1","event":"e"}', "t", 0, 10)
+
+        table = _convert_staged_buffer(buffer, sink, cfg, offsets)
+
+        assert table is not None
+        assert table.num_rows == 1
+        assert offsets == {("t", 0): (10, 10)}
+        assert not buffer.held
+
+        buffer.add(b"not json", "t", 0, 11)
+        with pytest.raises(staged.StagingConversionHeld, match="json_parse=1"):
+            _convert_staged_buffer(buffer, sink, cfg, offsets)
+
+        assert offsets == {("t", 0): (10, 10)}
+        assert buffer.held is True
+        assert buffer.values == [b"not json"]
+        assert buffer.deliveries == [("t", 0, 11)]
+
+    def test_typed_coercion_cannot_erase_uuid_before_validation(self):
+        buffer = _StagedConversionBuffer()
+        buffer.add(
+            b'{"team_id":7,"source_id":"s1","copy_id":"c1","uuid":"not-a-uuid"}',
+            "t",
+            0,
+            10,
+        )
+        cfg = MagicMock(typed_columns=(("uuid", "uuid"),), column_defaults=None)
+        offsets = {}
+
+        with pytest.raises(staged.StagingConversionHeld, match="typed coercion would erase supplied uuid"):
+            _convert_staged_buffer(buffer, MagicMock(spec=["write"]), cfg, offsets)
+
+        assert offsets == {}
+        assert buffer.held is True
+        assert buffer.deliveries == [("t", 0, 10)]
+
+    @patch("millpond.main.metrics")
+    def test_mixed_integer_and_boolean_batch_holds_without_raising(self, mock_metrics):
+        messages = [
+            b'{"team_id":7,"source_id":"s1","copy_id":"c1","event":1}',
+            b'{"team_id":7,"source_id":"s2","copy_id":"c2","event":true}',
+        ]
+
+        with pytest.raises(staged.StagingConversionHeld, match="unsupported_payload=2"):
+            _convert_staged_batch(messages)
+
+        reverse = _convert_staged_batch(list(reversed(messages)))
+        assert reverse is not None
+        assert reverse.column("event").to_pylist() == ["True", "1"]
+
+    def test_valid_staged_buffer_merges_offsets_and_clears(self):
+        buffer = _StagedConversionBuffer()
+        buffer.add(b'{"team_id":7,"source_id":"s1","copy_id":"c1"}', "t", 0, 10)
+        buffer.add(b'{"team_id":7,"source_id":"s2","copy_id":"c2"}', "t", 0, 12)
+        offsets = {}
+
+        table = _convert_staged_buffer(buffer, MagicMock(spec=["write"]), MagicMock(typed_columns=None), offsets)
+
+        assert table is not None
+        assert table.num_rows == 2
+        assert offsets == {("t", 0): (10, 12)}
+        assert not buffer.held
+        assert buffer.values == []
+        assert buffer.deliveries == []
+
+    def test_build_sink_wraps_staged_sink_when_configured(self):
+        inner = MagicMock(
+            spec=[
+                "require_columns",
+                "require_columns_when_present",
+                "prepare_staged_generation",
+                "write",
+                "reset_caches",
+                "close",
+            ]
+        )
+        cfg = MagicMock(clock_receipts_dsn="postgresql://readonly")
+
+        with (
+            patch("millpond.main.sink_mod.make_sink", return_value=inner),
+            patch("millpond.clock_receipts.PostgresClockReceipts") as receipts,
+        ):
+            wrapped = _build_sink(cfg)
+
+        assert isinstance(wrapped, staged.StagedSink)
+        inner.require_columns.assert_called_once_with(
+            {
+                "team_id": pa.int64(),
+                "inserted_at": pa.timestamp("us", tz="UTC"),
+                "_source_inserted_at_version": pa.int16(),
+            }
+        )
+        inner.require_columns_when_present.assert_called_once_with(("uuid",))
+        receipts.assert_called_once_with("postgresql://readonly")
+
+    def test_build_sink_leaves_default_path_unwrapped(self):
+        inner = MagicMock()
+        cfg = MagicMock(clock_receipts_dsn=None)
+
+        with patch("millpond.main.sink_mod.make_sink", return_value=inner):
+            assert _build_sink(cfg) is inner
+
+    def test_staged_coercion_preserves_source_payload_digest(self):
+        buffer = _StagedConversionBuffer()
+        buffer.add(b'{"team_id":7,"source_id":"s1","copy_id":"c1","event":"e"}', "t", 0, 10)
+        offsets = {}
+        cfg = MagicMock(typed_columns=(("team_id", "bigint"),), column_defaults=None)
+
+        table = _convert_staged_buffer(buffer, MagicMock(spec=["write"]), cfg, offsets)
+
+        assert table is not None
+        assert table.column("team_id").type == pa.int64()
+        assert staged.SOURCE_PAYLOAD_COLUMN in table.column_names
+        assert table.column(staged.SOURCE_PAYLOAD_COLUMN)[0].as_py()
+        assert offsets == {("t", 0): (10, 10)}
+
+    @patch("millpond.main.metrics")
+    def test_staged_conversion_row_count_mismatch_holds(self, mock_metrics):
+        table = pa.table({"team_id": [7], "source_id": ["s1"], "copy_id": ["c1"]})
+        conversion = staged.StagedConversion(table=table, rejections=(None, None))
+
+        with (
+            patch("millpond.main.staged.convert", return_value=conversion),
+            pytest.raises(staged.StagingConversionHeld, match="converted 1 of 2"),
+        ):
+            _convert_staged_batch([b"one", b"two"])
+
+    def test_main_normal_flush_holds_incompatible_poll_schemas_without_commit(self, monkeypatch, caplog):
+        poll1 = [
+            _StagedMessage(
+                "events_json",
+                0,
+                0,
+                b'{"uuid":"a","event":"e","team_id":7,"source_id":"s1","copy_id":"c1","extra":1}',
+            )
+        ]
+        poll2 = [
+            _StagedMessage(
+                "events_json",
+                0,
+                1,
+                b'{"uuid":"b","event":"e","team_id":7,"source_id":"s2","copy_id":"c2","extra":true}',
+            )
+        ]
+        first_table = staged.convert([poll1[0].value()]).table
+        assert first_table is not None
+
+        with caplog.at_level(logging.WARNING):
+            kafka, inner = _run_staged_main(
+                monkeypatch,
+                [poll1, poll2, []],
+                shutdown_on_call=3,
+                flush_size=first_table.nbytes + 1,
+            )
+
+        assert kafka.calls == 3
+        assert kafka.commits == []
+        assert inner.writes == []
+        assert "Flush held (reason=staging_conversion)" in caplog.text
+        assert "Final flush held" in caplog.text
+
+    def test_main_final_flush_holds_incompatible_poll_schemas_without_commit(self, monkeypatch, caplog):
+        poll1 = [
+            _StagedMessage(
+                "events_json",
+                0,
+                0,
+                b'{"uuid":"a","event":"e","team_id":7,"source_id":"s1","copy_id":"c1","extra":1}',
+            )
+        ]
+        poll2 = [
+            _StagedMessage(
+                "events_json",
+                0,
+                1,
+                b'{"uuid":"b","event":"e","team_id":7,"source_id":"s2","copy_id":"c2","extra":true}',
+            )
+        ]
+
+        with caplog.at_level(logging.WARNING):
+            kafka, inner = _run_staged_main(
+                monkeypatch,
+                [poll1, poll2],
+                shutdown_on_call=2,
+                flush_size=10**9,
+            )
+
+        assert kafka.calls == 2
+        assert kafka.commits == []
+        assert inner.writes == []
+        assert "Final flush held" in caplog.text
+
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
+    def test_missing_evidence_holds_flush_without_offset_commit(self, mock_metrics, mock_server):
+        class _Inner:
+            def __init__(self):
+                self.writes = []
+                self.required = None
+                self.required_when_present = None
+
+            def require_columns(self, columns):
+                self.required = columns
+
+            def require_columns_when_present(self, columns):
+                self.required_when_present = columns
+
+            def prepare_staged_generation(self, schema):
+                return "0e0b6c8e-0000-0000-0000-000000000001"
+
+            def write(self, batch, **kwargs):
+                self.writes.append((batch, kwargs))
+                return batch.num_rows
+
+            def reset_caches(self):
+                pass
+
+            def close(self):
+                pass
+
+        inner = _Inner()
+        sink = staged.StagedSink(inner, receipt_lookup=lambda keys: ())
+        conversion = staged.convert([b'{"team_id":7,"source_id":"s1","copy_id":"c1"}'])
+        assert conversion.table is not None
+        cfg = MagicMock(sort_by=None, destination="hoglake")
+        kafka = MagicMock()
+
+        with pytest.raises(staged.StagingEvidenceHeld):
+            _flush(
+                sink,
+                cfg,
+                kafka,
+                conversion.table,
+                100,
+                1,
+                {("t", 0): (5, 5)},
+                1.0,
+            )
+
+        kafka.commit.assert_not_called()
+        assert inner.writes == []
+        assert inner.required["team_id"] == pa.int64()
+        assert inner.required_when_present == ("uuid",)
 
 
 def _capture_skip_calls(mock_metrics):

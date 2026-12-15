@@ -2018,6 +2018,19 @@ class HoglakeSink:
         """Hold instead of publishing if any received row would be skipped."""
         self._require_row_exact = True
 
+    def staged_generation(self) -> str | None:
+        """Return the resolved destination table UUID, if any."""
+        return self._table_uuid
+
+    def prepare_staged_generation(self, batch_schema: pa.Schema) -> str:
+        """Ensure the destination table exists for the published schema and return its UUID."""
+        table = self._ensure_table(batch_schema)
+        if self._live_info is None:
+            self._adopt_info(table.info(totals=False))
+        if not isinstance(self._table_uuid, str) or not self._table_uuid:
+            raise HoglakeSinkError("could not resolve hoglake table uuid after ensure")
+        return self._table_uuid
+
     def write(
         self,
         batch: pa.Table,

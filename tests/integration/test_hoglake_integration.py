@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import signal
 import tempfile
 import threading
 import uuid
@@ -41,6 +42,7 @@ from pyhoglake import (
 )
 from pyhoglake.types import columns_to_arrow_schema
 
+from millpond import main as main_module
 from millpond import staged
 from millpond.hoglake import (
     HoglakeSink,
@@ -2733,6 +2735,66 @@ class TestObjectPrefixNotNullLive:
         assert _registry_sum(metrics._hoglake_orphaned_files_total, "_total") == orphans_before
 
 
+class _MainMessage:
+    def __init__(self, topic, partition, offset, value):
+        self._topic = topic
+        self._partition = partition
+        self._offset = offset
+        self._value = value
+
+    def error(self):
+        return None
+
+    def topic(self):
+        return self._topic
+
+    def partition(self):
+        return self._partition
+
+    def offset(self):
+        return self._offset
+
+    def value(self):
+        return self._value
+
+
+class _MainKafka:
+    def __init__(self, polls, shutdown_on_call, shutdown):
+        self._polls = list(polls)
+        self._shutdown_on_call = shutdown_on_call
+        self._shutdown = shutdown
+        self.calls = 0
+        self.commits = []
+        self.closed = False
+
+    def consume(self, num_messages, timeout):
+        self.calls += 1
+        if self.calls == self._shutdown_on_call:
+            self._shutdown()
+        return self._polls.pop(0) if self._polls else []
+
+    def assignment(self):
+        return []
+
+    def position(self, tps):
+        return []
+
+    def pause(self, tps):
+        pass
+
+    def resume(self, tps):
+        pass
+
+    def seek(self, tp):
+        pass
+
+    def commit(self, *, offsets, asynchronous):
+        self.commits.append((offsets, asynchronous))
+
+    def close(self):
+        self.closed = True
+
+
 class TestStagedSink:
     def test_missing_evidence_holds_whole_flush_and_published_rows_hide_private_ids(self, hog_stack, client):
         cfg = _fresh()
@@ -2761,14 +2823,27 @@ class TestStagedSink:
         )
         assert conversion.table is not None
         receipts = {
-            staged.ReceiptKey("7", "events-v1", "s1", "c1"): staged.Receipt(7, "events-v1", "s1", "c1", clock_a, 1),
-            staged.ReceiptKey("7", "events-v1", "s3", "c3"): staged.Receipt(7, "events-v1", "s3", "c3", None, 1),
+            ("s1", "c1"): clock_a,
+            ("s3", "c3"): None,
         }
+        lookup_generations = []
 
         def lookup(keys):
-            return [receipts[key] for key in keys if key in receipts]
+            lookup_generations.append({key.target_generation for key in keys})
+            return [
+                staged.Receipt(
+                    int(key.team_id),
+                    key.target_generation,
+                    key.source_id,
+                    key.copy_id,
+                    receipts[(key.source_id, key.copy_id)],
+                    1,
+                )
+                for key in keys
+                if (key.source_id, key.copy_id) in receipts
+            ]
 
-        sink = staged.StagedSink(inner, target_generation="events-v1", receipt_lookup=lookup)
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
         offsets = (("events_json", 0, 0, 2),)
         try:
             with pytest.raises(staged.StagingEvidenceHeld) as held:
@@ -2777,11 +2852,12 @@ class TestStagedSink:
             assert held.value.hold_reason == "staging_evidence"
             assert "missing_receipt=1" in str(held.value)
             assert _snapshots(client, cfg) == []
+            table_uuid = _table(client, cfg).table_uuid
+            assert lookup_generations == [{table_uuid}]
 
-            receipts[staged.ReceiptKey("7", "events-v1", "s2", "c2")] = staged.Receipt(
-                7, "events-v1", "s2", "c2", clock_b, 1
-            )
+            receipts[("s2", "c2")] = clock_b
             assert sink.write(conversion.table, kafka_offsets=offsets, trigger="size") == 3
+            assert lookup_generations == [{table_uuid}, {table_uuid}]
         finally:
             inner.close()
 
@@ -2819,8 +2895,7 @@ class TestStagedSink:
         assert staged.REJECTIONS_METADATA_KEY in conversion.table.schema.metadata
         assert conversion.rejections == (None, staged.REASON_UNSUPPORTED_PAYLOAD)
 
-        receipt = staged.Receipt(7, "events-v1", "s1", "c1", datetime(2026, 3, 1, tzinfo=UTC), 1)
-        sink = staged.StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: [receipt])
+        sink = staged.StagedSink(inner, receipt_lookup=lambda keys: ())
         kafka = MagicMock()
         try:
             with pytest.raises(staged.StagingConversionHeld) as held:
@@ -2863,7 +2938,7 @@ class TestStagedSink:
         assert consolidated.rejection_counts() == {staged.REASON_UNSUPPORTED_PAYLOAD: 1}
         assert staged.REJECTIONS_COLUMN in consolidated.table.column_names
 
-        sink = staged.StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        sink = staged.StagedSink(inner, receipt_lookup=lambda keys: ())
         kafka = MagicMock()
         try:
             with pytest.raises(staged.StagingConversionHeld) as held:
@@ -2900,7 +2975,7 @@ class TestStagedSink:
         assert consolidated.table is not None
         assert consolidated.rejection_counts() == {staged.REASON_JSON_PARSE: 1}
 
-        sink = staged.StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        sink = staged.StagedSink(inner, receipt_lookup=lambda keys: ())
         kafka = MagicMock()
         try:
             with pytest.raises(staged.StagingConversionHeld) as held:
@@ -3040,7 +3115,7 @@ class TestStagedSink:
         assert consolidated.table is not None
         assert consolidated.rejection_counts() == {staged.REASON_INCOMPATIBLE_SCHEMA: 2}
 
-        sink = staged.StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        sink = staged.StagedSink(inner, receipt_lookup=lambda keys: ())
         kafka = MagicMock()
         try:
             with pytest.raises(staged.StagingConversionHeld) as held:
@@ -3060,6 +3135,82 @@ class TestStagedSink:
             assert _snapshots(client, cfg) == []
         finally:
             inner.close()
+
+    def test_main_normal_and_final_flush_hold_incompatible_polls_without_snapshots(
+        self, hog_stack, client, monkeypatch, caplog
+    ):
+        cfg = _fresh()
+        cfg.clock_receipts_dsn = "postgresql://readonly"
+        cfg.http_port = 0
+        cfg.topic = "events_json"
+        cfg.broker_source = "test"
+        cfg.posthog_project_token = None
+        cfg.flush_interval_s = 3600.0
+        cfg.consume_batch_size = 100
+        cfg.auto_offset_reset = "earliest"
+        cfg.sort_by = None
+        cfg.typed_columns = None
+        cfg.column_defaults = None
+        cfg.filter_keep_field = None
+        cfg.filter_drop_field = None
+        cfg.include_values_url = None
+        poll1 = [
+            _MainMessage(
+                "events_json",
+                0,
+                0,
+                b'{"uuid":"a","event":"e","team_id":7,"source_id":"s1","copy_id":"c1","extra":1}',
+            )
+        ]
+        poll2 = [
+            _MainMessage(
+                "events_json",
+                0,
+                1,
+                b'{"uuid":"b","event":"e","team_id":7,"source_id":"s2","copy_id":"c2","extra":true}',
+            )
+        ]
+        first_table = staged.convert([poll1[0].value()]).table
+        assert first_table is not None
+        cfg.flush_size = first_table.nbytes + 1
+
+        handlers = {}
+
+        def capture_signal(sig, handler):
+            handlers[sig] = handler
+
+        kafka = _MainKafka(
+            [poll1, poll2, []],
+            3,
+            lambda: handlers[signal.SIGTERM](signal.SIGTERM, None),
+        )
+        consumer = MagicMock()
+        consumer.create.return_value = kafka
+        consumer.make_admin_client.return_value = MagicMock()
+        receipts = MagicMock()
+        receipts.lookup.return_value = ()
+        monkeypatch.setattr(main_module, "config", MagicMock(load=MagicMock(return_value=cfg)))
+        monkeypatch.setattr(main_module, "metrics", MagicMock())
+        monkeypatch.setattr(main_module, "logging_config", MagicMock())
+        monkeypatch.setattr(main_module, "server", MagicMock())
+        monkeypatch.setattr(main_module, "consumer", consumer)
+        monkeypatch.setattr(main_module, "backpressure", MagicMock())
+        monkeypatch.setattr(main_module, "include_values", MagicMock())
+        monkeypatch.setattr(main_module, "_update_lag_metrics", lambda *args, **kwargs: None)
+        monkeypatch.setattr(signal, "signal", capture_signal)
+        monkeypatch.setattr(
+            "millpond.clock_receipts.PostgresClockReceipts",
+            lambda dsn: receipts,
+        )
+
+        with caplog.at_level(logging.WARNING):
+            assert main_module.main() == 0
+
+        assert kafka.calls == 3
+        assert kafka.commits == []
+        assert _snapshots(client, cfg) == []
+        assert "Flush held (reason=staging_conversion)" in caplog.text
+        assert "Final flush held" in caplog.text
 
     def test_staged_null_object_prefix_holds_through_flush_without_offset_commit(self, hog_stack, client):
         from pyhoglake import ops
@@ -3123,7 +3274,6 @@ class TestStagedSink:
         clock = datetime(2026, 3, 1, tzinfo=UTC)
         sink = staged.StagedSink(
             inner,
-            target_generation="events-v1",
             receipt_lookup=lambda keys: [
                 staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
                 for key in keys
@@ -3168,8 +3318,14 @@ class TestStagedSink:
                 ]
             )
             assert conversion.table is not None
-            receipt = staged.Receipt(7, "events-v1", "s1", "c1", datetime(2026, 3, 1, tzinfo=UTC), 1)
-            sink = staged.StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: [receipt])
+            clock = datetime(2026, 3, 1, tzinfo=UTC)
+            sink = staged.StagedSink(
+                inner,
+                receipt_lookup=lambda keys: [
+                    staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                    for key in keys
+                ],
+            )
 
             def drop_evidence(self, table, fields):
                 names = {field.name for field in fields}
@@ -3186,3 +3342,53 @@ class TestStagedSink:
         assert rows.column("uuid").to_pylist() == ["base"]
         assert "team_id" not in rows.column_names
         assert "inserted_at" not in rows.column_names
+
+    def test_recreated_destination_table_fails_closed_before_publication(self, hog_stack, client):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        lookup_generations = []
+
+        def lookup(keys):
+            lookup_generations.append({key.target_generation for key in keys})
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        conversion = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-1",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                )
+            ]
+        )
+        assert conversion.table is not None
+        try:
+            assert sink.write(conversion.table, kafka_offsets=(("events_json", 0, 0, 0),), trigger="size") == 1
+            old_uuid = _table(client, cfg).table_uuid
+            assert lookup_generations == [{old_uuid}]
+
+            _table(client, cfg).drop(**_EXTERNAL_DROP)
+            ns = client.catalog(cfg.hoglake_catalog).namespace(cfg.hoglake_namespace)
+            reborn = ns.create_table(
+                cfg.hoglake_table,
+                table_schema_for_batch(pa.table({"uuid": ["x"], "event": ["x"], "team_id": [7]}).schema),
+            )
+            assert reborn.table_uuid != old_uuid
+            sink.reset_caches()
+
+            with pytest.raises(staged.StagingGenerationHeld) as held:
+                sink.write(conversion.table, kafka_offsets=(("events_json", 0, 1, 1),), trigger="size")
+            assert held.value.hold_reason == "staging_generation"
+            assert lookup_generations == [{old_uuid}]
+            assert _record_count(client, cfg) == 0
+        finally:
+            inner.close()

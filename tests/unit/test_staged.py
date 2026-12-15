@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import orjson
@@ -70,10 +71,13 @@ def _receipt(**overrides) -> dict:
 
 
 class _FakeSink:
-    def __init__(self):
+    def __init__(self, generation="events-v1"):
         self.writes = []
         self.reset_count = 0
         self.closed = False
+        self.generation = generation
+        self.prepared_schemas = []
+        self.reconciled = []
         self.required_columns = frozenset()
         self.required_when_present = frozenset()
         self.is_retryable = lambda exc: False
@@ -83,6 +87,24 @@ class _FakeSink:
 
     def require_columns_when_present(self, columns):
         self.required_when_present = frozenset(columns)
+
+    def prepare_staged_generation(self, schema):
+        self.prepared_schemas.append(schema)
+        return self.generation
+
+    def staged_generation(self):
+        return self.generation
+
+    def row_exactness_problem(self, batch):
+        return None
+
+    def prepare_scope(self, schema):
+        self.prepared_schemas.append(schema)
+        return SimpleNamespace(generation=self.generation)
+
+    def reconcile_commit(self, scope, attempt):
+        self.reconciled.append((scope, attempt))
+        return "reconciled"
 
     def write(self, batch, **kwargs):
         self.writes.append((batch, kwargs))
@@ -369,7 +391,7 @@ class TestStagedConversion:
             assert result.table is None
             assert result.rejections == (staged.REASON_UNSUPPORTED_PAYLOAD,) * 2
             inner = _FakeSink()
-            sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+            sink = StagedSink(inner, receipt_lookup=lambda keys: ())
             with pytest.raises(staged.StagingConversionHeld, match="unsupported_payload=2"):
                 sink.write(result)
             assert inner.writes == []
@@ -381,7 +403,7 @@ class TestStagedConversion:
 
     def test_conversion_buffer_keeps_fully_rejected_poll_for_table_consumers(self):
         inner = _FakeSink()
-        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        sink = StagedSink(inner, receipt_lookup=lambda keys: ())
         buffer = staged.StagedConversionBuffer()
         clean = staged.convert([_message(source_id="s1", copy_id="c1")])
         rejected = staged.convert([b"not json"])
@@ -410,7 +432,7 @@ class TestStagedConversion:
 
     def test_conversion_buffer_holds_incompatible_schema_across_polls(self):
         inner = _FakeSink()
-        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        sink = StagedSink(inner, receipt_lookup=lambda keys: ())
         buffer = staged.StagedConversionBuffer()
         buffer.add(staged.convert([_message(source_id="s1", copy_id="c1", extra=1)]))
         buffer.add(staged.convert([_message(source_id="s2", copy_id="c2", extra=True)]))
@@ -430,7 +452,7 @@ class TestStagedConversion:
 
     def test_conversion_buffer_holds_null_to_integer_schema_across_polls(self):
         inner = _FakeSink()
-        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        sink = StagedSink(inner, receipt_lookup=lambda keys: ())
         buffer = staged.StagedConversionBuffer()
         buffer.add(staged.convert([_message(source_id="s1", copy_id="c1", score=None)]))
         buffer.add(staged.convert([_message(source_id="s2", copy_id="c2", score=7)]))
@@ -447,7 +469,7 @@ class TestStagedConversion:
 
     def test_conversion_buffer_holds_recorded_rejections_with_incompatible_tables(self):
         inner = _FakeSink()
-        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        sink = StagedSink(inner, receipt_lookup=lambda keys: ())
         buffer = staged.StagedConversionBuffer()
         buffer.add(
             staged.convert(
@@ -955,7 +977,7 @@ class TestStagedSink:
             lookup_calls.append(tuple(keys))
             return [store[key] for key in keys if key in store]
 
-        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lookup)
+        sink = StagedSink(inner, receipt_lookup=lookup)
         conversion = staged.convert(
             [
                 _message(uuid="a", source_id="s1", copy_id="c1"),
@@ -990,7 +1012,6 @@ class TestStagedSink:
         receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)
         sink = StagedSink(
             inner,
-            target_generation="events-v1",
             receipt_lookup=lambda keys: [receipt],
         )
         conversion = staged.convert(
@@ -1011,7 +1032,6 @@ class TestStagedSink:
         receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)
         sink = StagedSink(
             inner,
-            target_generation="events-v1",
             receipt_lookup=lambda keys: [receipt],
         )
         conversion = staged.convert(
@@ -1108,7 +1128,7 @@ class TestStagedSink:
     def test_staged_sink_holds_before_materializing_receipt_subsets(self):
         inner = _FakeSink()
         receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)
-        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: [receipt])
+        sink = StagedSink(inner, receipt_lookup=lambda keys: [receipt])
         conversion = staged.convert(
             [
                 _message(source_id="s1", copy_id="c1"),
@@ -1126,7 +1146,7 @@ class TestStagedSink:
     def test_staged_sink_holds_mixed_conversion_before_inner_sink(self):
         inner = _FakeSink()
         receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)
-        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: [receipt])
+        sink = StagedSink(inner, receipt_lookup=lambda keys: [receipt])
         conversion = staged.convert(
             [
                 _message(source_id="s1", copy_id="c1"),
@@ -1146,7 +1166,7 @@ class TestStagedSink:
 
     def test_clean_then_mixed_consolidation_keeps_rejection_marker(self):
         inner = _FakeSink()
-        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        sink = StagedSink(inner, receipt_lookup=lambda keys: ())
         clean = staged.convert([_message(source_id="s1", copy_id="c1")])
         mixed = staged.convert(
             [
@@ -1173,7 +1193,6 @@ class TestStagedSink:
         receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)
         sink = StagedSink(
             inner,
-            target_generation="events-v1",
             receipt_lookup=lambda keys: [receipt],
         )
         first = staged.convert([_message(source_id="s1", copy_id="c1", event=1)], json_text_columns=("event",))
@@ -1190,10 +1209,10 @@ class TestStagedSink:
 
     def test_staged_sink_requires_sink_to_preserve_evidence_columns(self):
         with pytest.raises(TypeError, match="require_columns"):
-            StagedSink(object(), target_generation="events-v1", receipt_lookup=lambda keys: ())
+            StagedSink(object(), receipt_lookup=lambda keys: ())
 
         inner = _FakeSink()
-        StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        StagedSink(inner, receipt_lookup=lambda keys: ())
         assert inner.required_columns == {
             "team_id": pa.int64(),
             INSERTED_AT_COLUMN: INSERTED_AT_TYPE,
@@ -1201,9 +1220,61 @@ class TestStagedSink:
         }
         assert inner.required_when_present == {"uuid"}
 
+    def test_staged_sink_binds_receipt_generation_to_destination_table_uuid(self):
+        generation_a = "0e0b6c8e-0000-0000-0000-000000000001"
+        generation_b = "0e0b6c8e-0000-0000-0000-000000000002"
+        inner = _FakeSink(generation=generation_a)
+        lookup_calls = []
+
+        def lookup(keys):
+            lookup_calls.append(tuple(keys))
+            return [Receipt(7, generation_a, "s1", "c1", CLOCK_A, 1)]
+
+        sink = StagedSink(inner, receipt_lookup=lookup)
+        conversion = staged.convert([_message(source_id="s1", copy_id="c1")])
+        assert conversion.table is not None
+
+        assert sink.write(conversion.table) == 1
+        assert lookup_calls[0][0].target_generation == generation_a
+        prepared = inner.prepared_schemas[0]
+        assert "inserted_at" in prepared.names
+        assert "_source_inserted_at_version" in prepared.names
+        assert SOURCE_ID_COLUMN not in prepared.names
+        assert COPY_ID_COLUMN not in prepared.names
+        assert staged.SOURCE_PAYLOAD_COLUMN not in prepared.names
+
+        inner.generation = generation_b
+        with pytest.raises(staged.StagingGenerationHeld) as held:
+            sink.write(conversion.table)
+
+        assert held.value.hold_reason == "staging_generation"
+        assert len(lookup_calls) == 1
+        assert len(inner.writes) == 1
+
+    def test_staged_sink_checks_generation_on_recovery_scope_and_reconcile(self):
+        generation_a = "0e0b6c8e-0000-0000-0000-000000000001"
+        generation_b = "0e0b6c8e-0000-0000-0000-000000000002"
+        inner = _FakeSink(generation=generation_a)
+        sink = StagedSink(inner, receipt_lookup=lambda keys: ())
+        conversion = staged.convert([_message(source_id="s1", copy_id="c1")])
+        assert conversion.table is not None
+
+        scope = sink.prepare_scope(conversion.table.schema)
+
+        assert scope.generation == generation_a
+        prepared = inner.prepared_schemas[0]
+        assert "inserted_at" in prepared.names
+        assert SOURCE_ID_COLUMN not in prepared.names
+        assert sink.reconcile_commit(scope, "attempt") == "reconciled"
+        assert len(inner.reconciled) == 1
+
+        with pytest.raises(staged.StagingGenerationHeld):
+            sink.reconcile_commit(SimpleNamespace(generation=generation_b), "attempt")
+        assert len(inner.reconciled) == 1
+
     def test_staged_sink_delegates_sink_protocol_and_hooks(self):
         inner = _FakeSink()
-        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        sink = StagedSink(inner, receipt_lookup=lambda keys: ())
 
         sink.reset_caches()
         sink.close()

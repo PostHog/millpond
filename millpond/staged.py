@@ -700,26 +700,51 @@ def _rejection_summary_from_table(table: pa.Table) -> str | None:
     return "; ".join(unique) if unique else None
 
 
+class StagingGenerationHeld(FlushHeld):
+    """The destination table incarnation changed after staged receipts were bound."""
+
+    hold_reason = "staging_generation"
+    errors_total_type = "staging_generation"
+
+
+def _published_schema(schema: pa.Schema) -> pa.Schema:
+    """Schema of the rows a staged batch will publish, before receipt evidence."""
+    fields = [schema.field(i) for i, name in enumerate(schema.names) if name not in _PRIVATE_COLUMNS]
+    fields.append(pa.field(INSERTED_AT_COLUMN, INSERTED_AT_TYPE, nullable=True))
+    fields.append(pa.field(SOURCE_INSERTED_AT_VERSION_COLUMN, SOURCE_INSERTED_AT_VERSION_TYPE, nullable=False))
+    return pa.schema(fields)
+
+
 class StagedSink:
     """Sink wrapper that joins staged rows to receipts before publication.
 
     Any blocked row holds the entire flush by raising ``StagingEvidenceHeld``
     before the wrapped sink is called. Published rows omit the private
-    ``source_id`` and ``copy_id`` columns while retaining ``inserted_at`` and
-    ``_source_inserted_at_version``.
+    ``source_id``, ``copy_id`` and source-payload digest columns while
+    retaining ``inserted_at`` and ``_source_inserted_at_version``.
+
+    Receipts are looked up against the destination table UUID returned by the
+    wrapped sink before publication, never a configured generation. The first
+    resolved UUID is bound for this sink; a changed UUID (a recreated table)
+    holds the flush before receipt lookup or publication.
     """
 
     def __init__(
         self,
         sink,
         *,
-        target_generation: str,
         receipt_lookup: Callable[[Iterable[ReceiptKey]], Iterable[Receipt | Mapping[str, object]]],
     ) -> None:
-        _validate_target_generation(target_generation)
+        if not callable(receipt_lookup):
+            raise TypeError("StagedSink requires a callable receipt_lookup")
         require_columns = getattr(sink, "require_columns", None)
         if require_columns is None:
             raise TypeError("StagedSink requires a sink that supports require_columns()")
+        if (
+            getattr(sink, "prepare_staged_generation", None) is None
+            and getattr(sink, "staged_generation", None) is None
+        ):
+            raise TypeError("StagedSink requires a sink that reports its destination table generation")
         self._required_columns = {
             TEAM_ID_COLUMN: pa.int64(),
             INSERTED_AT_COLUMN: INSERTED_AT_TYPE,
@@ -733,8 +758,29 @@ class StagedSink:
         if require_row_exact is not None:
             require_row_exact()
         self._sink = sink
-        self._target_generation = target_generation
         self._receipt_lookup = receipt_lookup
+        self._generation: str | None = None
+
+    def _accept_generation(self, generation: object) -> str:
+        if not isinstance(generation, str) or generation == "":
+            raise StagingGenerationHeld("destination sink did not return a valid table generation")
+        if self._generation is None:
+            self._generation = generation
+        elif generation != self._generation:
+            raise StagingGenerationHeld(
+                f"destination table generation changed from {self._generation} to {generation}; "
+                "refusing staged publication against a recreated destination"
+            )
+        return self._generation
+
+    def _bind_generation(self, schema: pa.Schema) -> str:
+        prepare = getattr(self._sink, "prepare_staged_generation", None)
+        if prepare is not None:
+            return self._accept_generation(prepare(schema))
+        getter = getattr(self._sink, "staged_generation", None)
+        if getter is None:
+            raise StagingGenerationHeld("destination sink cannot report its table generation")
+        return self._accept_generation(getter())
 
     def write(self, batch: pa.Table | StagedConversion, **write_kwargs) -> int:
         if isinstance(batch, StagedConversion):
@@ -762,12 +808,13 @@ class StagedSink:
             if EVENT_UUID_COLUMN in batch.column_names:
                 required[EVENT_UUID_COLUMN] = batch.schema.field(EVENT_UUID_COLUMN).type
             self._sink.require_columns(required)
-        row_keys = _row_keys(batch, self._target_generation)
+        generation = self._bind_generation(_published_schema(batch.schema))
+        row_keys = _row_keys(batch, generation)
         keys = _unique_receipt_keys(row_keys)
         plan = _plan_receipt_join(
             batch,
             self._receipt_lookup(keys),
-            target_generation=self._target_generation,
+            target_generation=generation,
             row_keys=row_keys,
         )
         if plan.blocked_reason:
@@ -783,6 +830,50 @@ class StagedSink:
         drop = [name for name in _PRIVATE_COLUMNS if name in joined.ready.column_names]
         published = joined.ready.drop_columns(drop)
         return self._sink.write(published, **write_kwargs)
+
+    def prepare_scope(self, batch_schema: pa.Schema):
+        inner = getattr(self._sink, "prepare_scope", None)
+        if inner is None:
+            raise AttributeError("wrapped sink does not expose prepare_scope")
+        schema = _published_schema(batch_schema) if SOURCE_ID_COLUMN in batch_schema.names else batch_schema
+        scope = inner(schema)
+        generation = getattr(scope, "generation", None)
+        if generation is not None:
+            self._accept_generation(generation)
+        return scope
+
+    def reconcile_commit(self, scope, attempt):
+        inner = getattr(self._sink, "reconcile_commit", None)
+        if inner is None:
+            raise AttributeError("wrapped sink does not expose reconcile_commit")
+        generation = getattr(scope, "generation", None)
+        if generation is not None:
+            self._accept_generation(generation)
+        return inner(scope, attempt)
+
+    def row_exactness_problem(self, batch: pa.Table) -> str | None:
+        summary = _rejection_summary_from_table(batch)
+        if summary is not None:
+            return f"staged conversion rejected messages ({summary})"
+        inner = getattr(self._sink, "row_exactness_problem", None)
+        if inner is None:
+            raise AttributeError("wrapped sink does not expose row_exactness_problem")
+        problem = inner(batch)
+        if problem is not None:
+            return problem
+        generation = self._generation
+        if generation is None:
+            getter = getattr(self._sink, "staged_generation", None)
+            generation = getter() if getter is not None else None
+        if generation is None:
+            return "destination table generation is not resolved"
+        try:
+            generation = self._accept_generation(generation)
+        except StagingGenerationHeld as held:
+            return str(held)
+        if len(receipt_keys(batch, target_generation=generation)) != batch.num_rows:
+            return "staged batch contains duplicate source/copy identities"
+        return None
 
     def reset_caches(self) -> None:
         self._sink.reset_caches()

@@ -113,6 +113,132 @@ def _convert_batch(values: list[bytes], sink=None) -> pa.Table | None:
     return table
 
 
+def _convert_staged_batch(values: list[bytes], sink=None) -> pa.Table | None:
+    """Convert staged values; any rejection or error holds the batch whole."""
+    t0 = time.monotonic()
+    try:
+        conversion = staged.convert(values, json_text_columns=_json_text_columns(sink))
+    except Exception as exc:
+        raise staged.StagingConversionHeld(
+            f"holding staged conversion of {len(values)} message(s): {type(exc).__name__}"
+        ) from exc
+    counts = conversion.rejection_counts()
+    if counts:
+        summary = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
+        raise staged.StagingConversionHeld(
+            f"holding staged conversion of {len(values)} message(s): {sum(counts.values())} rejected ({summary})"
+        )
+    accepted = len(values) - sum(counts.values())
+    if conversion.table is None:
+        if accepted:
+            raise staged.StagingConversionHeld(
+                f"holding staged conversion of {len(values)} message(s): "
+                f"no converted rows for {accepted} accepted message(s)"
+            )
+        return None
+    if conversion.table.num_rows != accepted:
+        raise staged.StagingConversionHeld(
+            f"holding staged conversion of {len(values)} message(s): converted "
+            f"{conversion.table.num_rows} of {accepted} accepted row(s)"
+        )
+    metrics.arrow_conversion_seconds.observe(time.monotonic() - t0)
+    return conversion.table
+
+
+class _StagedConversionBuffer:
+    """Raw values and deliveries retained until staged conversion succeeds."""
+
+    def __init__(self) -> None:
+        self.values: list[bytes] = []
+        self.deliveries: list[tuple[str, int, int]] = []
+
+    @property
+    def held(self) -> bool:
+        return bool(self.values)
+
+    def add(self, value: bytes, topic: str, partition: int, offset: int) -> None:
+        self.values.append(value)
+        self.deliveries.append((topic, partition, offset))
+
+    def clear(self) -> None:
+        self.values.clear()
+        self.deliveries.clear()
+
+
+def _merge_offsets(offsets: dict[tuple[str, int], tuple[int, int]], deliveries: list[tuple[str, int, int]]) -> None:
+    for topic, partition, offset in deliveries:
+        key = (topic, partition)
+        first, last = offsets.get(key, (offset, offset))
+        offsets[key] = (min(first, offset), max(last, offset))
+
+
+def _convert_staged_buffer(
+    buffer: _StagedConversionBuffer,
+    sink,
+    cfg: config.Config,
+    offsets: dict[tuple[str, int], tuple[int, int]],
+) -> pa.Table | None:
+    """Convert buffered values; only on success merge deliveries and clear."""
+    table = _convert_staged_batch(buffer.values, sink)
+    if table is not None:
+        raw_uuid = table.column(staged.EVENT_UUID_COLUMN) if staged.EVENT_UUID_COLUMN in table.column_names else None
+        try:
+            coerced = _coerce_columns(table, cfg)
+        except Exception as exc:
+            raise staged.StagingConversionHeld(
+                f"holding staged conversion of {len(buffer.values)} message(s): {type(exc).__name__}"
+            ) from exc
+        if raw_uuid is not None:
+            if staged.EVENT_UUID_COLUMN not in coerced.column_names:
+                raise staged.StagingConversionHeld(
+                    f"holding staged conversion of {len(buffer.values)} message(s): "
+                    "typed coercion would erase supplied uuid"
+                )
+            if coerced.column(staged.EVENT_UUID_COLUMN).null_count > raw_uuid.null_count:
+                raise staged.StagingConversionHeld(
+                    f"holding staged conversion of {len(buffer.values)} message(s): "
+                    "typed coercion would erase supplied uuid"
+                )
+        table = coerced
+    _merge_offsets(offsets, buffer.deliveries)
+    buffer.clear()
+    return table
+
+
+def _consolidate_staged_pending(
+    buffer: staged.StagedConversionBuffer,
+    pending_records: int,
+) -> pa.Table:
+    """Consolidate buffered staged tables, holding incompatible schemas."""
+    conversion = buffer.consolidate()
+    counts = conversion.rejection_counts()
+    if counts:
+        summary = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
+        raise staged.StagingConversionHeld(
+            f"holding flush of {pending_records} row(s): staged conversion rejected messages ({summary})"
+        )
+    if conversion.table is None:
+        raise staged.StagingConversionHeld(f"holding flush of {pending_records} row(s): staged buffer has no rows")
+    return conversion.table
+
+
+def _staged_receipts_dsn(cfg) -> str | None:
+    dsn = getattr(cfg, "clock_receipts_dsn", None)
+    return dsn if isinstance(dsn, str) and dsn else None
+
+
+def _build_sink(cfg: config.Config):
+    """Build the destination sink, wrapping it for staged receipts when configured."""
+    sink = sink_mod.make_sink(cfg)
+    dsn = _staged_receipts_dsn(cfg)
+    if dsn is None:
+        return sink
+    from millpond.clock_receipts import PostgresClockReceipts
+
+    receipts = PostgresClockReceipts(dsn)
+    return staged.StagedSink(sink, receipt_lookup=receipts.lookup)
+
+
 def _coerce_columns(table: pa.Table, cfg: config.Config) -> pa.Table:
     """Pin `cfg.typed_columns` to their target types after JSON→Arrow conversion.
 
@@ -132,12 +258,20 @@ def _coerce_columns(table: pa.Table, cfg: config.Config) -> pa.Table:
     """
     if cfg.typed_columns is None:
         return table
+    staged_columns = []
+    for name in (staged.SOURCE_PAYLOAD_COLUMN, staged.REJECTIONS_COLUMN):
+        if name in table.column_names:
+            index = table.schema.get_field_index(name)
+            staged_columns.append((table.schema.field(index), table.column(index)))
+            table = table.drop_columns([name])
     if cfg.column_defaults is not None:
         table = arrow_converter.normalize_default_names(table, [name for name, _ in cfg.column_defaults])
     coerced = arrow_converter.coerce_typed_columns(table, cfg.typed_columns)
-    if cfg.column_defaults is None:
-        return coerced
-    return arrow_converter.fill_column_defaults(coerced, table, cfg.column_defaults)
+    if cfg.column_defaults is not None:
+        coerced = arrow_converter.fill_column_defaults(coerced, table, cfg.column_defaults)
+    for field, column in staged_columns:
+        coerced = coerced.append_column(field, column)
+    return coerced
 
 
 def _apply_filter(table: pa.Table, cfg: config.Config, values: tuple[int, ...] | tuple[str, ...] | None) -> pa.Table:
@@ -1134,7 +1268,9 @@ def main():
     # make it out before the process exits.
     logger_provider = logging_config.attach_posthog_otlp(cfg)
 
+    staged_mode = _staged_receipts_dsn(cfg) is not None
     pending: list[pa.Table] = []
+    staged_pending = staged.StagedConversionBuffer()
     pending_bytes = 0
     pending_records = 0
     # (topic, partition) -> (first, last) offset held in the pending
@@ -1143,6 +1279,7 @@ def main():
     # _sink_write_kwargs — a name that omits the low end is a name a
     # rewound partition can collide with).
     offsets: dict[tuple[str, int], tuple[int, int]] = {}
+    staged_buffer = _StagedConversionBuffer()
     last_flush = time.monotonic()
     last_lag_sample = 0.0  # force immediate first sample
     last_heartbeat = time.monotonic()
@@ -1156,7 +1293,7 @@ def main():
         # No connection recovery logic — if the destination fails, the pod
         # crashes and K8s restarts it. Reconnection adds complexity for no
         # benefit when the restart path already handles offset replay correctly.
-        sink = sink_mod.make_sink(cfg)
+        sink = _build_sink(cfg)
         log.info("Sink ready: destination=%s table=%s", cfg.destination, cfg.table_label)
         kafka = consumer.create(cfg)
         lag_admin = consumer.make_admin_client(cfg)
@@ -1190,6 +1327,13 @@ def main():
 
         log.info("millpond ready, entering main loop")
 
+        def append_staged(table: pa.Table) -> None:
+            nonlocal pending_bytes, pending_records
+            staged_pending.add(staged.StagedConversion(table=table))
+            pending_bytes += table.nbytes
+            pending_records += len(table)
+            metrics.pending_bytes.set(pending_bytes)
+
         hold = _FlushHold()
         while not shutdown:
             remaining = cfg.flush_interval_s - (time.monotonic() - last_flush)
@@ -1214,8 +1358,19 @@ def main():
                 )
                 last_heartbeat = now
 
+            if staged_mode and staged_buffer.held and not hold.blocks(now):
+                try:
+                    table = _convert_staged_buffer(staged_buffer, sink, cfg, offsets)
+                except sink_mod.FlushHeld as held:
+                    hold.enter(kafka, held, now)
+                else:
+                    if table is not None and len(table) > 0:
+                        append_staged(table)
+                    hold.release(kafka, offsets, now)
+
             if msgs:
                 values = []
+                deliveries = []
                 for msg in msgs:
                     if msg.error():
                         metrics.errors_total.labels(type="kafka").inc()
@@ -1224,29 +1379,48 @@ def main():
                     metrics.records_consumed_total.labels(partition=str(msg.partition())).inc()
                     if msg.value() is not None:
                         values.append(msg.value())
-                        key = (msg.topic(), msg.partition())
-                        offset = msg.offset()
-                        first, last = offsets.get(key, (offset, offset))
-                        offsets[key] = (min(first, offset), max(last, offset))
+                        if staged_mode:
+                            deliveries.append((msg.topic(), msg.partition(), msg.offset()))
+                        else:
+                            key = (msg.topic(), msg.partition())
+                            offset = msg.offset()
+                            first, last = offsets.get(key, (offset, offset))
+                            offsets[key] = (min(first, offset), max(last, offset))
 
                 if values:
-                    skipped = 0
-                    table = _convert_batch(values, sink)
-                    if table is not None:
-                        skipped = len(values) - len(table)
-                        table = _coerce_columns(table, cfg)
-                        table = _apply_filter(table, cfg, include_source.current())
-                        table = _apply_drop_filter(table, cfg)
-                        if len(table) > 0:
-                            pending.append(table)
-                            pending_bytes += table.nbytes
-                            pending_records += len(table)
-                            metrics.pending_bytes.set(pending_bytes)
+                    if staged_mode:
+                        for value, delivery in zip(values, deliveries, strict=True):
+                            staged_buffer.add(value, *delivery)
+                        if not hold.blocks(time.monotonic()):
+                            try:
+                                table = _convert_staged_buffer(staged_buffer, sink, cfg, offsets)
+                            except sink_mod.FlushHeld as held:
+                                hold.enter(kafka, held, time.monotonic())
+                                continue
+                            else:
+                                if table is not None and len(table) > 0:
+                                    append_staged(table)
                     else:
-                        skipped = len(values)
+                        skipped = 0
+                        table = _convert_batch(values, sink)
+                        if table is not None:
+                            skipped = len(values) - len(table)
+                            table = _coerce_columns(table, cfg)
+                            table = _apply_filter(table, cfg, include_source.current())
+                            table = _apply_drop_filter(table, cfg)
+                            if len(table) > 0:
+                                pending.append(table)
+                                pending_bytes += table.nbytes
+                                pending_records += len(table)
+                                metrics.pending_bytes.set(pending_bytes)
+                        else:
+                            skipped = len(values)
 
-                    if skipped > 0:
-                        metrics.records_skipped_total.labels(reason="json_parse").inc(skipped)
+                        if skipped > 0:
+                            metrics.records_skipped_total.labels(reason="json_parse").inc(skipped)
+
+            if staged_mode and staged_buffer.held:
+                continue
 
             # Check flush triggers
             elapsed = time.monotonic() - last_flush
@@ -1258,7 +1432,6 @@ def main():
 
             if should_flush:
                 trigger = "size" if size_triggered else "time"
-                consolidated = pa.concat_tables(pending, promote_options="default")
                 if hold.active:
                     # Re-read whatever an operator changed since the last
                     # attempt (for hoglake: the columns an ALTER added).
@@ -1267,6 +1440,10 @@ def main():
                     # and skips the totals-scanning resolve).
                     getattr(sink, "refresh_for_held_retry", sink.reset_caches)()
                 try:
+                    if staged_mode:
+                        consolidated = _consolidate_staged_pending(staged_pending, pending_records)
+                    else:
+                        consolidated = pa.concat_tables(pending, promote_options="default")
                     _flush(
                         sink,
                         cfg,
@@ -1300,6 +1477,7 @@ def main():
                     last_lag_sample = now
 
                 pending.clear()
+                staged_pending.clear()
                 pending_bytes = 0
                 pending_records = 0
                 offsets.clear()
@@ -1316,6 +1494,11 @@ def main():
         # leave it racing the final flush.
         if include_source is not None:
             include_source.stop()
+        if staged_mode and staged_buffer.held:
+            log.warning(
+                "Shutting down with %d staged message(s) held in conversion; their offsets stay uncommitted",
+                len(staged_buffer.values),
+            )
 
         # Final flush only makes sense if both sink and kafka were created;
         # if startup failed earlier, there's no consumed data to flush.
@@ -1328,7 +1511,10 @@ def main():
             )
         elif decision == "flush":
             try:
-                consolidated = pa.concat_tables(pending, promote_options="default")
+                if staged_mode:
+                    consolidated = _consolidate_staged_pending(staged_pending, pending_records)
+                else:
+                    consolidated = pa.concat_tables(pending, promote_options="default")
                 elapsed = time.monotonic() - last_flush
                 log.info("Final flush: %d records, %d bytes", len(consolidated), pending_bytes)
                 # `final`, not the "time" default: this flush is the one
@@ -1349,6 +1535,8 @@ def main():
                     elapsed,
                     "final",
                 )
+            except sink_mod.FlushHeld as held:
+                log.warning("Final flush held (%s); offsets not committed, it replays from Kafka on restart", held)
             except Exception:
                 log.exception("Final flush failed — data safe in Kafka, will replay on restart")
 

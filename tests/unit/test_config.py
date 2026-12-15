@@ -68,6 +68,39 @@ class TestLoad:
         assert cfg.service_namespace == "millpond"
         assert cfg.service_instance_id is None
 
+    @staticmethod
+    def _enable_hoglake(monkeypatch):
+        monkeypatch.setenv("MILLPOND_DESTINATION", "hoglake")
+        monkeypatch.setenv("HOGLAKE_URL", "http://localhost:28080")
+        monkeypatch.setenv("HOGLAKE_CATALOG", "millpond")
+        monkeypatch.setenv("HOGLAKE_NAMESPACE", "analytics")
+        monkeypatch.setenv("HOGLAKE_TABLE", "events_raw")
+        monkeypatch.setenv("HOGLAKE_S3_ACCESS_KEY", "ak")
+        monkeypatch.setenv("HOGLAKE_S3_SECRET_KEY", "sk")
+
+    def test_staged_defaults_off(self):
+        cfg = load()
+        assert cfg.clock_receipts_dsn is None
+
+    def test_clock_receipts_dsn_requires_hoglake_destination(self, monkeypatch):
+        monkeypatch.setenv("MILLPOND_CLOCK_RECEIPTS_DSN", "postgresql://readonly/db")
+        with pytest.raises(RuntimeError, match="hoglake"):
+            load()
+
+    def test_staged_rejects_filters(self, monkeypatch):
+        self._enable_hoglake(monkeypatch)
+        monkeypatch.setenv("MILLPOND_CLOCK_RECEIPTS_DSN", "postgresql://readonly/db")
+        monkeypatch.setenv("MILLPOND_FILTER_KEEP_FIELD_NAME", "team_id")
+        monkeypatch.setenv("MILLPOND_FILTER_VALUES", "1")
+        with pytest.raises(RuntimeError, match="record filters"):
+            load()
+
+    def test_staged_env_loads(self, monkeypatch):
+        self._enable_hoglake(monkeypatch)
+        monkeypatch.setenv("MILLPOND_CLOCK_RECEIPTS_DSN", "postgresql://readonly/db")
+        cfg = load()
+        assert cfg.clock_receipts_dsn == "postgresql://readonly/db"
+
     def test_http_port_default(self):
         # The health/metrics port lives on Config with every other knob —
         # server.start() no longer reads the environment behind config's back.
