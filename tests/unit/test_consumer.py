@@ -407,6 +407,17 @@ class TestCreate:
         consumer_config = mock_consumer_cls.call_args[0][0]
         assert consumer_config["auto.offset.reset"] == "latest"
 
+    @patch("millpond.consumer._recover_stale_committed_offsets")
+    @patch("millpond.consumer.Consumer")
+    @patch("millpond.consumer.discover_partition_count", return_value=8)
+    def test_recovery_ledger_disables_automatic_offset_reset(self, mock_discover, mock_consumer_cls, mock_recover):
+        """Recovery validates every partition position before fetch; librdkafka must not auto-reset."""
+        cfg = _make_cfg(auto_offset_reset="latest", recovery_state_path="/var/lib/millpond/recovery.db")
+        create(cfg)
+
+        consumer_config = mock_consumer_cls.call_args[0][0]
+        assert consumer_config["auto.offset.reset"] == "error"
+
     @patch("millpond.consumer.Consumer")
     @patch("millpond.consumer.discover_partition_count", return_value=2)
     def test_no_partitions_raises(self, mock_discover, mock_consumer_cls):

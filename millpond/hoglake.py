@@ -80,7 +80,7 @@ import threading
 import time
 import uuid
 from collections.abc import Generator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 import httpx
@@ -1362,6 +1362,69 @@ def _skip_unplaceable_groups(
     return kept, skipped
 
 
+def _object_prefix_exactness_problem(batch: pa.Table, info) -> str | None:
+    """Why a batch cannot place every row under ``info``'s object prefix.
+
+    The normal write path skips unplaceable partition groups and commits
+    the offsets over them.  A recovery-ledger flush must prove every
+    delivered copy was published instead, so it validates every placement
+    key before the write and fails closed on the first unplaceable one.
+    This mirrors ``_skip_unplaceable_groups`` exactly: the value is the
+    identity transform's wire string for the live column, parsed by
+    ``object_prefix.parse_value``.  It also mirrors the alignment gates
+    that could remove the field before placement (unwritable names,
+    unsupported batch types, missing columns), because any of those makes
+    every row's placement key null and would otherwise be skipped.
+    """
+    field = getattr(info, "object_prefix_field", None)
+    if field is None:
+        return None
+    column = next((c for c in (getattr(info, "columns", None) or ()) if getattr(c, "name", None) == field), None)
+    if column is None:
+        return f"object-prefix field {field!r} is not a live column; cannot prove placement"
+    if column.type not in object_prefix.MAX_VALUE:
+        return f"object-prefix field {field!r} has live type {column.type!r}, which cannot name a prefix"
+    if (
+        field.lower().startswith(_HOG_RESERVED_PREFIX)
+        or not SAFE_IDENTIFIER.match(field)
+        or len(field) > _MAX_COLUMN_NAME_LEN
+    ):
+        return f"object-prefix field {field!r} would be dropped as an unwritable column name"
+    if field not in batch.schema.names:
+        return f"object-prefix field {field!r} is missing from the batch; null-filled rows would be skipped"
+    batch_field = batch.schema.field(field)
+    try:
+        batch_type, _ = arrow_type_to_coltype(batch_field.type)
+    except UnsupportedTypeError:
+        return (
+            f"object-prefix field {field!r} has unsupported batch type {batch_field.type}; "
+            "the column would be dropped and rows skipped"
+        )
+    effective_type = _PROMOTIONS.get((column.type, batch_type), column.type)
+    if effective_type not in object_prefix.MAX_VALUE:
+        return f"object-prefix field {field!r} would have type {effective_type!r}, which cannot name a prefix"
+    target_column = replace(column, type=effective_type)
+    try:
+        target_arrow_type = column_to_arrow_field(target_column, variant="json").type
+        values = batch.column(field)
+        if values.type != target_arrow_type:
+            values = values.cast(target_arrow_type)
+        strings = transforms.transform_strings("identity", None, values, effective_type, column.type_params)
+    except Exception as exc:  # noqa: BLE001 - any refusal is a failed placement validation
+        return f"object-prefix field {field!r} cannot be aligned for placement: {exc}"
+    if strings.null_count:
+        return f"object-prefix field {field!r} contains null placement key(s); rows would be skipped"
+    try:
+        unique = pc.unique(strings)
+        bad = [raw for raw in unique.to_pylist() if object_prefix.parse_value(raw, effective_type) is None]
+    except Exception as exc:  # noqa: BLE001 - fail closed on a validation error
+        return f"object-prefix field {field!r} placement keys could not be validated: {exc}"
+    if bad:
+        shown = ", ".join(repr(value) for value in bad[:3])
+        return f"object-prefix field {field!r} has unplaceable placement key(s) {shown}; rows would be skipped"
+    return None
+
+
 def _grouping_schema(target: pa.Schema, info) -> pa.Schema:
     """`target` with the object-prefix field made nullable, when the table
     has one and the column is NOT NULL; otherwise `target` itself.
@@ -2239,10 +2302,12 @@ class HoglakeSink:
 
         The recovery ledger credits only copies the sink can prove it
         published.  A native Hoglake table with no row-dropping transform
-        preserves every row; anything that can drop a row before commit
-        (an empty/poison batch, an object-prefix table's unplaceable
-        groups) is refused so the checkpoint fails closed instead of
-        crediting filtered or skipped deliveries.
+        preserves every row; an empty/poison batch is refused, and an
+        object-prefix table is accepted only after every placement key in
+        the batch is validated as placeable, because the normal write path
+        would otherwise skip unplaceable row groups and the checkpoint
+        must fail closed instead of crediting filtered or skipped
+        deliveries.
         """
         if batch.num_rows == 0:
             return "zero-row batch has no published copies to prove"
@@ -2260,9 +2325,7 @@ class HoglakeSink:
         info = self._live_info
         if info is None:
             return "table shape is not resolved; cannot prove row-preserving writes"
-        if getattr(info, "object_prefix_field", None):
-            return "object-prefix tables can drop unplaceable row groups"
-        return None
+        return _object_prefix_exactness_problem(batch, info)
 
     def reconcile_commit(self, scope: DestinationScope, attempt) -> str:
         """Look up a durable hoglake commit receipt for an outstanding flush.

@@ -242,6 +242,12 @@ def _recover_stale_committed_offsets(consumer: Consumer, cfg: Config, partitions
             n_no_watermark += 1
             continue
         low, high = watermarks[tp.partition]
+        if tp.offset > high and getattr(cfg, "recovery_state_path", None):
+            raise RuntimeError(
+                f"Committed offset on {tp.topic} [{tp.partition}] is above the broker high watermark "
+                f"(committed={tp.offset}, low={low}, high={high}); recovery ledger is enabled, "
+                "so checkpoint advancement stops until the offset is recovered from a verified source"
+            )
         if tp.offset >= low:
             n_in_retention += 1
             continue
@@ -380,10 +386,15 @@ def create(cfg: Config) -> Consumer:
 
     log.info("Assigned partitions: %s", my_partitions)
 
+    # The recovery ledger resolves every assigned partition to a validated
+    # position before the first fetch.  Leave librdkafka's automatic reset
+    # disabled in that mode so an out-of-range or missing offset stops the
+    # consumer instead of silently seeking to earliest/latest.
+    reset_policy = "error" if getattr(cfg, "recovery_state_path", None) else cfg.auto_offset_reset
     consumer_config = {
         **_base_kafka_config(cfg),
         "group.id": cfg.group_id,
-        "auto.offset.reset": cfg.auto_offset_reset,
+        "auto.offset.reset": reset_policy,
         "enable.auto.commit": False,
         "enable.auto.offset.store": False,
         "fetch.min.bytes": cfg.fetch_min_bytes,

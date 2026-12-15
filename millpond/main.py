@@ -1176,41 +1176,73 @@ def _update_lag_metrics(kafka, admin, tp_offsets, auto_offset_reset):
         metrics.consumer_lag.labels(partition=str(partition)).set(max(0, high - position))
 
 
-def _seed_recovery_checkpoints(recovery, kafka) -> None:
+def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> None:
     """Align Kafka offsets and fetch positions with the durable ledger.
 
     The ledger is authoritative for an existing scope: a partition with a
-    ledger checkpoint is committed and explicitly seeked to it (never
-    advanced without seeking). A partition with no ledger checkpoint is
-    refused if Kafka already has a committed offset for it, because that
-    offset may belong to another table incarnation sharing the group id;
-    a fresh partition with no committed offset is left to the consumer's
-    configured reset and is recorded from its first delivery. Every
-    exception propagates: a partial seed must stop startup rather than
-    silently continue from an unverified position.
+    ledger checkpoint is validated against the broker's [low, high]
+    watermarks, committed and explicitly seeked to it (never advanced
+    without seeking). A partition with no ledger checkpoint is refused if
+    Kafka already has a committed offset for it, because that offset may
+    belong to another table incarnation sharing the group id — including
+    before the first table bind, when the controller has no scope yet. A
+    fresh partition with neither is positioned explicitly at the broker's
+    low watermark under the earliest policy; starting from latest is
+    refused rather than silently skipping retained input. Every exception
+    propagates: a partial seed must stop startup rather than silently
+    continue from an unverified position.
     """
-    if recovery is None or recovery.token is None:
+    if recovery is None:
         return
     assigned = kafka.assignment()
     if not assigned:
         return
+    if cfg is None:
+        raise RuntimeError("recovery seed requires config to validate fetch positions")
+    if admin is None:
+        admin = consumer.make_admin_client(cfg)
+    watermarks = consumer.query_watermarks(admin, assigned)
     committed = kafka.committed(assigned, timeout=10)
     committed_by_key: dict[tuple[str, int], int] = {}
+    seen_committed: set[tuple[str, int]] = set()
     for tp in committed:
         if getattr(tp, "error", None) is not None:
             raise RuntimeError(f"recovery seed: committed() failed for {tp.topic} [{tp.partition}]: {tp.error}")
+        key = (tp.topic, tp.partition)
+        seen_committed.add(key)
         if tp.offset >= 0:
-            committed_by_key[(tp.topic, tp.partition)] = tp.offset
+            committed_by_key[key] = tp.offset
+    for tp in assigned:
+        if (tp.topic, tp.partition) not in seen_committed:
+            raise RuntimeError(
+                f"recovery seed: committed() returned no result for {tp.topic} [{tp.partition}]; "
+                "cannot verify its starting position"
+            )
     for tp in assigned:
         if recovery.checkpoint(tp.topic, tp.partition) is not None:
             recovery.advance_checkpoint(tp.topic, tp.partition)
     ledger_offsets = recovery.checkpoint_offsets()
     to_commit = []
     to_seek = []
+    fresh_seeks = 0
     for tp in assigned:
         key = (tp.topic, tp.partition)
+        watermark = watermarks.get(tp.partition)
+        if watermark is None:
+            raise RuntimeError(
+                f"recovery seed: no broker watermark for {tp.topic} [{tp.partition}]; "
+                "refusing to choose a fetch position without validating it"
+            )
+        low, high = watermark
+        if low < 0 or high < low:
+            raise RuntimeError(f"recovery seed: invalid broker range [{low}, {high}] for {tp.topic} [{tp.partition}]")
         ledger_offset = ledger_offsets.get(key)
         kafka_offset = committed_by_key.get(key, -1)
+        if kafka_offset >= 0 and (kafka_offset < low or kafka_offset > high):
+            raise RuntimeError(
+                f"recovery seed: Kafka committed offset {kafka_offset} on {tp.topic} [{tp.partition}] "
+                f"is outside the broker range [{low}, {high}]; refusing automatic out-of-range reset"
+            )
         if ledger_offset is None:
             if kafka_offset >= 0:
                 raise RuntimeError(
@@ -1218,7 +1250,20 @@ def _seed_recovery_checkpoints(recovery, kafka) -> None:
                     f"{tp.topic} [{tp.partition}] but the ledger has no checkpoint for this "
                     "destination scope; refusing to seed a new destination from another incarnation's group"
                 )
+            if cfg.auto_offset_reset != "earliest":
+                raise RuntimeError(
+                    f"recovery seed: no ledger checkpoint and no committed offset for {tp.topic} "
+                    f"[{tp.partition}]; auto.offset.reset={cfg.auto_offset_reset!r} would start from "
+                    "the latest offset and skip retained input, refusing to start from latest"
+                )
+            to_seek.append(TopicPartition(tp.topic, tp.partition, low))
+            fresh_seeks += 1
             continue
+        if ledger_offset < low or ledger_offset > high:
+            raise RuntimeError(
+                f"recovery seed: ledger checkpoint {ledger_offset} on {tp.topic} [{tp.partition}] "
+                f"is outside the broker range [{low}, {high}]; refusing to seek to an unverified position"
+            )
         if kafka_offset > ledger_offset:
             raise RuntimeError(
                 f"Kafka committed offset {kafka_offset} on {tp.topic} [{tp.partition}] is ahead of the "
@@ -1234,10 +1279,14 @@ def _seed_recovery_checkpoints(recovery, kafka) -> None:
     if to_seek:
         seek = getattr(kafka, "seek", None)
         if seek is None:
-            raise RuntimeError("recovery seed: consumer cannot seek to the durable ledger checkpoint")
+            raise RuntimeError("recovery seed: consumer cannot seek to a validated starting position")
         for tp in to_seek:
             seek(tp)
-        log.info("Recovery ledger: seeked %d partition(s) to durable checkpoints", len(to_seek))
+        log.info(
+            "Recovery ledger: seeked %d partition(s) to validated positions (%d fresh at broker low)",
+            len(to_seek),
+            fresh_seeks,
+        )
 
 
 def main():
@@ -1314,7 +1363,7 @@ def main():
         lag_admin = consumer.make_admin_client(cfg)
         log.info("Kafka consumer created, partitions assigned")
         if recovery is not None:
-            _seed_recovery_checkpoints(recovery, kafka)
+            _seed_recovery_checkpoints(recovery, kafka, cfg, lag_admin)
         backpressure.init(cfg.consume_batch_size)
 
         # Include-values source: what the filter reads each batch. In

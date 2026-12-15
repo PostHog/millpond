@@ -706,11 +706,21 @@ class TestSeedRecoveryCheckpoints:
                 )
         return ctrl
 
+    def _seed(self, ctrl, kafka, *, watermarks=None, reset="earliest"):
+        cfg = MagicMock()
+        cfg.auto_offset_reset = reset
+        admin = MagicMock()
+        if watermarks is None:
+            watermarks = {tp.partition: (0, 100) for tp in kafka.assignment()}
+        with patch("millpond.main.consumer.query_watermarks", return_value=watermarks) as query:
+            _seed_recovery_checkpoints(ctrl, kafka, cfg, admin)
+            query.assert_called_once_with(admin, kafka.assignment())
+
     def test_advances_and_seeks_to_ledger_checkpoint(self, tmp_path):
         ctrl = self._controller_with_checkpoint(tmp_path, 11)
         assigned = [TopicPartition("events", 0)]
         kafka = _FakeKafka(assigned, [TopicPartition("events", 0, 10)])
-        _seed_recovery_checkpoints(ctrl, kafka)
+        self._seed(ctrl, kafka)
         assert len(kafka.commits) == 1
         committed = kafka.commits[0][0]
         assert [(tp.topic, tp.partition, tp.offset) for tp in committed] == [("events", 0, 11)]
@@ -721,7 +731,7 @@ class TestSeedRecoveryCheckpoints:
         ctrl = self._controller_with_checkpoint(tmp_path, 11)
         assigned = [TopicPartition("events", 0)]
         kafka = _FakeKafka(assigned, [TopicPartition("events", 0, 11)])
-        _seed_recovery_checkpoints(ctrl, kafka)
+        self._seed(ctrl, kafka)
         assert kafka.commits == []
         assert [(tp.topic, tp.partition, tp.offset) for tp in kafka.seeks] == [("events", 0, 11)]
         ctrl.close()
@@ -731,18 +741,78 @@ class TestSeedRecoveryCheckpoints:
         assigned = [TopicPartition("events", 0)]
         kafka = _FakeKafka(assigned, [TopicPartition("events", 0, 10)])
         with pytest.raises(RuntimeError, match="another incarnation's group"):
-            _seed_recovery_checkpoints(ctrl, kafka)
+            self._seed(ctrl, kafka)
         assert kafka.commits == []
         assert kafka.seeks == []
         ctrl.close()
 
-    def test_fresh_partition_without_kafka_commit_is_allowed(self, tmp_path):
+    def test_refuses_existing_kafka_offset_before_table_bind(self, tmp_path):
+        ctrl = RecoveryController.open(tmp_path / "state.db", _FakeSink(None), "w1", reconcile_wait_s=0)
+        assert ctrl.token is None
+        assigned = [TopicPartition("events", 0)]
+        kafka = _FakeKafka(assigned, [TopicPartition("events", 0, 10)])
+        with pytest.raises(RuntimeError, match="another incarnation's group"):
+            self._seed(ctrl, kafka)
+        assert kafka.commits == []
+        assert kafka.seeks == []
+        ctrl.close()
+
+    def test_fresh_partition_without_kafka_commit_seeks_low(self, tmp_path):
         ctrl = self._controller_with_checkpoint(tmp_path, None)
         assigned = [TopicPartition("events", 0)]
         kafka = _FakeKafka(assigned, [TopicPartition("events", 0, -1001)])
-        _seed_recovery_checkpoints(ctrl, kafka)
+        self._seed(ctrl, kafka, watermarks={0: (7, 100)})
+        assert kafka.commits == []
+        assert [(tp.topic, tp.partition, tp.offset) for tp in kafka.seeks] == [("events", 0, 7)]
+        ctrl.close()
+
+    def test_fresh_partition_before_table_bind_seeks_low(self, tmp_path):
+        ctrl = RecoveryController.open(tmp_path / "state.db", _FakeSink(None), "w1", reconcile_wait_s=0)
+        assigned = [TopicPartition("events", 0)]
+        kafka = _FakeKafka(assigned, [TopicPartition("events", 0, -1001)])
+        self._seed(ctrl, kafka, watermarks={0: (3, 100)})
+        assert kafka.commits == []
+        assert [(tp.topic, tp.partition, tp.offset) for tp in kafka.seeks] == [("events", 0, 3)]
+        ctrl.close()
+
+    def test_refuses_latest_for_fresh_partition(self, tmp_path):
+        ctrl = self._controller_with_checkpoint(tmp_path, None)
+        assigned = [TopicPartition("events", 0)]
+        kafka = _FakeKafka(assigned, [TopicPartition("events", 0, -1001)])
+        with pytest.raises(RuntimeError, match="start from latest"):
+            self._seed(ctrl, kafka, reset="latest")
         assert kafka.commits == []
         assert kafka.seeks == []
+        ctrl.close()
+
+    def test_refuses_ledger_checkpoint_outside_broker_range(self, tmp_path):
+        ctrl = self._controller_with_checkpoint(tmp_path, 11)
+        assigned = [TopicPartition("events", 0)]
+        kafka = _FakeKafka(assigned, [TopicPartition("events", 0, -1001)])
+        with pytest.raises(RuntimeError, match="outside the broker range"):
+            self._seed(ctrl, kafka, watermarks={0: (20, 100)})
+        assert kafka.seeks == []
+        with pytest.raises(RuntimeError, match="outside the broker range"):
+            self._seed(ctrl, kafka, watermarks={0: (0, 5)})
+        assert kafka.seeks == []
+        ctrl.close()
+
+    def test_refuses_kafka_committed_offset_outside_broker_range(self, tmp_path):
+        ctrl = self._controller_with_checkpoint(tmp_path, 11)
+        assigned = [TopicPartition("events", 0)]
+        kafka = _FakeKafka(assigned, [TopicPartition("events", 0, 150)])
+        with pytest.raises(RuntimeError, match="outside the broker range"):
+            self._seed(ctrl, kafka, watermarks={0: (0, 100)})
+        assert kafka.seeks == []
+        assert kafka.commits == []
+        ctrl.close()
+
+    def test_refuses_missing_broker_watermark(self, tmp_path):
+        ctrl = self._controller_with_checkpoint(tmp_path, 11)
+        assigned = [TopicPartition("events", 0)]
+        kafka = _FakeKafka(assigned, [TopicPartition("events", 0, 10)])
+        with pytest.raises(RuntimeError, match="no broker watermark"):
+            self._seed(ctrl, kafka, watermarks={})
         ctrl.close()
 
     def test_refuses_kafka_offset_ahead_of_ledger(self, tmp_path):
@@ -750,7 +820,7 @@ class TestSeedRecoveryCheckpoints:
         assigned = [TopicPartition("events", 0)]
         kafka = _FakeKafka(assigned, [TopicPartition("events", 0, 12)])
         with pytest.raises(RuntimeError, match="ahead of the recovery ledger checkpoint"):
-            _seed_recovery_checkpoints(ctrl, kafka)
+            self._seed(ctrl, kafka)
         ctrl.close()
 
     def test_seed_exceptions_propagate(self, tmp_path):
@@ -758,7 +828,7 @@ class TestSeedRecoveryCheckpoints:
         assigned = [TopicPartition("events", 0)]
         kafka = _FakeKafka(assigned, [TopicPartition("events", 0, 10)], seek_error=RuntimeError("seek failed"))
         with pytest.raises(RuntimeError, match="seek failed"):
-            _seed_recovery_checkpoints(ctrl, kafka)
+            self._seed(ctrl, kafka)
         ctrl.close()
 
     def test_committed_query_error_propagates(self, tmp_path):
@@ -771,7 +841,7 @@ class TestSeedRecoveryCheckpoints:
         tp.error = RuntimeError("broker unavailable")
         kafka = _FakeKafka(assigned, [tp])
         with pytest.raises(RuntimeError, match="committed\\(\\) failed"):
-            _seed_recovery_checkpoints(ctrl, kafka)
+            self._seed(ctrl, kafka)
         ctrl.close()
 
 
@@ -786,6 +856,20 @@ class TestRetentionGuard:
         with (
             patch("millpond.consumer.query_watermarks", return_value={0: (100, 200)}),
             pytest.raises(RuntimeError, match="checkpoint advancement stops"),
+        ):
+            _recover_stale_committed_offsets(consumer, cfg, [0])
+        consumer.commit.assert_not_called()
+
+    def test_committed_above_high_stops_when_recovery_ledger_is_enabled(self):
+        cfg = MagicMock()
+        cfg.recovery_state_path = "/var/lib/millpond/recovery.db"
+        cfg.topic = "events"
+        cfg.auto_offset_reset = "earliest"
+        consumer = MagicMock()
+        consumer.committed.return_value = [TopicPartition("events", 0, 250)]
+        with (
+            patch("millpond.consumer.query_watermarks", return_value={0: (100, 200)}),
+            pytest.raises(RuntimeError, match="above the broker high watermark"),
         ):
             _recover_stale_committed_offsets(consumer, cfg, [0])
         consumer.commit.assert_not_called()
@@ -840,12 +924,34 @@ class TestHoglakeCommitReconciliation:
         assert sink.reconcile_commit(scope, attempt) == "unknown"
 
     def test_row_exactness_problem_rejects_dropping_transforms(self):
+        from types import SimpleNamespace
+
+        from pyhoglake import Column
+
         sink = self._sink()
         assert sink.row_exactness_problem(pa.table({"a": [1]})) is None
         assert "zero-row" in sink.row_exactness_problem(pa.table({"a": pa.array([], type=pa.int64())}))
         assert "unwritable" in sink.row_exactness_problem(pa.table({"bad name": [1]}))
-        sink._live_info.object_prefix_field = "team_id"
-        assert "object-prefix" in sink.row_exactness_problem(pa.table({"team_id": [1]}))
+        sink._live_info = SimpleNamespace(
+            object_prefix_field="team_id",
+            columns=(Column(name="team_id", type="long", field_id=1, ordinal=0),),
+        )
+        assert sink.row_exactness_problem(pa.table({"team_id": [1, 2]})) is None
+        assert "null placement" in sink.row_exactness_problem(pa.table({"team_id": [1, None]}))
+        assert "unplaceable" in sink.row_exactness_problem(pa.table({"team_id": [-1]}))
+        assert "missing from the batch" in sink.row_exactness_problem(pa.table({"other": [1]}))
+        assert "unsupported batch type" in sink.row_exactness_problem(
+            pa.table({"team_id": pa.array([1], type=pa.time32("s"))})
+        )
+        assert "cannot be aligned" in sink.row_exactness_problem(pa.table({"team_id": ["bad"]}))
+        # A batch int64 against a live int32 is promoted before placement;
+        # values that fit the widened range are placeable, negatives are not.
+        sink._live_info = SimpleNamespace(
+            object_prefix_field="team_id",
+            columns=(Column(name="team_id", type="int", field_id=1, ordinal=0),),
+        )
+        assert sink.row_exactness_problem(pa.table({"team_id": pa.array([2**31], type=pa.int64())})) is None
+        assert "unplaceable" in sink.row_exactness_problem(pa.table({"team_id": pa.array([-1], type=pa.int64())}))
 
     def test_commit_key_matches_the_existing_flush_key(self):
         sink = self._sink()

@@ -2727,6 +2727,73 @@ class TestObjectPrefixNotNullLive:
 class TestRecoveryLedgerLive:
     """The writer-recovery seam against the real hoglake commit receipt API."""
 
+    def test_object_prefix_placement_is_validated_before_recovery_flush(self, hog_stack, client, tmp_path):
+        from unittest.mock import MagicMock
+
+        from millpond.main import _flush
+        from millpond.recovery import RecoveryController, UnsupportedRecoveryTransformError
+
+        cfg = _variant_cfg(hoglake_deferred_stats=True)
+        sink = HoglakeSink(cfg)
+        good = _whale_rows(4, team=5, month="2026-09")
+        bad = _whale_rows_unplaceable(8, team=5, month="2026-09", start=10)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        kafka = MagicMock()
+        try:
+            _precreate_variant_table(client, cfg, object_prefix=True)
+            scope = sink.prepare_scope(good.schema)
+            assert scope.generation == _table(client, cfg).info().table_uuid
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            assert sink.row_exactness_problem(good) is None
+            problem = sink.row_exactness_problem(bad)
+            assert problem is not None and "object-prefix" in problem
+            # An unplaceable placement key fails closed before the recovery
+            # flush records deliveries, starts an attempt or writes a row.
+            with pytest.raises(UnsupportedRecoveryTransformError, match="object-prefix"):
+                _flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    bad,
+                    bad.nbytes,
+                    len(bad),
+                    {(topic, 0): (20, 27)},
+                    1.0,
+                    "size",
+                    recovery=ctrl,
+                    pending_deliveries=[(topic, 0, offset) for offset in range(20, 28)],
+                )
+            assert ctrl.ledger.pending_flushes(scope) == []
+            assert _record_count(client, cfg) == 0
+            kafka.commit.assert_not_called()
+            # Every placement key is placeable: the same sink/recovery path
+            # publishes, resolves the receipt and advances the checkpoint.
+            offsets = {(topic, 0): (10, 13)}
+            _flush(
+                sink,
+                cfg,
+                kafka,
+                good,
+                good.nbytes,
+                len(good),
+                offsets,
+                1.0,
+                "size",
+                recovery=ctrl,
+                pending_deliveries=[(topic, 0, offset) for offset in (10, 11, 12, 13)],
+            )
+            assert sink.last_write_was_replay() is False
+            assert ctrl.checkpoint(topic, 0).committed_offset == 14
+            assert _record_count(client, cfg) == 4
+            files = _table(client, cfg).files()
+            assert files and all(f.path.startswith(f"{_prefix_root(cfg)}{_PREFIX_FIELD}=5/") for f in files)
+            committed = kafka.commit.call_args.kwargs["offsets"]
+            assert [(tp.topic, tp.partition, tp.offset) for tp in committed] == [(topic, 0, 14)]
+            ctrl.close()
+        finally:
+            sink.close()
+
     def test_receipt_lookup_and_checkpoint_round_trip(self, hog_stack, client, tmp_path):
         from millpond.recovery import PublishedCopy, RecoveryController
 
