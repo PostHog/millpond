@@ -527,6 +527,12 @@ class RecoveryLedger:
                     ON flushes(scope_key, state);
                 CREATE INDEX IF NOT EXISTS flushes_scope_key
                     ON flushes(scope_key, flush_key);
+                CREATE TABLE IF NOT EXISTS flush_publications (
+                    scope_key TEXT NOT NULL,
+                    flush_id TEXT NOT NULL,
+                    copies_json TEXT NOT NULL,
+                    PRIMARY KEY (scope_key, flush_id)
+                );
                 CREATE TABLE IF NOT EXISTS committed_intervals (
                     scope_key TEXT NOT NULL,
                     topic TEXT NOT NULL,
@@ -803,6 +809,48 @@ class RecoveryLedger:
                 return copy, str(outcome)
         return None
 
+    def _require_planned_copies_finalizable(
+        self,
+        conn: sqlite3.Connection,
+        scope_key: str,
+        planned: tuple[PublishedCopy, ...],
+    ) -> None:
+        conflicting = self._conflicting_planned_copy(conn, scope_key, planned)
+        if conflicting is None:
+            return
+        copy, outcome = conflicting
+        if outcome == "excluded":
+            raise OutcomeConflictError(
+                f"planned copy {copy!r} is covered by a verified exclusion; refusing to submit it"
+            )
+        raise OutcomeConflictError(
+            f"planned copy {copy!r} already has conflicting outcome {outcome!r}; refusing to submit it"
+        )
+
+    def _copy_in_submitted_plan(
+        self,
+        conn: sqlite3.Connection,
+        scope_key: str,
+        topic: str,
+        partition: int,
+        offset: int,
+        copy_id: str,
+    ) -> bool:
+        rows = conn.execute(
+            "SELECT planned_copies_json FROM flushes WHERE scope_key = ? AND state = ?",
+            (scope_key, STATE_UNCERTAIN),
+        ).fetchall()
+        for (planned_json,) in rows:
+            for copy in _normalize_published_copies(json.loads(planned_json or "[]")):
+                if (
+                    copy.topic == topic
+                    and copy.partition == partition
+                    and copy.offset == offset
+                    and copy.copy_id == copy_id
+                ):
+                    return True
+        return False
+
     def begin_flush(
         self,
         token: OwnershipToken,
@@ -820,16 +868,7 @@ class RecoveryLedger:
         now = self._now()
         with self._tx() as conn:
             self._require_owner(conn, token)
-            conflicting = self._conflicting_planned_copy(conn, token.scope.key, planned)
-            if conflicting is not None:
-                copy, outcome = conflicting
-                if outcome == "excluded":
-                    raise OutcomeConflictError(
-                        f"planned copy {copy!r} is covered by a verified exclusion; refusing to submit it"
-                    )
-                raise OutcomeConflictError(
-                    f"planned copy {copy!r} already has conflicting outcome {outcome!r}; refusing to submit it"
-                )
+            self._require_planned_copies_finalizable(conn, token.scope.key, planned)
             existing = conn.execute(
                 """
                 SELECT flush_id, ranges_json, commit_key, state, generation,
@@ -1231,6 +1270,14 @@ class RecoveryLedger:
                 "UPDATE flushes SET state = 'committed', resolved_at = ? WHERE flush_id = ?",
                 (now, attempt.flush_id),
             )
+            conn.execute(
+                """
+                INSERT INTO flush_publications (scope_key, flush_id, copies_json)
+                VALUES (?, ?, ?)
+                ON CONFLICT(scope_key, flush_id) DO UPDATE SET copies_json = excluded.copies_json
+                """,
+                (token.scope.key, attempt.flush_id, json.dumps([c.to_wire() for c in published])),
+            )
             # Committed intervals cover only positions with a proven
             # published copy, never an unproven hole inside the flush's
             # planned range.
@@ -1293,6 +1340,49 @@ class RecoveryLedger:
                     start = end = offset
                 self._merge_deterministic_range(conn, token.scope.key, topic, partition, start, end)
 
+    def record_published_copies(
+        self,
+        token: OwnershipToken,
+        attempt: FlushAttempt,
+        published_copies: Iterable[PublishedCopy | Sequence[Any]],
+    ) -> None:
+        published = _normalize_published_copies(published_copies)
+        with self._tx() as conn:
+            self._require_owner(conn, token)
+            row = conn.execute(
+                "SELECT state, planned_copies_json FROM flushes WHERE flush_id = ? AND scope_key = ?",
+                (attempt.flush_id, token.scope.key),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"unknown flush attempt {attempt.flush_id}")
+            if row[0] in {"committed", "aborted"}:
+                raise ValueError(f"flush attempt {attempt.flush_id} is already {row[0]}")
+            planned = _normalize_published_copies(json.loads(row[1] or "[]"))
+            plan_ids = {(c.topic, c.partition, c.offset, c.copy_id) for c in planned}
+            for copy in published:
+                if (copy.topic, copy.partition, copy.offset, copy.copy_id) not in plan_ids:
+                    raise UnsupportedRecoveryTransformError(
+                        f"published copy {copy!r} is not in the durable publication plan for flush "
+                        f"{attempt.flush_id}; refusing to record it"
+                    )
+            conn.execute(
+                """
+                INSERT INTO flush_publications (scope_key, flush_id, copies_json)
+                VALUES (?, ?, ?)
+                ON CONFLICT(scope_key, flush_id) DO UPDATE SET copies_json = excluded.copies_json
+                """,
+                (token.scope.key, attempt.flush_id, json.dumps([c.to_wire() for c in published])),
+            )
+
+    def published_copies(self, scope_key: str, flush_id: str) -> tuple[PublishedCopy, ...] | None:
+        row = self._conn.execute(
+            "SELECT copies_json FROM flush_publications WHERE scope_key = ? AND flush_id = ?",
+            (scope_key, flush_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return _normalize_published_copies(json.loads(row[0] or "[]"))
+
     def mark_submitted(self, token: OwnershipToken, attempt: FlushAttempt) -> None:
         """Record that the catalog commit call is about to be issued.
 
@@ -1304,7 +1394,7 @@ class RecoveryLedger:
         with self._tx() as conn:
             self._require_owner(conn, token)
             row = conn.execute(
-                "SELECT state, ranges_json FROM flushes WHERE flush_id = ? AND scope_key = ?",
+                "SELECT state, ranges_json, planned_copies_json FROM flushes WHERE flush_id = ? AND scope_key = ?",
                 (attempt.flush_id, token.scope.key),
             ).fetchone()
             if row is None:
@@ -1314,6 +1404,8 @@ class RecoveryLedger:
                 return
             if state != STATE_PREPARING:
                 raise ValueError(f"flush attempt {attempt.flush_id} is already {state}")
+            planned = _normalize_published_copies(json.loads(row[2] or "[]"))
+            self._require_planned_copies_finalizable(conn, token.scope.key, planned)
             ranges = tuple(OffsetRange.from_wire(x) for x in json.loads(row[1]))
             for competing_state in (STATE_PREPARING, STATE_UNCERTAIN, "unproven"):
                 overlap = self._state_overlap(
@@ -2080,6 +2172,11 @@ class RecoveryLedger:
             )
         with self._tx() as conn:
             self._require_owner(conn, token)
+            if self._copy_in_submitted_plan(conn, token.scope.key, topic, partition, offset, copy_id):
+                raise OutcomeConflictError(
+                    f"copy {copy_id!r} at {topic}:{partition}:{offset} belongs to a submitted flush plan; "
+                    "refusing to record an exclusion"
+                )
             self._upsert_outcome(
                 conn,
                 token,
@@ -2369,21 +2466,27 @@ class RecoveryLedger:
             )
 
     def _prune_resolved_flushes(self, conn: sqlite3.Connection, scope_key: str) -> None:
+        rows = conn.execute(
+            "SELECT flush_id, ranges_json FROM flushes WHERE scope_key = ? AND state NOT IN (?, ?, ?)",
+            (scope_key, STATE_PREPARING, STATE_UNCERTAIN, "unproven"),
+        ).fetchall()
+        if not rows:
+            return
         checkpoint_rows = conn.execute(
             "SELECT topic, partition_id, committed_offset FROM checkpoints WHERE scope_key = ?",
             (scope_key,),
         ).fetchall()
         checkpoints = {(str(row[0]), int(row[1])): int(row[2]) for row in checkpoint_rows}
-        rows = conn.execute(
-            "SELECT flush_id, ranges_json FROM flushes WHERE scope_key = ? AND state NOT IN (?, ?, ?)",
-            (scope_key, STATE_PREPARING, STATE_UNCERTAIN, "unproven"),
-        ).fetchall()
         for flush_id, ranges_json in rows:
             ranges = [OffsetRange.from_wire(x) for x in json.loads(ranges_json)]
             if all(
                 (r.topic, r.partition) in checkpoints and checkpoints[(r.topic, r.partition)] > r.last for r in ranges
             ):
                 conn.execute("DELETE FROM flushes WHERE flush_id = ?", (flush_id,))
+                conn.execute(
+                    "DELETE FROM flush_publications WHERE scope_key = ? AND flush_id = ?",
+                    (scope_key, flush_id),
+                )
 
     def _advance_partition_checkpoint(
         self,
@@ -2777,7 +2880,12 @@ class RecoveryController:
                             f"pending flush {attempt.flush_id} has a commit key that is not bound to its "
                             "recovery publication plan; refusing to credit a reused receipt"
                         )
-                    self.ledger.mark_committed(self.token, attempt, published_copies=attempt.planned_copies)
+                    persisted = self.ledger.published_copies(self.scope.key, attempt.flush_id)
+                    self.ledger.mark_committed(
+                        self.token,
+                        attempt,
+                        published_copies=persisted if persisted is not None else attempt.planned_copies,
+                    )
                     self.ledger.advance_checkpoints(
                         self.token,
                         sorted({(r.topic, r.partition) for r in attempt.ranges}),
@@ -2811,6 +2919,15 @@ class RecoveryController:
             planned_copies=planned_copies,
             exact=exact,
         )
+
+    def record_published_copies(
+        self,
+        attempt: FlushAttempt,
+        published_copies: Iterable[PublishedCopy | Sequence[Any]],
+    ) -> None:
+        if self.token is None:
+            raise RuntimeError("recovery controller is not bound to a destination scope")
+        self.ledger.record_published_copies(self.token, attempt, published_copies)
 
     def commit_flush(
         self,
