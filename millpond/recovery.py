@@ -110,6 +110,10 @@ class InvalidExclusionError(ValueError):
     """An exclusion did not verify against its sealed selection/cutoff."""
 
 
+class UnsupportedRecoveryTransformError(RuntimeError):
+    """A transformation can drop or change rows without per-copy proof."""
+
+
 @dataclass(frozen=True)
 class DestinationScope:
     """Destination identity every recovery record is scoped to."""
@@ -159,6 +163,24 @@ class OffsetRange:
 
 
 @dataclass(frozen=True)
+class PublishedCopy:
+    """One stable copy identity proven published at a source offset."""
+
+    topic: str
+    partition: int
+    offset: int
+    copy_id: str
+
+    def to_wire(self) -> list[Any]:
+        return [self.topic, self.partition, self.offset, self.copy_id]
+
+    @classmethod
+    def from_wire(cls, value: Sequence[Any]) -> PublishedCopy:
+        topic, partition, offset, copy_id = value
+        return cls(str(topic), int(partition), int(offset), str(copy_id))
+
+
+@dataclass(frozen=True)
 class FlushAttempt:
     scope: DestinationScope
     flush_id: str
@@ -166,6 +188,8 @@ class FlushAttempt:
     commit_key: str | None
     state: str
     generation: int
+    planned_copies: tuple[PublishedCopy, ...] = ()
+    exact: bool = False
 
 
 @dataclass(frozen=True)
@@ -258,6 +282,20 @@ def _flush_key(scope_key: str, ranges: tuple[OffsetRange, ...]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _normalize_published_copies(
+    copies: Iterable[PublishedCopy | Sequence[Any]] | None,
+) -> tuple[PublishedCopy, ...]:
+    if copies is None:
+        return ()
+    out: list[PublishedCopy] = []
+    for item in copies:
+        if isinstance(item, PublishedCopy):
+            out.append(item)
+        else:
+            out.append(PublishedCopy.from_wire(item))
+    return tuple(sorted(out, key=lambda c: (c.topic, c.partition, c.offset, c.copy_id)))
+
+
 class RecoveryLedger:
     """Durable SQLite ledger for ownership, flush attempts, outcomes and checkpoints."""
 
@@ -290,6 +328,8 @@ class RecoveryLedger:
                     generation INTEGER NOT NULL,
                     owner_id TEXT NOT NULL,
                     ranges_json TEXT NOT NULL,
+                    planned_copies_json TEXT NOT NULL DEFAULT '[]',
+                    exact INTEGER NOT NULL DEFAULT 0,
                     commit_key TEXT,
                     state TEXT NOT NULL,
                     created_at REAL NOT NULL,
@@ -402,7 +442,8 @@ class RecoveryLedger:
     def pending_flushes(self, scope: DestinationScope) -> list[FlushAttempt]:
         rows = self._conn.execute(
             """
-            SELECT flush_id, ranges_json, commit_key, state, generation
+            SELECT flush_id, ranges_json, commit_key, state, generation,
+                   planned_copies_json, exact
             FROM flushes
             WHERE scope_key = ? AND state = 'pending'
             ORDER BY created_at, flush_id
@@ -412,8 +453,9 @@ class RecoveryLedger:
         return [self._attempt_from_row(scope, row) for row in rows]
 
     def _attempt_from_row(self, scope: DestinationScope, row: tuple[Any, ...]) -> FlushAttempt:
-        flush_id, ranges_json, commit_key, state, generation = row
+        flush_id, ranges_json, commit_key, state, generation, planned_json, exact = row
         ranges = tuple(OffsetRange.from_wire(r) for r in json.loads(ranges_json))
+        planned = tuple(PublishedCopy.from_wire(c) for c in json.loads(planned_json or "[]"))
         return FlushAttempt(
             scope=scope,
             flush_id=flush_id,
@@ -421,6 +463,8 @@ class RecoveryLedger:
             commit_key=commit_key,
             state=state,
             generation=int(generation),
+            planned_copies=planned,
+            exact=bool(exact),
         )
 
     def _committed_overlap(
@@ -449,17 +493,21 @@ class RecoveryLedger:
         ranges: Iterable[OffsetRange | Sequence[Any]],
         *,
         commit_key: str | None = None,
+        planned_copies: Iterable[PublishedCopy | Sequence[Any]] | None = None,
+        exact: bool = False,
     ) -> FlushAttempt:
         normalized = _normalize_ranges(ranges)
         if not normalized:
             raise ValueError("a flush requires at least one offset range")
+        planned = _normalize_published_copies(planned_copies)
         flush_key = _flush_key(token.scope.key, normalized)
         now = self._now()
         with self._tx() as conn:
             self._require_owner(conn, token)
             existing = conn.execute(
                 """
-                SELECT flush_id, ranges_json, commit_key, state, generation
+                SELECT flush_id, ranges_json, commit_key, state, generation,
+                       planned_copies_json, exact
                 FROM flushes
                 WHERE scope_key = ? AND flush_key = ?
                 ORDER BY created_at DESC, flush_id DESC
@@ -475,16 +523,28 @@ class RecoveryLedger:
                     raise AlreadyCommittedError(
                         f"flush range {normalized!r} is already committed for scope {token.scope.key}"
                     )
+                if state == "unproven":
+                    raise UnsupportedRecoveryTransformError(
+                        f"flush range {normalized!r} was previously blocked as unproven"
+                    )
                 # An aborted attempt can be retried under the current owner.
                 flush_id = existing[0]
                 conn.execute(
                     """
                     UPDATE flushes
                     SET generation = ?, owner_id = ?, commit_key = ?, state = 'pending',
-                        created_at = ?, resolved_at = NULL
+                        planned_copies_json = ?, exact = ?, created_at = ?, resolved_at = NULL
                     WHERE flush_id = ?
                     """,
-                    (token.generation, token.owner_id, commit_key, now, flush_id),
+                    (
+                        token.generation,
+                        token.owner_id,
+                        commit_key,
+                        json.dumps([c.to_wire() for c in planned]),
+                        int(exact),
+                        now,
+                        flush_id,
+                    ),
                 )
                 return FlushAttempt(
                     scope=token.scope,
@@ -493,6 +553,8 @@ class RecoveryLedger:
                     commit_key=commit_key,
                     state="pending",
                     generation=token.generation,
+                    planned_copies=planned,
+                    exact=exact,
                 )
             if self._committed_overlap(conn, token.scope.key, normalized):
                 raise OverlappingCommittedRangeError(
@@ -503,8 +565,8 @@ class RecoveryLedger:
                 """
                 INSERT INTO flushes
                     (flush_id, scope_key, flush_key, generation, owner_id, ranges_json,
-                     commit_key, state, created_at, resolved_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)
+                     planned_copies_json, exact, commit_key, state, created_at, resolved_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)
                 """,
                 (
                     flush_id,
@@ -513,6 +575,8 @@ class RecoveryLedger:
                     token.generation,
                     token.owner_id,
                     json.dumps([r.to_wire() for r in normalized]),
+                    json.dumps([c.to_wire() for c in planned]),
+                    int(exact),
                     commit_key,
                     now,
                 ),
@@ -524,7 +588,52 @@ class RecoveryLedger:
                 commit_key=commit_key,
                 state="pending",
                 generation=token.generation,
+                planned_copies=planned,
+                exact=exact,
             )
+
+    def _merge_committed_interval(
+        self,
+        conn: sqlite3.Connection,
+        scope_key: str,
+        r: OffsetRange,
+        flush_id: str,
+    ) -> None:
+        rows = conn.execute(
+            """
+            SELECT first_offset, last_offset FROM committed_intervals
+            WHERE scope_key = ? AND topic = ? AND partition_id = ?
+              AND first_offset <= ? AND last_offset >= ?
+            """,
+            (scope_key, r.topic, r.partition, r.last + 1, r.first - 1),
+        ).fetchall()
+        first, last = r.first, r.last
+        for old_first, old_last in rows:
+            first = min(first, int(old_first))
+            last = max(last, int(old_last))
+        if rows:
+            conn.execute(
+                """
+                DELETE FROM committed_intervals
+                WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                  AND first_offset >= ? AND last_offset <= ?
+                """,
+                (scope_key, r.topic, r.partition, first, last),
+            )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO committed_intervals
+                (scope_key, topic, partition_id, first_offset, last_offset, flush_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (scope_key, r.topic, r.partition, first, last, flush_id),
+        )
+
+    def _published_copy_in_ranges(self, attempt: FlushAttempt, copy: PublishedCopy) -> bool:
+        return any(
+            r.topic == copy.topic and r.partition == copy.partition and r.first <= copy.offset <= r.last
+            for r in attempt.ranges
+        )
 
     def _deliveries_in_ranges(
         self,
@@ -547,7 +656,122 @@ class RecoveryLedger:
             found.extend(rows)
         return found
 
-    def mark_committed(self, token: OwnershipToken, attempt: FlushAttempt) -> None:
+    def _has_non_commit_outcome(
+        self,
+        conn: sqlite3.Connection,
+        scope_key: str,
+        topic: str,
+        partition: int,
+        offset: int,
+        copy_id: str,
+    ) -> bool:
+        rows = conn.execute(
+            """
+            SELECT outcome, reason FROM outcomes
+            WHERE scope_key = ? AND topic = ? AND partition_id = ?
+              AND offset_value = ? AND copy_id IN (?, '')
+            """,
+            (scope_key, topic, partition, offset, copy_id),
+        ).fetchall()
+        for outcome, reason in rows:
+            if outcome in {"excluded", "outside_selection"}:
+                return True
+            if outcome in {"already_handled", "rejected"} and reason:
+                return True
+        return False
+
+    def mark_committed(
+        self,
+        token: OwnershipToken,
+        attempt: FlushAttempt,
+        *,
+        published_copies: Iterable[PublishedCopy | Sequence[Any]] | None = None,
+    ) -> None:
+        """Mark an attempt committed and credit ONLY the proven published copies.
+
+        A range does not imply its deliveries were published: filters,
+        malformed values and unplaceable groups can drop rows before the
+        sink sees them.  ``published_copies`` must name the exact
+        ``(topic, partition, offset, copy_id)`` tuples the caller can prove
+        the sink published.  Every expected copy in the attempt ranges must
+        be either in ``published_copies`` or already carry a non-commit
+        outcome (excluded, outside selection, already handled, rejected);
+        anything unaccounted fails closed and credits nothing.
+        """
+        now = self._now()
+        published = _normalize_published_copies(published_copies)
+        with self._tx() as conn:
+            self._require_owner(conn, token)
+            row = conn.execute(
+                "SELECT state, exact FROM flushes WHERE flush_id = ? AND scope_key = ?",
+                (attempt.flush_id, token.scope.key),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"unknown flush attempt {attempt.flush_id}")
+            state, exact = row[0], bool(row[1])
+            if state == "aborted":
+                raise ValueError(f"flush attempt {attempt.flush_id} was aborted")
+            if state == "unproven":
+                raise UnsupportedRecoveryTransformError(f"flush attempt {attempt.flush_id} was blocked as unproven")
+            if not exact:
+                raise UnsupportedRecoveryTransformError(
+                    f"flush attempt {attempt.flush_id} was not recorded as an exact row-preserving flush"
+                )
+            if state == "committed":
+                return
+            published_ids = {(c.topic, c.partition, c.offset, c.copy_id) for c in published}
+            for copy in published:
+                if not self._published_copy_in_ranges(attempt, copy):
+                    raise ValueError(f"published copy {copy!r} is outside flush attempt {attempt.flush_id} ranges")
+                delivery = conn.execute(
+                    """
+                    SELECT copies_json FROM deliveries
+                    WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                      AND offset_value = ? AND kind = 'record'
+                    """,
+                    (token.scope.key, copy.topic, copy.partition, copy.offset),
+                ).fetchone()
+                if delivery is None or copy.copy_id not in json.loads(delivery[0]):
+                    raise ValueError(f"published copy {copy!r} is not an expected copy of a delivered record")
+            for topic, partition, offset, copies_json in self._deliveries_in_ranges(
+                conn, token.scope.key, attempt.ranges
+            ):
+                for copy_id in json.loads(copies_json):
+                    if (topic, partition, offset, copy_id) in published_ids:
+                        continue
+                    if self._has_non_commit_outcome(conn, token.scope.key, topic, partition, offset, copy_id):
+                        continue
+                    raise UnsupportedRecoveryTransformError(
+                        f"delivery {topic}:{partition}:{offset} copy {copy_id!r} is not accounted for "
+                        "by a published copy or a verified non-commit outcome"
+                    )
+            conn.execute(
+                "UPDATE flushes SET state = 'committed', resolved_at = ? WHERE flush_id = ?",
+                (now, attempt.flush_id),
+            )
+            for r in attempt.ranges:
+                self._merge_committed_interval(conn, token.scope.key, r, attempt.flush_id)
+            for copy in published:
+                self._upsert_outcome(
+                    conn,
+                    token,
+                    copy.topic,
+                    copy.partition,
+                    copy.offset,
+                    copy.copy_id,
+                    "committed",
+                    flush_id=attempt.flush_id,
+                    now=now,
+                )
+
+    def mark_unproven(self, token: OwnershipToken, attempt: FlushAttempt) -> None:
+        """Resolve an attempt as unproven without crediting any copy.
+
+        Used when a sink reports fewer rows written than the flush carried:
+        the range must neither retry (which could duplicate a partial
+        publish) nor be credited by reconciliation.  The checkpoint stays
+        blocked until an operator or verified recovery resolves the range.
+        """
         now = self._now()
         with self._tx() as conn:
             self._require_owner(conn, token)
@@ -557,46 +781,14 @@ class RecoveryLedger:
             ).fetchone()
             if row is None:
                 raise ValueError(f"unknown flush attempt {attempt.flush_id}")
-            if row[0] == "aborted":
-                raise ValueError(f"flush attempt {attempt.flush_id} was aborted")
-            if row[0] == "committed":
+            if row[0] in {"committed", "aborted"}:
+                raise ValueError(f"flush attempt {attempt.flush_id} is already {row[0]}")
+            if row[0] == "unproven":
                 return
             conn.execute(
-                "UPDATE flushes SET state = 'committed', resolved_at = ? WHERE flush_id = ?",
+                "UPDATE flushes SET state = 'unproven', resolved_at = ? WHERE flush_id = ?",
                 (now, attempt.flush_id),
             )
-            for r in attempt.ranges:
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO committed_intervals
-                        (scope_key, topic, partition_id, first_offset, last_offset, flush_id)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (token.scope.key, r.topic, r.partition, r.first, r.last, attempt.flush_id),
-                )
-            for topic, partition, offset, copies_json in self._deliveries_in_ranges(
-                conn, token.scope.key, attempt.ranges
-            ):
-                copies = json.loads(copies_json)
-                for copy_id in copies:
-                    existing = conn.execute(
-                        """
-                        SELECT 1 FROM outcomes
-                        WHERE scope_key = ? AND topic = ? AND partition_id = ?
-                          AND offset_value = ? AND copy_id IN (?, '')
-                        """,
-                        (token.scope.key, topic, partition, offset, copy_id),
-                    ).fetchone()
-                    if existing is None:
-                        conn.execute(
-                            """
-                            INSERT INTO outcomes
-                                (scope_key, topic, partition_id, offset_value, copy_id, outcome,
-                                 deletion_revision, reason, expires_at, flush_id, recorded_at)
-                            VALUES (?, ?, ?, ?, ?, 'committed', NULL, NULL, NULL, ?, ?)
-                            """,
-                            (token.scope.key, topic, partition, offset, copy_id, attempt.flush_id, now),
-                        )
 
     def mark_aborted(self, token: OwnershipToken, attempt: FlushAttempt) -> None:
         now = self._now()
@@ -641,13 +833,15 @@ class RecoveryLedger:
             (scope_key, topic, partition, offset, offset + 1, offset, now),
         )
 
-    def record_delivery(
+    def _record_delivery_row(
         self,
+        conn: sqlite3.Connection,
         token: OwnershipToken,
         topic: str,
         partition: int,
         offset: int,
-        copies: Iterable[str] | None = None,
+        copies: Iterable[str] | None,
+        now: float,
     ) -> None:
         if offset < 0:
             raise ValueError("offset must be non-negative")
@@ -656,31 +850,60 @@ class RecoveryLedger:
         copy_tuple = tuple(sorted({str(c) for c in copies if str(c)}))
         if not copy_tuple:
             raise ValueError("a delivered record requires at least one stable copy identity")
+        existing = conn.execute(
+            """
+            SELECT kind, copies_json FROM deliveries
+            WHERE scope_key = ? AND topic = ? AND partition_id = ? AND offset_value = ?
+            """,
+            (token.scope.key, topic, partition, offset),
+        ).fetchone()
+        if existing is not None:
+            if existing[0] != "record" or json.loads(existing[1]) != list(copy_tuple):
+                raise OutcomeConflictError(
+                    f"delivery {topic}:{partition}:{offset} was already recorded with different copies"
+                )
+        else:
+            conn.execute(
+                """
+                INSERT INTO deliveries
+                    (scope_key, topic, partition_id, offset_value, kind, copies_json)
+                VALUES (?, ?, ?, ?, 'record', ?)
+                """,
+                (token.scope.key, topic, partition, offset, json.dumps(list(copy_tuple))),
+            )
+        self._ensure_checkpoint_row(conn, token.scope.key, topic, partition, offset, now)
+
+    def record_delivery(
+        self,
+        token: OwnershipToken,
+        topic: str,
+        partition: int,
+        offset: int,
+        copies: Iterable[str] | None = None,
+    ) -> None:
         now = self._now()
         with self._tx() as conn:
             self._require_owner(conn, token)
-            existing = conn.execute(
-                """
-                SELECT kind, copies_json FROM deliveries
-                WHERE scope_key = ? AND topic = ? AND partition_id = ? AND offset_value = ?
-                """,
-                (token.scope.key, topic, partition, offset),
-            ).fetchone()
-            if existing is not None:
-                if existing[0] != "record" or json.loads(existing[1]) != list(copy_tuple):
-                    raise OutcomeConflictError(
-                        f"delivery {topic}:{partition}:{offset} was already recorded with different copies"
-                    )
-            else:
-                conn.execute(
-                    """
-                    INSERT INTO deliveries
-                        (scope_key, topic, partition_id, offset_value, kind, copies_json)
-                    VALUES (?, ?, ?, ?, 'record', ?)
-                    """,
-                    (token.scope.key, topic, partition, offset, json.dumps(list(copy_tuple))),
-                )
-            self._ensure_checkpoint_row(conn, token.scope.key, topic, partition, offset, now)
+            self._record_delivery_row(conn, token, topic, partition, offset, copies, now)
+
+    def record_deliveries(
+        self,
+        token: OwnershipToken,
+        deliveries: Iterable[Sequence[Any]],
+    ) -> None:
+        """Record a batch of deliveries in ONE transaction (never per message)."""
+        now = self._now()
+        with self._tx() as conn:
+            self._require_owner(conn, token)
+            for item in deliveries:
+                if len(item) == 3:
+                    topic, partition, offset = item
+                    copies = None
+                elif len(item) == 4:
+                    topic, partition, offset, copies = item
+                else:
+                    raise ValueError(f"invalid delivery record {item!r}")
+                self._record_delivery_row(conn, token, str(topic), int(partition), int(offset), copies, now)
 
     def record_sparse(
         self,
@@ -1013,6 +1236,65 @@ class RecoveryLedger:
                 return True
         return False
 
+    def _prune_below_checkpoint(
+        self,
+        conn: sqlite3.Connection,
+        scope_key: str,
+        topic: str,
+        partition: int,
+        committed_offset: int,
+        now: float,
+    ) -> None:
+        """Drop per-offset rows already covered by the checkpoint.
+
+        Committed intervals stay (merged) and non-expired exclusion rows
+        stay until their replay expiry; everything else below the
+        checkpoint is no longer needed to advance it and would otherwise
+        grow without bound.
+        """
+        keep_sql = """
+            SELECT offset_value FROM outcomes
+            WHERE scope_key = ? AND topic = ? AND partition_id = ?
+              AND outcome = 'excluded' AND (expires_at IS NULL OR expires_at > ?)
+        """
+        params = (scope_key, topic, partition, now)
+        conn.execute(
+            f"""
+            DELETE FROM outcomes
+            WHERE scope_key = ? AND topic = ? AND partition_id = ? AND offset_value < ?
+              AND offset_value NOT IN ({keep_sql})
+            """,
+            (scope_key, topic, partition, committed_offset, *params),
+        )
+        conn.execute(
+            f"""
+            DELETE FROM deliveries
+            WHERE scope_key = ? AND topic = ? AND partition_id = ? AND offset_value < ?
+              AND offset_value NOT IN ({keep_sql})
+            """,
+            (scope_key, topic, partition, committed_offset, *params),
+        )
+        rows = conn.execute(
+            "SELECT flush_id, ranges_json FROM flushes WHERE scope_key = ? AND state != 'pending'",
+            (scope_key,),
+        ).fetchall()
+        for flush_id, ranges_json in rows:
+            ranges = [OffsetRange.from_wire(x) for x in json.loads(ranges_json)]
+            covered = True
+            for r in ranges:
+                cp = conn.execute(
+                    """
+                    SELECT committed_offset FROM checkpoints
+                    WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                    """,
+                    (scope_key, r.topic, r.partition),
+                ).fetchone()
+                if cp is None or int(cp[0]) <= r.last:
+                    covered = False
+                    break
+            if covered:
+                conn.execute("DELETE FROM flushes WHERE flush_id = ?", (flush_id,))
+
     def advance_checkpoint(
         self,
         token: OwnershipToken,
@@ -1068,6 +1350,7 @@ class RecoveryLedger:
                     """,
                     (candidate, now, token.scope.key, topic, partition),
                 )
+                self._prune_below_checkpoint(conn, token.scope.key, topic, partition, candidate, now)
             return candidate
 
     def checkpoint(self, scope: DestinationScope, topic: str, partition: int) -> CheckpointState | None:
@@ -1245,7 +1528,12 @@ class RecoveryController:
                         )
                         outcome = "unknown"
                 if outcome == "committed":
-                    self.ledger.mark_committed(self.token, attempt)
+                    if not attempt.exact:
+                        raise UnsupportedRecoveryTransformError(
+                            f"pending flush {attempt.flush_id} is not an exact row-preserving attempt; "
+                            "refusing to credit its deliveries"
+                        )
+                    self.ledger.mark_committed(self.token, attempt, published_copies=attempt.planned_copies)
                     for topic, partition in sorted({(r.topic, r.partition) for r in attempt.ranges}):
                         self.ledger.advance_checkpoint(self.token, topic, partition)
                 elif outcome == "not_committed":
@@ -1265,20 +1553,38 @@ class RecoveryController:
         ranges: Iterable[OffsetRange | Sequence[Any]],
         *,
         commit_key: str | None = None,
+        planned_copies: Iterable[PublishedCopy | Sequence[Any]] | None = None,
+        exact: bool = False,
     ) -> FlushAttempt:
         if self.token is None:
             raise RuntimeError("recovery controller is not bound to a destination scope")
-        return self.ledger.begin_flush(self.token, ranges, commit_key=commit_key)
+        return self.ledger.begin_flush(
+            self.token,
+            ranges,
+            commit_key=commit_key,
+            planned_copies=planned_copies,
+            exact=exact,
+        )
 
-    def commit_flush(self, attempt: FlushAttempt) -> None:
+    def commit_flush(
+        self,
+        attempt: FlushAttempt,
+        *,
+        published_copies: Iterable[PublishedCopy | Sequence[Any]] | None = None,
+    ) -> None:
         if self.token is None:
             raise RuntimeError("recovery controller is not bound to a destination scope")
-        self.ledger.mark_committed(self.token, attempt)
+        self.ledger.mark_committed(self.token, attempt, published_copies=published_copies)
 
     def abort_flush(self, attempt: FlushAttempt) -> None:
         if self.token is None:
             raise RuntimeError("recovery controller is not bound to a destination scope")
         self.ledger.mark_aborted(self.token, attempt)
+
+    def mark_unproven(self, attempt: FlushAttempt) -> None:
+        if self.token is None:
+            raise RuntimeError("recovery controller is not bound to a destination scope")
+        self.ledger.mark_unproven(self.token, attempt)
 
     def _require_bound(self) -> OwnershipToken:
         if self.token is None or self.scope is None:
@@ -1299,6 +1605,19 @@ class RecoveryController:
             )
             return
         self.ledger.record_delivery(self.token, topic, partition, offset, copies)
+
+    def record_deliveries(
+        self,
+        deliveries: Iterable[Sequence[Any]],
+    ) -> None:
+        batch = list(deliveries)
+        if not batch:
+            return
+        if self.token is None:
+            frozen = tuple((item[0], item[1], item[2], tuple(item[3]) if len(item) == 4 else None) for item in batch)
+            self._buffered.append(lambda: self.record_deliveries(frozen))  # noqa: B023
+            return
+        self.ledger.record_deliveries(self.token, batch)
 
     def record_sparse(
         self,

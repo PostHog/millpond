@@ -275,9 +275,10 @@ class Config:
     hoglake_auth_audience: str | None = None
     hoglake_auth_token: str | None = None
     hoglake_auth_token_file: str | None = None
-    # Optional durable writer-ledger path. When set, the pod runs the
-    # destination-scoped ownership, commit-reconciliation and checkpoint
-    # path in millpond/recovery.py. Unset preserves the existing at-least-once
+    # Optional durable writer-ledger path (native Hoglake destination only).
+    # When set, the pod runs destination-scoped ownership, commit
+    # reconciliation, checkpoint recovery and verified-exclusion recording
+    # from millpond/recovery.py. Unset preserves the existing at-least-once
     # behavior; enabling it is an operator decision, not a production default.
     recovery_state_path: str | None = None
 
@@ -1729,6 +1730,18 @@ def load() -> Config:
         )
 
     filter_keep_field, filter_drop_field, filter_values, filter_drop_values = _load_filter_fields()
+    recovery_state_path = os.environ.get("MILLPOND_RECOVERY_STATE_PATH") or None
+    if recovery_state_path is not None:
+        if destination != "hoglake":
+            raise RuntimeError(
+                "MILLPOND_RECOVERY_STATE_PATH is supported only with MILLPOND_DESTINATION=hoglake; "
+                f"got destination={destination!r}"
+            )
+        if filter_keep_field is not None or filter_drop_field is not None:
+            raise RuntimeError(
+                "MILLPOND_RECOVERY_STATE_PATH does not support record filters yet: a filtered row's "
+                "copy cannot be proven published per offset; remove the filter or unset the ledger path"
+            )
     sort_by = _load_sort_by()
     typed_columns = _load_typed_columns()
     column_defaults = _load_column_defaults(typed_columns, destination)
@@ -1824,7 +1837,7 @@ def load() -> Config:
         service_namespace=os.environ.get("MILLPOND_SERVICE_NAMESPACE", "millpond"),
         service_instance_id=os.environ.get("MILLPOND_SERVICE_INSTANCE_ID") or None,
         service_version=os.environ.get("MILLPOND_SERVICE_VERSION", _default_service_version()),
-        recovery_state_path=os.environ.get("MILLPOND_RECOVERY_STATE_PATH") or None,
+        recovery_state_path=recovery_state_path,
     )
 
     log.info(

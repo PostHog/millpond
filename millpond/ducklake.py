@@ -11,7 +11,6 @@ import pyarrow.compute as pc
 
 from millpond import arrow_converter, metrics, schema
 from millpond.config import Config
-from millpond.recovery import DestinationScope, derive_commit_key
 from millpond.schema import variant_column_name
 from millpond.sink import check_reserved_collision
 
@@ -526,38 +525,6 @@ def _align_uuid_columns(batch: pa.Table, schema_mgr: schema.SchemaManager) -> pa
     return arrow_converter.coerce_typed_columns(batch, targets)
 
 
-_RECEIPT_SCHEMA = "__millpond"
-_RECEIPT_TABLE = "commit_receipts"
-
-
-def _ensure_receipt_table(conn: duckdb.DuckDBPyConnection) -> None:
-    """Create the destination-scoped commit receipt table if absent.
-
-    DuckLake does not support primary keys, so receipts are append-only and
-    read by exact commit key.  The key is derived from the destination scope
-    and exact offset ranges, so a replacement table's key can never match a
-    predecessor's receipt.
-    """
-    conn.execute(f"CREATE SCHEMA IF NOT EXISTS lake.{_RECEIPT_SCHEMA}")
-    conn.execute(
-        f"CREATE TABLE IF NOT EXISTS lake.{_RECEIPT_SCHEMA}.{_RECEIPT_TABLE} "
-        "(commit_key VARCHAR, committed_at TIMESTAMP)"
-    )
-
-
-def _receipt_exists(conn: duckdb.DuckDBPyConnection, commit_key: str) -> bool:
-    try:
-        row = conn.execute(
-            f"SELECT 1 FROM lake.{_RECEIPT_SCHEMA}.{_RECEIPT_TABLE} WHERE commit_key = ? LIMIT 1",
-            [commit_key],
-        ).fetchone()
-    except duckdb.Error as e:
-        if "does not exist" in str(e) or "Catalog Error" in str(e):
-            return False
-        raise
-    return row is not None
-
-
 def write(
     conn: duckdb.DuckDBPyConnection,
     table_name: str,
@@ -567,7 +534,6 @@ def write(
     partition_by: str | None = None,
     schema_name: str = "main",
     variant_columns: tuple[str, ...] | None = None,
-    commit_key: str | None = None,
 ) -> int:
     """Write an Arrow table to DuckLake with _inserted_at timestamp.
 
@@ -590,12 +556,6 @@ def write(
         # DuckLakeSink always supplies one; module-level callers that enable
         # dual-write must too (no divergent raw DDL path).
         raise ValueError("VARIANT dual-write requires a SchemaManager (schema_mgr is None)")
-    if commit_key is not None and _receipt_exists(conn, commit_key):
-        # A retry after a lost commit response: the data and its receipt were
-        # committed atomically by the earlier attempt, so this call publishes
-        # nothing (the same zero-row answer Hoglake gives on a receipt replay).
-        log.info("DuckLake commit %s already has a receipt; skipping duplicate append", commit_key)
-        return 0
     # Drop sink-managed companion names before CREATE/evolve so a Kafka key
     # named properties_variant cannot land as VARCHAR or collide on INSERT.
     had_columns = batch.num_columns > 0
@@ -638,8 +598,7 @@ def write(
     select_list = build_insert_select_sql(list(batch.schema.names), ready_sources, variant_src)
     insert_sql = f"INSERT INTO lake.{schema_name}.{table_name} BY NAME (SELECT {select_list} FROM _arrow_batch)"
     conn.register("_arrow_batch", batch)
-
-    def _insert() -> None:
+    try:
         try:
             conn.execute(insert_sql)
         except duckdb.Error as e:
@@ -679,26 +638,6 @@ def write(
             # during an outage where nothing landed at all.
             metrics.errors_total.labels(type="variant_write").inc()
             metrics.variant_write_fallback_total.inc()
-
-    try:
-        if commit_key is None:
-            _insert()
-        else:
-            _ensure_receipt_table(conn)
-            conn.execute("BEGIN")
-            try:
-                _insert()
-                conn.execute(
-                    f"INSERT INTO lake.{_RECEIPT_SCHEMA}.{_RECEIPT_TABLE} VALUES (?, NOW())",
-                    [commit_key],
-                )
-                conn.execute("COMMIT")
-            except BaseException:
-                try:
-                    conn.execute("ROLLBACK")
-                except duckdb.Error:
-                    pass
-                raise
     finally:
         conn.unregister("_arrow_batch")
     return batch.num_rows
@@ -748,12 +687,7 @@ class DuckLakeSink:
         self._schema_mgr = schema.SchemaManager(self._conn, self._table_name, self._schema_name)
         self._variant_columns = cfg.variant_columns
 
-    def write(
-        self,
-        batch: pa.Table,
-        *,
-        commit_key: str | None = None,
-    ) -> int:
+    def write(self, batch: pa.Table) -> int:
         return write(
             self._conn,
             self._table_name,
@@ -763,7 +697,6 @@ class DuckLakeSink:
             self._partition_by,
             self._schema_name,
             self._variant_columns,
-            commit_key=commit_key,
         )
 
     def reset_caches(self) -> None:
@@ -772,60 +705,3 @@ class DuckLakeSink:
 
     def close(self) -> None:
         self._conn.close()
-
-    # -- recovery seam ------------------------------------------------------
-
-    def destination_scope(self) -> DestinationScope | None:
-        """Resolve the live DuckLake table's destination scope without writing."""
-        try:
-            row = self._conn.execute(
-                """
-                SELECT t.table_id, t.table_uuid
-                FROM __ducklake_metadata_lake.ducklake_table t
-                JOIN __ducklake_metadata_lake.ducklake_schema s
-                  ON s.schema_id = t.schema_id
-                WHERE t.end_snapshot IS NULL AND s.end_snapshot IS NULL
-                  AND s.schema_name = ? AND t.table_name = ?
-                """,
-                [self._schema_name, self._table_name],
-            ).fetchone()
-        except duckdb.Error:
-            return None
-        if row is None:
-            return None
-        return DestinationScope(
-            catalog=f"ducklake:{self._cfg.rds_database}/{self._schema_name}",
-            table_id=str(row[0]),
-            generation=str(row[1]),
-            stream=self._cfg.topic,
-        )
-
-    def prepare_scope(self, batch_schema: pa.Schema) -> DestinationScope:
-        """Ensure the destination table exists and return its scope."""
-        empty = batch_schema.empty_table()
-        _ensure_table(
-            self._conn,
-            self._table_name,
-            empty,
-            self._tables_ensured,
-            self._partition_by,
-            self._schema_name,
-        )
-        scope = self.destination_scope()
-        if scope is None:
-            raise RuntimeError(f"could not resolve DuckLake table scope for {self._schema_name}.{self._table_name}")
-        return scope
-
-    def commit_key(
-        self,
-        scope: DestinationScope,
-        kafka_offsets: tuple[tuple[str, int, int, int], ...] | None,
-    ) -> str | None:
-        if not kafka_offsets:
-            return None
-        return derive_commit_key(scope, kafka_offsets)
-
-    def reconcile_commit(self, scope: DestinationScope, attempt) -> str:
-        if attempt.commit_key is None:
-            return "unknown"
-        return "committed" if _receipt_exists(self._conn, attempt.commit_key) else "not_committed"

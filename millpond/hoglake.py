@@ -2001,6 +2001,7 @@ class HoglakeSink:
         not claim otherwise.
         """
         check_reserved_collision(batch.schema, RESERVED_COLUMNS, "Hoglake")
+        self._last_write_replayed = False
         # The batch AS HANDED IN, before the unwritable columns go and
         # before `_inserted_at` is stamped on, so a poison producer key
         # cannot quietly shrink the size an operator reconciles with.
@@ -2209,7 +2210,12 @@ class HoglakeSink:
 
     def prepare_scope(self, batch_schema: pa.Schema) -> DestinationScope:
         """Ensure namespace/table exists and return its destination scope."""
-        self._ensure_table(batch_schema)
+        table = self._ensure_table(batch_schema)
+        if self._live_info is None:
+            # A freshly created table with no partition/sort specs skips
+            # the spec-declaration read; adopt its shape so the row
+            # exactness check can see object-prefix options and columns.
+            self._adopt_info(table.info(totals=False))
         scope = self.destination_scope()
         if scope is None:
             raise HoglakeSinkError("could not resolve hoglake table scope after ensure")
@@ -2224,13 +2230,49 @@ class HoglakeSink:
             return None
         return self._flush_key(scope.generation, kafka_offsets)
 
+    def last_write_was_replay(self) -> bool:
+        """True when the last write resolved from a receipt rather than appending."""
+        return bool(getattr(self, "_last_write_replayed", False))
+
+    def row_exactness_problem(self, batch: pa.Table) -> str | None:
+        """Return why a write cannot prove every batch row was published.
+
+        The recovery ledger credits only copies the sink can prove it
+        published.  A native Hoglake table with no row-dropping transform
+        preserves every row; anything that can drop a row before commit
+        (an empty/poison batch, an object-prefix table's unplaceable
+        groups) is refused so the checkpoint fails closed instead of
+        crediting filtered or skipped deliveries.
+        """
+        if batch.num_rows == 0:
+            return "zero-row batch has no published copies to prove"
+        had_columns = batch.num_columns > 0
+        if had_columns:
+            kept = [
+                name
+                for name in batch.schema.names
+                if not name.lower().startswith(_HOG_RESERVED_PREFIX)
+                and SAFE_IDENTIFIER.match(name)
+                and len(name) <= _MAX_COLUMN_NAME_LEN
+            ]
+            if not kept:
+                return "every column would be dropped as unwritable"
+        info = self._live_info
+        if info is None:
+            return "table shape is not resolved; cannot prove row-preserving writes"
+        if getattr(info, "object_prefix_field", None):
+            return "object-prefix tables can drop unplaceable row groups"
+        return None
+
     def reconcile_commit(self, scope: DestinationScope, attempt) -> str:
         """Look up a durable hoglake commit receipt for an outstanding flush.
 
-        A 200 is committed; a 404 is not committed ONLY under the
-        scale-through-zero handoff this milestone assumes (old owners have
-        stopped).  A server without ``idempotent-append-v1`` cannot answer,
-        so the outcome stays unknown and the replacement writer waits.
+        Only a 200 proves the commit landed.  A 404 is ambiguous: the
+        original request may still be in flight or its receipt may have
+        expired under catalog retention, so it is reported as ``unknown``
+        and the replacement writer waits rather than marking the attempt
+        aborted.  A server without ``idempotent-append-v1`` cannot answer,
+        so its outcome is unknown too.
         """
         key = attempt.commit_key
         if key is None:
@@ -2245,7 +2287,11 @@ class HoglakeSink:
             self._client._request("GET", path)
             return "committed"
         except NotFoundError:
-            return "not_committed"
+            log.warning(
+                "No commit receipt for idempotency key %s; outcome is unknown (in flight or receipt expired)",
+                key,
+            )
+            return "unknown"
         except HoglakeError as e:
             if e.status_code in (400,):
                 raise
@@ -3554,6 +3600,7 @@ class HoglakeSink:
         offsets advance over whichever publication landed first, and the
         warning below names the key so it can be traced.
         """
+        self._last_write_replayed = True
         log.warning(
             "Kafka offsets for this flush were already published to %s.%s under a different "
             "registration (idempotency key %s); this process publishes nothing and orphans %d "

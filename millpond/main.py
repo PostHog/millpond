@@ -981,9 +981,7 @@ def _sink_write_kwargs(
     `final-iceberg`.
     """
     if cfg.destination != "hoglake":
-        if commit_key is None:
-            return {}
-        return {"commit_key": commit_key}
+        return {}
     flushed = tuple(sorted((topic, partition, first, last) for (topic, partition), (first, last) in offsets.items()))
     kwargs = {"kafka_offsets": flushed, "trigger": trigger}
     if commit_key is not None:
@@ -1003,21 +1001,52 @@ def _flush(
     trigger="time",
     *,
     recovery=None,
+    pending_deliveries=None,
 ):
     """Write to the sink, commit offsets, update metrics."""
     consolidated = _apply_sort(consolidated, cfg)
 
     attempt = None
     commit_key = None
+    planned_copies = ()
     if recovery is not None:
+        if pending_deliveries is None:
+            raise ValueError("recovery mode requires the exact delivered offsets for this flush")
+        if getattr(cfg, "filter_keep_field", None) is not None or getattr(cfg, "filter_drop_field", None) is not None:
+            raise recovery_mod.UnsupportedRecoveryTransformError(
+                "recovery does not support record filters: filtered copies cannot be proven per offset"
+            )
+        if pending_records != len(pending_deliveries):
+            raise recovery_mod.UnsupportedRecoveryTransformError(
+                f"flush has {pending_records} rows for {len(pending_deliveries)} delivered records; "
+                "refusing to credit unproven copies"
+            )
         recovery.ensure_bound(sink, consolidated.schema)
+        exactness = getattr(sink, "row_exactness_problem", None)
+        if exactness is None:
+            raise recovery_mod.UnsupportedRecoveryTransformError(
+                "sink cannot prove row-preserving writes for the recovery ledger"
+            )
+        problem = exactness(consolidated)
+        if problem is not None:
+            raise recovery_mod.UnsupportedRecoveryTransformError(problem)
+        recovery.record_deliveries(pending_deliveries)
         ranges = tuple((topic, partition, first, last) for (topic, partition), (first, last) in sorted(offsets.items()))
         commit_key_fn = getattr(sink, "commit_key", None)
         if commit_key_fn is not None:
             commit_key = commit_key_fn(recovery.scope, ranges)
         if commit_key is None:
             commit_key = recovery_mod.derive_commit_key(recovery.scope, ranges)
-        attempt = recovery.begin_flush(ranges, commit_key=commit_key)
+        planned_copies = tuple(
+            recovery_mod.PublishedCopy(topic, partition, offset, f"{topic}:{partition}:{offset}")
+            for topic, partition, offset in pending_deliveries
+        )
+        attempt = recovery.begin_flush(
+            ranges,
+            commit_key=commit_key,
+            planned_copies=planned_copies,
+            exact=True,
+        )
         commit_key = attempt.commit_key or commit_key
 
     t0 = time.monotonic()
@@ -1030,13 +1059,27 @@ def _flush(
     write_duration = time.monotonic() - t0
 
     if recovery is not None:
-        recovery.commit_flush(attempt)
+        replayed = getattr(sink, "last_write_was_replay", lambda: False)()
+        if replayed or records_written == pending_records:
+            published = planned_copies
+        else:
+            recovery.mark_unproven(attempt)
+            raise recovery_mod.UnsupportedRecoveryTransformError(
+                f"sink published {records_written} of {pending_records} rows; refusing to credit unproven copies"
+            )
+        recovery.commit_flush(attempt, published_copies=published)
         tp_offsets = []
         for topic, partition in sorted(offsets):
             recovery.advance_checkpoint(topic, partition)
             checkpoint = recovery.checkpoint(topic, partition)
-            if checkpoint is not None:
-                tp_offsets.append(TopicPartition(topic, partition, checkpoint.committed_offset))
+            last = offsets[(topic, partition)][1]
+            if checkpoint is None or checkpoint.committed_offset < last + 1:
+                raise recovery_mod.UnsupportedRecoveryTransformError(
+                    f"checkpoint for {topic} [{partition}] stopped at "
+                    f"{None if checkpoint is None else checkpoint.committed_offset} before {last + 1}; "
+                    "refusing to advance past unproven offsets"
+                )
+            tp_offsets.append(TopicPartition(topic, partition, checkpoint.committed_offset))
     else:
         # Commit offsets synchronously — at-least-once requires knowing commit succeeded
         tp_offsets = [
@@ -1134,52 +1177,48 @@ def _update_lag_metrics(kafka, admin, tp_offsets, auto_offset_reset):
 
 
 def _seed_recovery_checkpoints(recovery, kafka) -> None:
-    """Align Kafka committed offsets with the durable writer ledger at startup."""
+    """Align Kafka offsets and fetch positions with the durable ledger.
+
+    The ledger is authoritative for an existing scope: a partition with a
+    ledger checkpoint is committed and explicitly seeked to it (never
+    advanced without seeking). A partition with no ledger checkpoint is
+    refused if Kafka already has a committed offset for it, because that
+    offset may belong to another table incarnation sharing the group id;
+    a fresh partition with no committed offset is left to the consumer's
+    configured reset and is recorded from its first delivery. Every
+    exception propagates: a partial seed must stop startup rather than
+    silently continue from an unverified position.
+    """
     if recovery is None or recovery.token is None:
         return
-    try:
-        assigned = kafka.assignment()
-    except Exception:
-        log.warning("Recovery ledger: could not read Kafka assignment; skipping checkpoint seed", exc_info=True)
-        return
+    assigned = kafka.assignment()
     if not assigned:
         return
-    try:
-        committed = kafka.committed(assigned, timeout=10)
-    except Exception:
-        log.warning("Recovery ledger: could not read Kafka committed offsets; skipping seed", exc_info=True)
-        committed = []
-    committed_by_key = {}
+    committed = kafka.committed(assigned, timeout=10)
+    committed_by_key: dict[tuple[str, int], int] = {}
     for tp in committed:
-        if getattr(tp, "error", None) is None and tp.offset >= 0:
+        if getattr(tp, "error", None) is not None:
+            raise RuntimeError(f"recovery seed: committed() failed for {tp.topic} [{tp.partition}]: {tp.error}")
+        if tp.offset >= 0:
             committed_by_key[(tp.topic, tp.partition)] = tp.offset
-            try:
-                recovery.initialize_checkpoint(tp.topic, tp.partition, start_offset=tp.offset)
-            except Exception:
-                log.warning(
-                    "Recovery ledger: could not initialize checkpoint for %s[%d]",
-                    tp.topic,
-                    tp.partition,
-                    exc_info=True,
-                )
     for tp in assigned:
-        try:
-            if recovery.checkpoint(tp.topic, tp.partition) is not None:
-                recovery.advance_checkpoint(tp.topic, tp.partition)
-        except Exception:
-            log.warning(
-                "Recovery ledger: could not advance checkpoint for %s[%d]",
-                tp.topic,
-                tp.partition,
-                exc_info=True,
-            )
+        if recovery.checkpoint(tp.topic, tp.partition) is not None:
+            recovery.advance_checkpoint(tp.topic, tp.partition)
     ledger_offsets = recovery.checkpoint_offsets()
     to_commit = []
+    to_seek = []
     for tp in assigned:
-        ledger_offset = ledger_offsets.get((tp.topic, tp.partition))
+        key = (tp.topic, tp.partition)
+        ledger_offset = ledger_offsets.get(key)
+        kafka_offset = committed_by_key.get(key, -1)
         if ledger_offset is None:
+            if kafka_offset >= 0:
+                raise RuntimeError(
+                    f"recovery seed: Kafka group has committed offset {kafka_offset} for "
+                    f"{tp.topic} [{tp.partition}] but the ledger has no checkpoint for this "
+                    "destination scope; refusing to seed a new destination from another incarnation's group"
+                )
             continue
-        kafka_offset = committed_by_key.get((tp.topic, tp.partition), -1)
         if kafka_offset > ledger_offset:
             raise RuntimeError(
                 f"Kafka committed offset {kafka_offset} on {tp.topic} [{tp.partition}] is ahead of the "
@@ -1188,12 +1227,17 @@ def _seed_recovery_checkpoints(recovery, kafka) -> None:
             )
         if ledger_offset > kafka_offset:
             to_commit.append(TopicPartition(tp.topic, tp.partition, ledger_offset))
+        to_seek.append(TopicPartition(tp.topic, tp.partition, ledger_offset))
     if to_commit:
-        try:
-            kafka.commit(offsets=to_commit, asynchronous=False)
-            log.info("Recovery ledger: advanced %d Kafka offset(s) to durable checkpoints", len(to_commit))
-        except Exception:
-            log.warning("Recovery ledger: could not commit recovered offsets to Kafka", exc_info=True)
+        kafka.commit(offsets=to_commit, asynchronous=False)
+        log.info("Recovery ledger: advanced %d Kafka offset(s) to durable checkpoints", len(to_commit))
+    if to_seek:
+        seek = getattr(kafka, "seek", None)
+        if seek is None:
+            raise RuntimeError("recovery seed: consumer cannot seek to the durable ledger checkpoint")
+        for tp in to_seek:
+            seek(tp)
+        log.info("Recovery ledger: seeked %d partition(s) to durable checkpoints", len(to_seek))
 
 
 def main():
@@ -1214,6 +1258,10 @@ def main():
     recovery = None
 
     cfg = config.load()
+    if cfg.recovery_state_path and (
+        cfg.destination != "hoglake" or cfg.filter_keep_field is not None or cfg.filter_drop_field is not None
+    ):
+        raise RuntimeError("MILLPOND_RECOVERY_STATE_PATH is supported only for native Hoglake without record filters")
     # metrics.init() FIRST so a failure in OTLP setup (DNS lookup at
     # OTLPLogExporter construction, malformed token, etc.) doesn't take
     # out the /metrics endpoint — operators still get the writer's
@@ -1234,6 +1282,7 @@ def main():
     # _sink_write_kwargs — a name that omits the low end is a name a
     # rewound partition can collide with).
     offsets: dict[tuple[str, int], tuple[int, int]] = {}
+    pending_deliveries: list[tuple[str, int, int]] = []
     last_flush = time.monotonic()
     last_lag_sample = 0.0  # force immediate first sample
     last_heartbeat = time.monotonic()
@@ -1321,7 +1370,6 @@ def main():
 
             if msgs:
                 values = []
-                delivered: list[tuple[str, int, int]] = []
                 for msg in msgs:
                     if msg.error():
                         metrics.errors_total.labels(type="kafka").inc()
@@ -1335,30 +1383,35 @@ def main():
                         first, last = offsets.get(key, (offset, offset))
                         offsets[key] = (min(first, offset), max(last, offset))
                         if recovery is not None:
-                            recovery.record_delivery(msg.topic(), msg.partition(), offset)
-                            delivered.append((msg.topic(), msg.partition(), offset))
+                            pending_deliveries.append((msg.topic(), msg.partition(), offset))
 
                 if values:
-                    skipped = 0
                     table = _convert_batch(values, sink)
-                    if table is not None:
+                    if table is None:
+                        skipped = len(values)
+                        metrics.records_skipped_total.labels(reason="json_parse").inc(skipped)
+                        if recovery is not None:
+                            raise recovery_mod.UnsupportedRecoveryTransformError(
+                                "recovery requires row-preserving conversion; malformed records "
+                                "cannot be proven published per offset"
+                            )
+                    else:
                         skipped = len(values) - len(table)
                         table = _coerce_columns(table, cfg)
                         table = _apply_filter(table, cfg, include_source.current())
                         table = _apply_drop_filter(table, cfg)
+                        if skipped > 0:
+                            metrics.records_skipped_total.labels(reason="json_parse").inc(skipped)
+                        if recovery is not None and (skipped > 0 or len(table) != len(values)):
+                            raise recovery_mod.UnsupportedRecoveryTransformError(
+                                "recovery requires a row-preserving transformation; "
+                                "skipped/filtered records cannot be credited per offset"
+                            )
                         if len(table) > 0:
                             pending.append(table)
                             pending_bytes += table.nbytes
                             pending_records += len(table)
                             metrics.pending_bytes.set(pending_bytes)
-                    else:
-                        skipped = len(values)
-                        if recovery is not None and recovery.token is not None:
-                            for topic, partition, offset in delivered:
-                                recovery.record_outside_selection(topic, partition, offset, reason="json_parse")
-
-                    if skipped > 0:
-                        metrics.records_skipped_total.labels(reason="json_parse").inc(skipped)
 
             # Check flush triggers
             elapsed = time.monotonic() - last_flush
@@ -1390,6 +1443,7 @@ def main():
                         elapsed,
                         trigger,
                         recovery=recovery,
+                        pending_deliveries=pending_deliveries,
                     )
                 except sink_mod.FlushHeld as held:
                     # Nothing published, nothing committed: keep the
@@ -1416,6 +1470,7 @@ def main():
                 pending_bytes = 0
                 pending_records = 0
                 offsets.clear()
+                pending_deliveries.clear()
                 metrics.pending_bytes.set(0)
                 last_flush = time.monotonic()
 
@@ -1462,6 +1517,7 @@ def main():
                     elapsed,
                     "final",
                     recovery=recovery,
+                    pending_deliveries=pending_deliveries,
                 )
             except Exception:
                 log.exception("Final flush failed — data safe in Kafka, will replay on restart")

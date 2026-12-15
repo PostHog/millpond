@@ -2722,3 +2722,132 @@ class TestObjectPrefixNotNullLive:
         objects = [o for o in _list_objects(DATA_PATH, cfg) if o.endswith(".parquet")]
         assert len(objects) == 2
         assert _registry_sum(metrics._hoglake_orphaned_files_total, "_total") == orphans_before
+
+
+class TestRecoveryLedgerLive:
+    """The writer-recovery seam against the real hoglake commit receipt API."""
+
+    def test_receipt_lookup_and_checkpoint_round_trip(self, hog_stack, client, tmp_path):
+        from millpond.recovery import PublishedCopy, RecoveryController
+
+        cfg = _fresh()
+        sink = HoglakeSink(cfg)
+        batch = _batch(3)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            assert ctrl.scope is None
+            ctrl.record_deliveries([(topic, 0, offset) for offset in (10, 11, 12)])
+            scope = ctrl.ensure_bound(sink, batch.schema)
+            assert scope.generation == _table(client, cfg).info().table_uuid
+            assert sink.row_exactness_problem(batch) is None
+            ranges = ((topic, 0, 10, 12),)
+            key = sink.commit_key(scope, ranges)
+            planned = [PublishedCopy(topic, 0, offset, f"{topic}:0:{offset}") for offset in (10, 11, 12)]
+            attempt = ctrl.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
+            # Real 404 before commit is ambiguous, not proof of abort.
+            assert sink.reconcile_commit(scope, attempt) == "unknown"
+            assert sink.write(batch, kafka_offsets=ranges, commit_key=key) == 3
+            assert sink.last_write_was_replay() is False
+            assert _record_count(client, cfg) == 3
+            # Real 200 receipt lookup by idempotency key.
+            assert sink.reconcile_commit(scope, attempt) == "committed"
+            ctrl.commit_flush(attempt, published_copies=planned)
+            assert ctrl.advance_checkpoint(topic, 0) == 13
+            assert ctrl.uncommitted_ranges(topic, 0, 10, 15) == [(13, 15)]
+        finally:
+            sink.close()
+        # A rebuilt payload over the same range resolves from the receipt
+        # (reused-key branch) and reports replay rather than a second append.
+        retry = HoglakeSink(_fresh(hoglake_table=cfg.hoglake_table))
+        try:
+            assert retry.write(batch, kafka_offsets=ranges, commit_key=key) == 0
+            assert retry.last_write_was_replay() is True
+        finally:
+            retry.close()
+        assert _record_count(client, cfg) == 3
+
+    def test_missing_receipt_blocks_replacement_without_aborting(self, hog_stack, client, tmp_path):
+        from millpond.recovery import PublishedCopy, ReconciliationPending, RecoveryController, RecoveryLedger
+
+        cfg = _fresh()
+        sink = HoglakeSink(cfg)
+        batch = _batch(2)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            ctrl.record_deliveries([(topic, 0, 20), (topic, 0, 21)])
+            scope = ctrl.ensure_bound(sink, batch.schema)
+            ranges = ((topic, 0, 20, 21),)
+            key = sink.commit_key(scope, ranges)
+            planned = [PublishedCopy(topic, 0, 20, f"{topic}:0:20"), PublishedCopy(topic, 0, 21, f"{topic}:0:21")]
+            attempt = ctrl.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
+            # No commit reached the server: a real 404 cannot prove abort.
+            assert sink.reconcile_commit(scope, attempt) == "unknown"
+        finally:
+            sink.close()
+        with pytest.raises(ReconciliationPending):
+            RecoveryController.open(state, HoglakeSink(cfg), "w2", reconcile_wait_s=0)
+        ledger = RecoveryLedger(state)
+        assert len(ledger.pending_flushes(scope)) == 1
+        ledger.close()
+
+    def test_recreated_table_scope_does_not_credit_predecessor(self, hog_stack, client, tmp_path):
+        from millpond.recovery import PublishedCopy, RecoveryController, RecoveryLedger
+
+        cfg = _fresh()
+        batch = _batch(3)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        sink = HoglakeSink(cfg)
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            ctrl.record_deliveries([(topic, 0, offset) for offset in (30, 31, 32)])
+            old_scope = ctrl.ensure_bound(sink, batch.schema)
+            ranges = ((topic, 0, 30, 32),)
+            old_key = sink.commit_key(old_scope, ranges)
+            planned = [PublishedCopy(topic, 0, offset, f"{topic}:0:{offset}") for offset in (30, 31, 32)]
+            old_attempt = ctrl.begin_flush(ranges, commit_key=old_key, planned_copies=planned, exact=True)
+            assert sink.write(batch, kafka_offsets=ranges, commit_key=old_key) == 3
+            assert _record_count(client, cfg) == 3
+            # Crash after commit, before the ledger recorded it; then the
+            # table is dropped and recreated under the same name.
+            _table(client, cfg).drop(**_EXTERNAL_DROP)
+            new_sink = HoglakeSink(cfg)
+            try:
+                new_scope = new_sink.prepare_scope(batch.schema)
+                assert new_scope.generation != old_scope.generation
+                new_ctrl = RecoveryController.open(state, new_sink, "w2", reconcile_wait_s=0)
+                assert new_ctrl.scope.key == new_scope.key
+                assert new_ctrl.checkpoint(topic, 0) is None
+                assert new_ctrl.uncommitted_ranges(topic, 0, 30, 32) == [(30, 32)]
+                # The old receipt still answers for the old scope, but the
+                # replacement generation is not credited with it.
+                assert sink.reconcile_commit(old_scope, old_attempt) == "committed"
+                new_ctrl.record_deliveries([(topic, 0, offset) for offset in (30, 31, 32)])
+                new_ranges = ((topic, 0, 30, 32),)
+                new_key = new_sink.commit_key(new_scope, new_ranges)
+                assert new_key != old_key
+                new_planned = [PublishedCopy(topic, 0, offset, f"{topic}:0:{offset}") for offset in (30, 31, 32)]
+                new_attempt = new_ctrl.begin_flush(
+                    new_ranges, commit_key=new_key, planned_copies=new_planned, exact=True
+                )
+                assert new_sink.write(batch, kafka_offsets=new_ranges, commit_key=new_key) == 3
+                new_ctrl.commit_flush(new_attempt, published_copies=new_planned)
+                assert new_ctrl.advance_checkpoint(topic, 0) == 33
+                assert _record_count(client, cfg) == 3
+                new_ctrl.close()
+            finally:
+                new_sink.close()
+            ctrl.close()
+        finally:
+            sink.close()
+        ledger = RecoveryLedger(state)
+        # The old scope's pending attempt is still outstanding; the new
+        # generation's checkpoint and committed interval are independent.
+        assert len(ledger.pending_flushes(old_scope)) == 1
+        assert ledger.committed_intervals(new_scope, topic, 0) == [(30, 32)]
+        assert ledger.committed_intervals(old_scope, topic, 0) == []
+        ledger.close()
