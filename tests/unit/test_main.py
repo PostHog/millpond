@@ -2067,10 +2067,37 @@ class TestStagedFlushBoundary:
             f'{{"uuid":"{source_id}","event":"{event}","team_id":7,"source_id":"{source_id}","copy_id":"{copy_id}"}}'
         ).encode()
 
+    @staticmethod
+    def _receipt_aware_sink():
+        from datetime import UTC, datetime
+
+        inner = MagicMock()
+        inner.require_columns = MagicMock()
+        inner.require_columns_when_present = MagicMock()
+        inner.prepare_staged_generation = MagicMock(return_value="gen-1")
+        inner.write.side_effect = lambda batch, **kwargs: batch.num_rows
+        inner.write_retry_budget = lambda: (3, 0.0)
+        inner.write_flush_deadline = lambda: None
+
+        def lookup(keys):
+            return [
+                staged.Receipt(
+                    int(key.team_id),
+                    key.target_generation,
+                    key.source_id,
+                    key.copy_id,
+                    datetime(2026, 3, 1, tzinfo=UTC),
+                    1,
+                )
+                for key in keys
+            ]
+
+        return staged.StagedSink(inner, receipt_lookup=lookup), inner
+
     @patch("millpond.main.server")
     @patch("millpond.main.metrics")
     def test_sorted_flush_handles_consolidated_conversion_outcome(self, mock_metrics, mock_server):
-        sink = _make_sink()
+        sink, inner = self._receipt_aware_sink()
         kafka = MagicMock()
         consolidated = self._consolidated(
             [self._message("b", "s1", "c1")],
@@ -2088,7 +2115,7 @@ class TestStagedFlushBoundary:
             1.0,
         )
 
-        written = sink.write.call_args.args[0]
+        written = inner.write.call_args.args[0]
         assert isinstance(written, pa.Table)
         assert written.column("event").to_pylist() == ["a", "b"]
         kafka.commit.assert_called_once()
@@ -2096,7 +2123,7 @@ class TestStagedFlushBoundary:
     @patch("millpond.main.server")
     @patch("millpond.main.metrics")
     def test_unsorted_flush_handles_consolidated_conversion_outcome(self, mock_metrics, mock_server):
-        sink = _make_sink()
+        sink, inner = self._receipt_aware_sink()
         kafka = MagicMock()
         consolidated = self._consolidated(
             [self._message("b", "s1", "c1")],
@@ -2114,17 +2141,41 @@ class TestStagedFlushBoundary:
             1.0,
         )
 
-        written = sink.write.call_args.args[0]
+        written = inner.write.call_args.args[0]
         assert isinstance(written, pa.Table)
         assert written.column("event").to_pylist() == ["b", "a"]
         kafka.commit.assert_called_once()
 
     @patch("millpond.main.server")
     @patch("millpond.main.metrics")
+    def test_staged_outcome_requires_receipt_aware_sink_before_unwrapping(self, mock_metrics, mock_server):
+        sink = _make_sink()
+        kafka = MagicMock()
+        consolidated = self._consolidated([self._message("b", "s1", "c1")])
+
+        with pytest.raises(staged.StagingEvidenceHeld, match="receipt-aware"):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                consolidated,
+                100,
+                1,
+                {("events", 0): (0, 0)},
+                1.0,
+            )
+
+        sink.write.assert_not_called()
+        kafka.commit.assert_not_called()
+        mock_metrics.errors_total.labels.assert_called_with(type="staging_evidence")
+        mock_metrics.errors_total.labels.return_value.inc.assert_called_once()
+
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
     def test_rejection_only_consolidated_outcome_holds_before_write_and_commit(self, mock_metrics, mock_server):
         from millpond import staged
 
-        sink = _make_sink()
+        sink, inner = self._receipt_aware_sink()
         kafka = MagicMock()
         consolidated = self._consolidated([b"not json"])
         assert consolidated.table is None
@@ -2141,8 +2192,10 @@ class TestStagedFlushBoundary:
                 1.0,
             )
 
-        sink.write.assert_not_called()
+        inner.write.assert_not_called()
         kafka.commit.assert_not_called()
+        mock_metrics.errors_total.labels.assert_called_with(type="staging_conversion")
+        mock_metrics.errors_total.labels.return_value.inc.assert_called_once()
 
 
 class TestConsumeTimeout:

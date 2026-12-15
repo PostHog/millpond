@@ -4762,6 +4762,8 @@ class HoglakeSink:
                         "a live variant column cannot preserve the supplied value",
                     )
                 continue
+            if column.type == field.type:
+                continue
             try:
                 casted = column.cast(field.type)
             except (

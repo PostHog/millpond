@@ -751,16 +751,12 @@ def _has_duplicate_top_level_key(raw: bytes) -> bool:
     raise ValueError("unterminated JSON object")
 
 
-def decode_message(raw: bytes, *, reject_duplicate_keys: bool = False) -> dict | None:
-    """Decode one Kafka message value into a JSON object, or None if unusable.
+def decode_message_with_raw(raw: bytes, *, reject_duplicate_keys: bool = False) -> tuple[dict, bytes] | None:
+    """Decode one message and return its parsed object plus decompressed JSON bytes.
 
-    Decompresses LZ4-framed values (see `_decode_value`) and parses JSON via
-    orjson. Undecodable frames, malformed JSON and non-object JSON are logged
-    and skipped, the same way `convert` has always handled them. Callers that
-    need per-message outcomes (rather than just a table) use this directly and
-    then `convert_records`. With ``reject_duplicate_keys`` a repeated top-level
-    key raises ``DuplicateJSONKeyError`` instead of collapsing to the last
-    value; orjson remains the strict decoder for malformed input.
+    The raw bytes let staged conversion canonicalize exact JSON numeric tokens
+    before orjson's binary64 decoding can round them. Ordinary conversion uses
+    `decode_message`, which returns only the parsed object.
     """
     try:
         raw = _decode_value(raw)
@@ -785,7 +781,22 @@ def decode_message(raw: bytes, *, reject_duplicate_keys: bool = False) -> dict |
     if not isinstance(parsed, dict):
         log.warning("Skipping non-dict JSON value: %s", type(parsed).__name__)
         return None
-    return parsed
+    return parsed, raw
+
+
+def decode_message(raw: bytes, *, reject_duplicate_keys: bool = False) -> dict | None:
+    """Decode one Kafka message value into a JSON object, or None if unusable.
+
+    Decompresses LZ4-framed values (see `_decode_value`) and parses JSON via
+    orjson. Undecodable frames, malformed JSON and non-object JSON are logged
+    and skipped, the same way `convert` has always handled them. Callers that
+    need per-message outcomes (rather than just a table) use this directly and
+    then `convert_records`. With ``reject_duplicate_keys`` a repeated top-level
+    key raises ``DuplicateJSONKeyError`` instead of collapsing to the last
+    value; orjson remains the strict decoder for malformed input.
+    """
+    decoded = decode_message_with_raw(raw, reject_duplicate_keys=reject_duplicate_keys)
+    return None if decoded is None else decoded[0]
 
 
 def convert_records(records: list[dict], json_text_columns: Collection[str] = ()) -> pa.Table | None:
