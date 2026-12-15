@@ -472,6 +472,8 @@ def derive_staged_commit_key(
     """
     if not isinstance(table_uuid, str) or not table_uuid or not kafka_offsets:
         return None
+    if stream_identity is not None and not isinstance(stream_identity, str):
+        return None
     normalized_offsets: list[tuple[str, int, int, int]] = []
     for item in kafka_offsets:
         to_wire = getattr(item, "to_wire", None)
@@ -2219,15 +2221,18 @@ class HoglakeSink:
         return self._table_uuid
 
     def _live_destination_table_uuid(self) -> str | None:
-        """Read the current destination incarnation by name without creating it."""
-        table = self._table
+        """Read the current destination incarnation through a separate handle.
+
+        Never call ``info`` on the active writer handle here: that refreshes
+        pyhoglake's commit snapshot without refreshing Millpond's cached
+        partition spec, which can publish files under the wrong layout after
+        a same-arity partition ALTER.
+        """
         try:
-            if table is None:
-                table = _namespace_handle(self._catalog, self._cfg.hoglake_namespace).table(self._cfg.hoglake_table)
-            info = table.info(totals=False)
+            table = _namespace_handle(self._catalog, self._cfg.hoglake_namespace).table(self._cfg.hoglake_table)
         except NotFoundError:
             return None
-        table_uuid = getattr(info, "table_uuid", None)
+        table_uuid = getattr(table, "table_uuid", None)
         return table_uuid if isinstance(table_uuid, str) and table_uuid else None
 
     def live_staged_generation(self) -> str | None:

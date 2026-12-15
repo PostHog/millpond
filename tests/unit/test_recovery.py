@@ -1382,6 +1382,12 @@ class TestHoglakeCommitReconciliation:
         sink._table = MagicMock()
         sink._table.info.return_value.table_uuid = "uuid-1"
         sink._live_info = MagicMock(object_prefix_field=None)
+        probe_table = MagicMock()
+        probe_table.table_uuid = "uuid-1"
+        probe_ns = MagicMock()
+        probe_ns.table.return_value = probe_table
+        sink._probe_table = probe_table
+        sink._probe_ns = probe_ns
         catalog = MagicMock()
         catalog.info = MagicMock()
         catalog.info.capabilities = capabilities
@@ -1400,13 +1406,15 @@ class TestHoglakeCommitReconciliation:
             "snapshot_id": 7,
             "schema_version": 1,
         }
-        assert sink.reconcile_commit(scope, attempt) == "committed"
-        assert sink._client._request.call_args.args[0] == "GET"
-        assert sink._client._request.call_args.args[1] == (
-            "/catalogs/cat/commit/receipts/11111111-1111-5111-8111-111111111111"
-        )
-        sink._client._request.side_effect = NotFoundError("missing")
-        assert sink.reconcile_commit(scope, attempt) == "unknown"
+        with patch("millpond.hoglake._namespace_handle", return_value=sink._probe_ns):
+            assert sink.reconcile_commit(scope, attempt) == "committed"
+            assert sink._client._request.call_args.args[0] == "GET"
+            assert sink._client._request.call_args.args[1] == (
+                "/catalogs/cat/commit/receipts/11111111-1111-5111-8111-111111111111"
+            )
+            sink._client._request.side_effect = NotFoundError("missing")
+            assert sink.reconcile_commit(scope, attempt) == "unknown"
+        sink._table.info.assert_not_called()
 
     def test_reconcile_commit_refuses_missing_or_recreated_destination(self):
         from pyhoglake import NotFoundError
@@ -1419,12 +1427,14 @@ class TestHoglakeCommitReconciliation:
             "snapshot_id": 7,
             "schema_version": 1,
         }
-        sink._table.info.return_value.table_uuid = "uuid-2"
-        assert sink.reconcile_commit(scope, attempt) == "unknown"
-        sink._client._request.assert_not_called()
-        sink._table.info.side_effect = NotFoundError("missing")
-        assert sink.reconcile_commit(scope, attempt) == "unknown"
-        sink._client._request.assert_not_called()
+        with patch("millpond.hoglake._namespace_handle", return_value=sink._probe_ns):
+            sink._probe_table.table_uuid = "uuid-2"
+            assert sink.reconcile_commit(scope, attempt) == "unknown"
+            sink._client._request.assert_not_called()
+            sink._probe_ns.table.side_effect = NotFoundError("missing")
+            assert sink.reconcile_commit(scope, attempt) == "unknown"
+            sink._client._request.assert_not_called()
+        sink._table.info.assert_not_called()
 
     def test_reconcile_commit_fails_closed_without_capability_or_on_unknown(self):
         from pyhoglake import HoglakeError
@@ -1437,7 +1447,9 @@ class TestHoglakeCommitReconciliation:
 
         sink = self._sink()
         sink._client._request.side_effect = HoglakeError("unavailable", status_code=503)
-        assert sink.reconcile_commit(scope, attempt) == "unknown"
+        with patch("millpond.hoglake._namespace_handle", return_value=sink._probe_ns):
+            assert sink.reconcile_commit(scope, attempt) == "unknown"
+        sink._table.info.assert_not_called()
 
     def test_row_exactness_problem_rejects_dropping_transforms(self):
         from types import SimpleNamespace
@@ -1478,7 +1490,9 @@ class TestHoglakeCommitReconciliation:
             "snapshot_id": 7,
             "schema_version": 1,
         }
-        assert sink.reconcile_commit(scope, attempt) == "unknown"
+        with patch("millpond.hoglake._namespace_handle", return_value=sink._probe_ns):
+            assert sink.reconcile_commit(scope, attempt) == "unknown"
+        sink._table.info.assert_not_called()
 
     @pytest.mark.parametrize(
         "receipt",
@@ -1502,7 +1516,9 @@ class TestHoglakeCommitReconciliation:
         scope = DestinationScope("hoglake:cat:ns:events", "uuid-1", "uuid-1", "events")
         attempt = MagicMock(commit_key="11111111-1111-5111-8111-111111111111")
         sink._client._request.return_value = receipt
-        assert sink.reconcile_commit(scope, attempt) == "unknown"
+        with patch("millpond.hoglake._namespace_handle", return_value=sink._probe_ns):
+            assert sink.reconcile_commit(scope, attempt) == "unknown"
+        sink._table.info.assert_not_called()
 
     def test_write_rejects_prepared_payload_pinned_to_another_generation(self):
         from millpond.hoglake import HoglakeSink

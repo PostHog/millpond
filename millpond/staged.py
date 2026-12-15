@@ -32,6 +32,10 @@ EVENT_UUID_COLUMN = "uuid"
 SOURCE_PAYLOAD_COLUMN = "_source_payload_digest"
 REJECTIONS_COLUMN = "_staged_rejections"
 REJECTIONS_METADATA_KEY = b"millpond.staged_rejections"
+STAGED_TABLE_METADATA_KEY = b"millpond.staged_table"
+STAGED_TABLE_METADATA_VALUE = b"v1"
+MAX_CANONICAL_OBJECT_MEMBERS = 100_000
+MAX_CANONICAL_TOTAL_OBJECT_MEMBERS = 500_000
 INSERTED_AT_COLUMN = "inserted_at"
 SOURCE_INSERTED_AT_VERSION_COLUMN = "_source_inserted_at_version"
 SINK_INSERTED_AT_COLUMN = "_inserted_at"
@@ -69,6 +73,12 @@ REASON_CONFLICTING_DUPLICATES = "conflicting_duplicates"
 _INT64_MAX = 2**63 - 1
 _TEAM_ID_RE = re.compile(r"^[1-9][0-9]*$")
 _MISSING = object()
+
+
+class _CanonicalPayloadLimitError(ValueError):
+    """A raw payload exceeds the canonical scanner's object-member budget."""
+
+
 MAX_RECEIPT_ID_BYTES = 512
 
 
@@ -238,6 +248,7 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
     """Hash raw JSON bytes once while optionally capturing one top-level value."""
     digest = hashlib.sha256()
     captured: bytes | None = None
+    total_object_members = 0
 
     def skip_ws(index: int) -> int:
         while index < len(raw) and raw[index] in b" \t\r\n":
@@ -298,7 +309,7 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
         return end
 
     def scan_object(index: int, target, *, top_level: bool = False) -> int:
-        nonlocal captured
+        nonlocal captured, total_object_members
         index = skip_ws(index + 1)
         entries: dict[str, bytes] = {}
         if index < len(raw) and raw[index] == 0x7D:
@@ -317,6 +328,12 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
                 raise ValueError("expected JSON colon")
             if key in entries:
                 raise arrow_converter.DuplicateJSONKeyError("duplicate nested JSON key")
+            if (
+                len(entries) >= MAX_CANONICAL_OBJECT_MEMBERS
+                or total_object_members >= MAX_CANONICAL_TOTAL_OBJECT_MEMBERS
+            ):
+                raise _CanonicalPayloadLimitError("JSON object member limit exceeded")
+            total_object_members += 1
             value_start = skip_ws(index + 1)
             child = hashlib.sha256()
             value_end = scan_into(value_start, child)
@@ -509,6 +526,25 @@ def _attach_rejection_marker(table: pa.Table, counts: Mapping[str, int]) -> pa.T
     return table.replace_schema_metadata(metadata)
 
 
+def _mark_staged_table(table: pa.Table) -> pa.Table:
+    metadata = dict(table.schema.metadata or {})
+    metadata[STAGED_TABLE_METADATA_KEY] = STAGED_TABLE_METADATA_VALUE
+    return table.replace_schema_metadata(metadata)
+
+
+def is_staged_table(table: object) -> bool:
+    """Whether ``table`` was produced by staged conversion, not just named alike."""
+    if not isinstance(table, pa.Table):
+        return False
+    metadata = table.schema.metadata or {}
+    return metadata.get(STAGED_TABLE_METADATA_KEY) == STAGED_TABLE_METADATA_VALUE
+
+
+def staged_table_rejection_summary(table: pa.Table) -> str | None:
+    """Rejection summary carried by a staged Arrow table, if any."""
+    return _rejection_summary_from_table(table)
+
+
 def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> StagedConversion:
     """Convert raw Kafka values into staged rows with immutable identities."""
     reserved_columns = set(json_text_columns) & _IDENTITY_COLUMNS
@@ -521,22 +557,33 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
     rejections: list[str | None] = []
     raw_uuid_tokens: list[bytes | None] = []
     for raw in messages:
-        decoded = arrow_converter.decode_message_with_raw(raw)
-        if decoded is None:
+        raw_json = arrow_converter.decode_message_raw(raw)
+        if raw_json is None:
             rejections.append(REASON_JSON_PARSE)
             continue
-        parsed, raw_json = decoded
-        reason = _validate_source_record(parsed)
-        if reason is not None:
-            rejections.append(reason)
-            continue
+        scan_failed = False
         try:
             payload, raw_uuid_token = _scan_raw_source_payload(raw_json, capture_key=EVENT_UUID_COLUMN)
         except arrow_converter.DuplicateJSONKeyError:
             rejections.append(REASON_DUPLICATE_JSON_KEY)
             continue
-        except Exception:
+        except _CanonicalPayloadLimitError:
             rejections.append(REASON_UNSUPPORTED_PAYLOAD)
+            continue
+        except Exception:
+            scan_failed = True
+            payload = ""
+            raw_uuid_token = None
+        parsed = arrow_converter.parse_message_raw(raw_json)
+        if parsed is None:
+            rejections.append(REASON_JSON_PARSE)
+            continue
+        if scan_failed:
+            rejections.append(REASON_UNSUPPORTED_PAYLOAD)
+            continue
+        reason = _validate_source_record(parsed)
+        if reason is not None:
+            rejections.append(reason)
             continue
         accepted_indices.append(len(rejections))
         records.append(parsed)
@@ -555,6 +602,7 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
         counts = Counter(reason for reason in rejections if reason is not None)
         if counts:
             table = _attach_rejection_marker(table, counts)
+        table = _mark_staged_table(table)
     return StagedConversion(table=table, rejections=tuple(rejections))
 
 
@@ -607,6 +655,8 @@ class StagedConversionBuffer:
         counts = Counter(reason for reason in rejections if reason is not None)
         if table is not None and counts:
             table = _attach_rejection_marker(table, counts)
+        if table is not None:
+            table = _mark_staged_table(table)
         return StagedConversion(table=table, rejections=rejections)
 
     def _effective_rejections(self) -> tuple[str | None, ...]:
@@ -1095,14 +1145,11 @@ class StagedSink:
             if planned_copies is None:
                 return None
             identities = _staged_copy_identities(planned_copies)
-            stream_identity = getattr(scope, "stream_identity", None)
-            if not isinstance(stream_identity, str):
-                stream_identity = None
             return staged_key_fn(
                 getattr(scope, "generation", None),
                 kafka_offsets,
                 identities,
-                stream_identity=stream_identity,
+                stream_identity=getattr(scope, "stream_identity", None),
             )
         inner_commit = getattr(self._sink, "commit_key", None)
         if callable(inner_commit):
@@ -1120,14 +1167,11 @@ class StagedSink:
             return False
         staged_key_fn = getattr(self._sink, "staged_commit_key", None)
         if callable(staged_key_fn):
-            stream_identity = getattr(scope, "stream_identity", None)
-            if not isinstance(stream_identity, str):
-                stream_identity = None
             expected = staged_key_fn(
                 getattr(scope, "generation", None),
                 kafka_offsets,
                 _staged_copy_identities(planned_copies),
-                stream_identity=stream_identity,
+                stream_identity=getattr(scope, "stream_identity", None),
             )
             return expected is not None and commit_key == expected
         inner_matches = getattr(self._sink, "commit_key_matches", None)
@@ -1167,6 +1211,47 @@ class StagedSink:
         kafka_offsets = write_kwargs.get("kafka_offsets")
         expected_uuid = write_kwargs.get("expected_table_uuid")
         commit_key = write_kwargs.get("commit_key")
+        commit_plan = write_kwargs.pop("commit_plan", None)
+        stream_identity = write_kwargs.pop("stream_identity", getattr(self._sink, "_stream_identity", None))
+        staged_key_fn = getattr(self._sink, "staged_commit_key", None)
+        live_generation_fn = getattr(self._sink, "live_staged_generation", None)
+        staged_receipt_fn = getattr(self._sink, "reconcile_staged_receipt", None)
+        staged_key_supported = callable(staged_key_fn) and callable(live_generation_fn) and callable(staged_receipt_fn)
+        staged_key = commit_key
+        staged_key_generation: str | None = None
+        live_generation: str | None = None
+        if commit_key is not None:
+            if not staged_key_supported or not kafka_offsets:
+                raise StagingEvidenceHeld("explicit staged commit key requires a live staged sink with Kafka offsets")
+            if commit_plan is None:
+                raise StagingEvidenceHeld("explicit staged commit key requires an exact verified copy plan")
+            live_generation = live_generation_fn()
+            if expected_uuid is not None and live_generation != expected_uuid:
+                raise StagingGenerationHeld(
+                    f"destination table generation is {live_generation!r}, but this staged flush is pinned "
+                    f"to {expected_uuid!r}; refusing receipt lookup or publication"
+                )
+            if live_generation is None:
+                raise StagingGenerationHeld(
+                    "live destination table is missing; refusing to reconcile an explicit staged commit key"
+                )
+            plan_identities = _staged_copy_identities(commit_plan)
+            expected_key = staged_key_fn(
+                live_generation,
+                kafka_offsets,
+                plan_identities,
+                stream_identity=stream_identity,
+            )
+            if expected_key is None or commit_key != expected_key:
+                raise StagingEvidenceHeld(
+                    "explicit staged commit key does not match the live generation, offsets, "
+                    "stream identity and verified copy plan"
+                )
+            batch_copy_ids = sorted(str(value) for value in batch.column(COPY_ID_COLUMN).to_pylist())
+            plan_copy_ids = sorted(str(identity[-1]) for identity in plan_identities)
+            if plan_copy_ids != batch_copy_ids:
+                raise StagingEvidenceHeld("explicit staged commit key copy plan does not match the staged rows")
+            staged_key_generation = live_generation
         reconcile = getattr(self._sink, "reconcile_prepared", None)
         if reconcile is not None and kafka_offsets:
             reconcile_kwargs = {}
@@ -1181,15 +1266,9 @@ class StagedSink:
                 self._last_write_replayed = True
                 return replayed
             self._inner_write_attempted = False
-        staged_key_fn = getattr(self._sink, "staged_commit_key", None)
-        live_generation_fn = getattr(self._sink, "live_staged_generation", None)
-        staged_receipt_fn = getattr(self._sink, "reconcile_staged_receipt", None)
-        staged_key_supported = callable(staged_key_fn) and callable(live_generation_fn) and callable(staged_receipt_fn)
-        staged_key = commit_key
-        staged_key_generation: str | None = None
-        live_generation: str | None = None
         if staged_key_supported and kafka_offsets:
-            live_generation = live_generation_fn()
+            if live_generation is None:
+                live_generation = live_generation_fn()
             if expected_uuid is not None and live_generation != expected_uuid:
                 raise StagingGenerationHeld(
                     f"destination table generation is {live_generation!r}, but this staged flush is pinned "
@@ -1197,25 +1276,24 @@ class StagedSink:
                 )
             if live_generation is not None:
                 if staged_key is not None:
-                    ordinary_key = getattr(self._sink, "_flush_key", None)
-                    if callable(ordinary_key) and staged_key == ordinary_key(live_generation, kafka_offsets):
-                        raise StagingEvidenceHeld(
-                            "explicit commit key identifies an ordinary writer publication, not a staged one"
-                        )
-                    staged_key_generation = live_generation
                     if staged_receipt_fn(staged_key, expected_table_uuid=live_generation):
                         self._last_write_replayed = True
-                        return batch.num_rows
+                        return 0
                 else:
                     identities = _staged_identities(batch, live_generation)
                     if identities is not None:
-                        derived = staged_key_fn(live_generation, kafka_offsets, identities)
+                        derived = staged_key_fn(
+                            live_generation,
+                            kafka_offsets,
+                            identities,
+                            stream_identity=stream_identity,
+                        )
                         if derived is not None:
                             staged_key = derived
                             staged_key_generation = live_generation
                             if staged_receipt_fn(staged_key, expected_table_uuid=live_generation):
                                 self._last_write_replayed = True
-                                return batch.num_rows
+                                return 0
             elif staged_key is not None:
                 raise StagingGenerationHeld(
                     "live destination table is missing; refusing to reconcile an explicit staged commit key"
@@ -1230,7 +1308,12 @@ class StagedSink:
             if staged_key is None:
                 identities = _staged_identities(batch, generation)
                 if identities is not None:
-                    derived = staged_key_fn(generation, kafka_offsets, identities)
+                    derived = staged_key_fn(
+                        generation,
+                        kafka_offsets,
+                        identities,
+                        stream_identity=stream_identity,
+                    )
                     if derived is not None:
                         staged_key = derived
                         staged_key_generation = generation

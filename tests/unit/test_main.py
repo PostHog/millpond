@@ -676,7 +676,7 @@ class TestStagedMainWiring:
         cfg.replica_count = 1
         monkeypatch.setattr(main_module, "config", MagicMock(load=MagicMock(return_value=cfg)))
         monkeypatch.setattr(main_module, "logging_config", MagicMock())
-        with pytest.raises(RuntimeError, match="staged publication requires MILLPOND_RECOVERY_STATE_PATH"):
+        with pytest.raises(RuntimeError, match="durable recovery"):
             main_module.main()
 
     @patch("millpond.main.metrics")
@@ -859,6 +859,19 @@ class TestStagedMainWiring:
 
         with patch("millpond.main.sink_mod.make_sink", return_value=inner):
             assert _build_sink(cfg) is inner
+
+    def test_staged_mode_without_durable_recovery_refuses_startup(self, monkeypatch):
+        cfg = MagicMock(
+            clock_receipts_dsn="postgresql://readonly",
+            recovery_state_path=None,
+            destination="hoglake",
+        )
+        monkeypatch.setattr(main_module, "config", MagicMock(load=MagicMock(return_value=cfg)))
+        monkeypatch.setattr(main_module, "metrics", MagicMock())
+        monkeypatch.setattr(main_module, "logging_config", MagicMock())
+
+        with pytest.raises(RuntimeError, match="durable recovery"):
+            main_module.main()
 
     def test_staged_coercion_preserves_source_payload_digest(self):
         buffer = _StagedConversionBuffer()
@@ -2240,6 +2253,69 @@ class TestStagedFlushBoundary:
         kafka.commit.assert_not_called()
         mock_metrics.errors_total.labels.assert_called_with(type="staging_conversion")
         mock_metrics.errors_total.labels.return_value.inc.assert_called_once()
+
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
+    def test_raw_staged_table_requires_receipt_aware_sink_before_write_or_commit(self, mock_metrics, mock_server):
+        from millpond import staged
+
+        sink = _make_sink()
+        kafka = MagicMock()
+        conversion = staged.convert([self._message("event", "s1", "c1")])
+        assert conversion.table is not None
+
+        for table in (
+            conversion.table,
+            pa.concat_tables([conversion.table, staged.convert([self._message("other", "s2", "c2")]).table]),
+        ):
+            with pytest.raises(staged.StagingEvidenceHeld, match="receipt-aware"):
+                _flush(sink, self._cfg(), kafka, table, 100, 1, {("events", 0): (0, 0)}, 1.0)
+
+        sink.write.assert_not_called()
+        kafka.commit.assert_not_called()
+        mock_metrics.errors_total.labels.assert_called_with(type="staging_evidence")
+
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
+    def test_raw_mixed_conversion_table_keeps_rejection_evidence_before_plain_sink(self, mock_metrics, mock_server):
+        from millpond import staged
+
+        sink = _make_sink()
+        kafka = MagicMock()
+        conversion = staged.convert([self._message("event", "s1", "c1"), b"not json"])
+        assert conversion.table is not None
+
+        other = staged.convert([self._message("other", "s2", "c2"), b"not json"])
+        assert other.table is not None
+        for table in (
+            conversion.table,
+            pa.concat_tables([conversion.table, other.table]),
+        ):
+            with pytest.raises(staged.StagingConversionHeld, match="json_parse=1"):
+                _flush(sink, self._cfg(), kafka, table, 100, 1, {("events", 0): (0, 1)}, 1.0)
+
+        sink.write.assert_not_called()
+        kafka.commit.assert_not_called()
+        mock_metrics.errors_total.labels.assert_called_with(type="staging_conversion")
+
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
+    def test_ordinary_table_with_coincidental_staged_column_names_still_publishes(self, mock_metrics, mock_server):
+        sink = _make_sink()
+        sink.write.return_value = 1
+        kafka = MagicMock()
+        table = pa.table(
+            {
+                "source_id": ["s1"],
+                "copy_id": ["c1"],
+                "_source_payload_digest": ["digest"],
+            }
+        )
+
+        _flush(sink, self._cfg(), kafka, table, 100, 1, {("events", 0): (0, 0)}, 1.0)
+
+        sink.write.assert_called_once()
+        kafka.commit.assert_called_once()
 
 
 class TestConsumeTimeout:

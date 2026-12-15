@@ -1246,7 +1246,8 @@ def _flush(
     pending_deliveries=None,
 ):
     """Write to the sink, commit offsets, update metrics."""
-    if isinstance(consolidated, staged.StagedConversion):
+    staged_outcome = isinstance(consolidated, staged.StagedConversion)
+    if staged_outcome:
         counts = consolidated.rejection_counts()
         if counts:
             summary = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
@@ -1258,10 +1259,18 @@ def _flush(
         if consolidated.table is None:
             metrics.errors_total.labels(type="staging_conversion").inc()
             raise staged.StagingConversionHeld("holding flush of 0 converted row(s): staged buffer has no rows")
+        consolidated = consolidated.table
+    if staged_outcome or staged.is_staged_table(consolidated):
+        summary = staged.staged_table_rejection_summary(consolidated)
+        if summary is not None:
+            metrics.errors_total.labels(type="staging_conversion").inc()
+            raise staged.StagingConversionHeld(
+                f"holding flush of {len(consolidated)} converted row(s): "
+                f"staged conversion rejected messages ({summary})"
+            )
         if not isinstance(sink, staged.StagedSink):
             metrics.errors_total.labels(type="staging_evidence").inc()
             raise staged.StagingEvidenceHeld("staged conversion requires a receipt-aware sink")
-        consolidated = consolidated.table
     attempt = None
     commit_key = None
     planned_copies = ()
@@ -1460,6 +1469,9 @@ def _flush(
     if recovery is not None:
         write_kwargs["expected_table_uuid"] = recovery.scope.generation
         write_kwargs["require_all_rows"] = True
+        if staged_recovery:
+            write_kwargs["commit_plan"] = planned_copies
+            write_kwargs["stream_identity"] = recovery.scope.stream_identity
         if attempt is not None:
 
             def mark_submitted(_attempt=attempt):
@@ -1862,8 +1874,7 @@ def main():
         )
     if _staged_receipts_dsn(cfg) is not None and not recovery_enabled:
         raise RuntimeError(
-            "staged publication requires MILLPOND_RECOVERY_STATE_PATH: durable recovery reconciles "
-            "published flush boundaries across restarts"
+            "staged receipt publication requires durable recovery; configure MILLPOND_RECOVERY_STATE_PATH"
         )
     # metrics.init() FIRST so a failure in OTLP setup (DNS lookup at
     # OTLPLogExporter construction, malformed token, etc.) doesn't take

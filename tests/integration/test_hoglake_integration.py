@@ -4514,6 +4514,130 @@ class TestStagedSink:
             _table(client, cfg).info(totals=False)
 
 
+    def test_raw_staged_tables_hold_before_plain_sink_without_snapshot_or_commit(self, hog_stack, client):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        valid = orjson.dumps(
+            {
+                "uuid": "event-1",
+                "event": "pageview",
+                "team_id": 7,
+                "source_id": "s1",
+                "copy_id": "c1",
+            }
+        )
+        mixed = staged.convert([valid, b"not json"])
+        clean = staged.convert([valid])
+        assert mixed.table is not None and clean.table is not None
+        try:
+            kafka = MagicMock()
+            with pytest.raises(staged.StagingConversionHeld, match="json_parse=1"):
+                _flush(
+                    inner,
+                    cfg,
+                    kafka,
+                    mixed.table,
+                    mixed.table.nbytes,
+                    2,
+                    {("events_json", 0): (0, 1)},
+                    1.0,
+                )
+            kafka.commit.assert_not_called()
+            assert _snapshots(client, cfg) == []
+            with pytest.raises(NotFoundError):
+                _table(client, cfg).info(totals=False)
+
+            kafka = MagicMock()
+            with pytest.raises(staged.StagingEvidenceHeld, match="receipt-aware"):
+                _flush(
+                    inner,
+                    cfg,
+                    kafka,
+                    clean.table,
+                    clean.table.nbytes,
+                    1,
+                    {("events_json", 0): (0, 0)},
+                    1.0,
+                )
+            kafka.commit.assert_not_called()
+            assert _snapshots(client, cfg) == []
+            with pytest.raises(NotFoundError):
+                _table(client, cfg).info(totals=False)
+        finally:
+            inner.close()
+
+    def test_same_arity_partition_alter_between_staged_flushes_does_not_publish_old_spec(self, hog_stack, client):
+        from pyhoglake import ops
+
+        cfg = _fresh(hoglake_partition_by=(("team_id", "identity", None),))
+        inner = HoglakeSink(cfg)
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+
+        def lookup(keys):
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        first = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-1",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                )
+            ]
+        )
+        second = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-2",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s2",
+                        "copy_id": "c2",
+                    }
+                )
+            ]
+        )
+        assert first.table is not None and second.table is not None
+        try:
+            assert sink.write(first.table, kafka_offsets=(("events_json", 0, 0, 0),), trigger="size") == 1
+            table = _table(client, cfg)
+            fid = {column.name: column.field_id for column in table.info().columns}["team_id"]
+            table.alter(
+                [ops.set_partition_spec([ops.partition_field(fid, "bucket", 8)])],
+                author="millpond-it/operator",
+                message="integration test: same-arity partition alter between staged flushes",
+            )
+            kafka = MagicMock()
+            with pytest.raises((RuntimeError, HoglakeSinkError)):
+                _flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    second.table,
+                    second.table.nbytes,
+                    1,
+                    {("events_json", 0): (1, 1)},
+                    1.0,
+                    "size",
+                )
+            kafka.commit.assert_not_called()
+            assert _record_count(client, cfg) == 1
+            assert len(_snapshots(client, cfg)) == 1
+            files = _table(client, cfg).files()
+            assert [tuple(file.partition_values) for file in files] == [("7",)]
+        finally:
+            inner.close()
+
+
 class TestStagedRecoveryLive:
     """Staged receipt publication and destination-scoped recovery together."""
 
@@ -4816,6 +4940,8 @@ class TestStagedRecoveryLive:
                     table,
                     kafka_offsets=ranges,
                     commit_key=key,
+                    commit_plan=planned,
+                    stream_identity=scope.stream_identity,
                     expected_table_uuid=scope.generation,
                     require_all_rows=True,
                     on_commit_submit=lambda: ctrl.mark_submitted(attempt),
@@ -4878,6 +5004,8 @@ class TestStagedRecoveryLive:
                     table,
                     kafka_offsets=ranges,
                     commit_key=key,
+                    commit_plan=planned,
+                    stream_identity=scope.stream_identity,
                     expected_table_uuid=scope.generation,
                     require_all_rows=True,
                     on_commit_submit=lambda: ctrl.mark_submitted(attempt),
@@ -5180,6 +5308,8 @@ class TestStagedRecoveryLive:
                     old_table,
                     kafka_offsets=ranges,
                     commit_key=key,
+                    commit_plan=planned,
+                    stream_identity=scope.stream_identity,
                     expected_table_uuid=scope.generation,
                     require_all_rows=True,
                     on_commit_submit=lambda: ctrl.mark_submitted(attempt),
@@ -5259,3 +5389,76 @@ class TestStagedRecoveryLive:
         finally:
             restarted.close()
             restarted_inner.close()
+
+    def test_recovery_probe_after_same_arity_partition_alter_keeps_writer_spec_in_sync(self, hog_stack, client):
+        from pyhoglake import ops
+
+        cfg = _fresh(hoglake_partition_by=(("team_id", "identity", None),))
+        inner = HoglakeSink(cfg)
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+
+        def lookup(keys):
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        first = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-1",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                )
+            ]
+        )
+        second = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-2",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s2",
+                        "copy_id": "c2",
+                    }
+                )
+            ]
+        )
+        assert first.table is not None and second.table is not None
+        try:
+            assert sink.write(first.table, kafka_offsets=(("events_json", 0, 0, 0),), trigger="size") == 1
+            table = _table(client, cfg)
+            table_uuid = table.table_uuid
+            fid = {column.name: column.field_id for column in table.info().columns}["team_id"]
+            table.alter(
+                [ops.set_partition_spec([ops.partition_field(fid, "bucket", 8)])],
+                author="millpond-it/operator",
+                message="integration test: same-arity partition alter before recovery probe",
+            )
+            assert inner.live_staged_generation() == table_uuid
+            assert inner.reconcile_staged_receipt(str(uuid.uuid4()), expected_table_uuid=table_uuid) is False
+            kafka = MagicMock()
+            with pytest.raises((RuntimeError, HoglakeSinkError)):
+                _flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    second.table,
+                    second.table.nbytes,
+                    1,
+                    {("events_json", 0): (1, 1)},
+                    1.0,
+                    "size",
+                )
+            kafka.commit.assert_not_called()
+            assert _record_count(client, cfg) == 1
+            assert len(_snapshots(client, cfg)) == 1
+            assert [tuple(file.partition_values) for file in _table(client, cfg).files()] == [("7",)]
+        finally:
+            inner.close()
