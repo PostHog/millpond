@@ -1140,6 +1140,8 @@ def _flush(
             raise recovery_mod.UnsupportedRecoveryTransformError(problem)
         recovery.record_deliveries(pending_deliveries)
         ranges = tuple((topic, partition, first, last) for (topic, partition), (first, last) in sorted(offsets.items()))
+        # The exact payload copy set bound into the commit key before
+        # submission.  Reconciliation credits only this frozen set.
         planned_copies = tuple(
             recovery_mod.PublishedCopy(
                 topic,
@@ -1241,7 +1243,6 @@ def _flush(
             raise recovery_mod.UnsupportedRecoveryTransformError(
                 f"sink published {records_written} of {pending_records} rows; refusing to credit unproven copies"
             )
-        recovery.record_published_copies(attempt, published)
         recovery.commit_flush(attempt, published_copies=published)
         recovery.advance_checkpoints(sorted(offsets))
         tp_offsets = []
@@ -1397,12 +1398,9 @@ def _recovery_partition_eof(
         raise recovery_mod.UnsupportedRecoveryTransformError(
             f"Kafka reported partition EOF for {topic} [{partition}] at {offset} without a validated start position"
         )
-    if offset < expected:
-        raise recovery_mod.UnsupportedRecoveryTransformError(
-            f"Kafka reported partition EOF for {topic} [{partition}] at {offset} behind validated position "
-            f"{expected}; refusing to rewind or replay in recovery mode"
-        )
-    if offset == expected:
+    if offset <= expected:
+        # A stale EOF notification can arrive for an already-validated
+        # position; it carries no new sparse tail.
         return False
     # The EOF event's offset is the broker-confirmed next fetch position.
     # Everything from the last handled position up to it is a sparse tail

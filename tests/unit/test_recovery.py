@@ -194,7 +194,9 @@ def _mark_committed(
     copy_id: str | None = None,
 ) -> PublishedCopy:
     copy = _copy(topic, partition, offset, copy_id)
-    attempt = ledger.begin_flush(token, [(topic, partition, offset, offset)], planned_copies=[copy], exact=True)
+    ranges = [(topic, partition, offset, offset)]
+    key = derive_commit_key(token.scope, ranges, planned_copies=[copy])
+    attempt = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=[copy], exact=True)
     ledger.mark_submitted(token, attempt)
     ledger.mark_committed(token, attempt, published_copies=[copy])
     return copy
@@ -276,10 +278,12 @@ class TestOwnershipFencing:
         ledger = RecoveryLedger(tmp_path / "state.db")
         token = ledger.acquire(_scope(), "w1")
         planned = [_copy("events", 0, offset) for offset in (10, 11, 12)]
+        ranges = [("events", 0, 10, 12)]
+        key = derive_commit_key(token.scope, ranges, planned_copies=planned)
         first = ledger.begin_flush(
             token,
-            [("events", 0, 10, 12)],
-            commit_key="key-1",
+            ranges,
+            commit_key=key,
             planned_copies=planned,
             exact=True,
         )
@@ -293,8 +297,8 @@ class TestOwnershipFencing:
             )
         retry = ledger.begin_flush(
             token,
-            [("events", 0, 10, 12)],
-            commit_key="key-1",
+            ranges,
+            commit_key=key,
             planned_copies=planned,
             exact=True,
         )
@@ -307,10 +311,11 @@ class TestOwnershipFencing:
         scope = _scope()
         token = ledger.acquire(scope, "w1")
         planned = [_copy("events", 0, offset) for offset in (10, 11, 12)]
+        ranges = [("events", 0, 10, 12)]
         first = ledger.begin_flush(
             token,
-            [("events", 0, 10, 12)],
-            commit_key="key-1",
+            ranges,
+            commit_key=derive_commit_key(scope, ranges, planned_copies=planned),
             planned_copies=planned,
             exact=True,
         )
@@ -916,10 +921,12 @@ class TestCheckpointRecovery:
         ledger = RecoveryLedger(tmp_path / "state.db")
         token = ledger.acquire(_scope(), "w1")
         planned = [_copy("events", 0, offset) for offset in (10, 11, 12)]
+        ranges = [("events", 0, 10, 12)]
+        key = derive_commit_key(_scope(), ranges, planned_copies=planned)
         attempt = ledger.begin_flush(
             token,
-            [("events", 0, 10, 12)],
-            commit_key="key-1",
+            ranges,
+            commit_key=key,
             planned_copies=planned,
             exact=True,
         )
@@ -934,8 +941,8 @@ class TestCheckpointRecovery:
             )
         retry = ledger.begin_flush(
             token,
-            [("events", 0, 10, 12)],
-            commit_key="key-1",
+            ranges,
+            commit_key=key,
             planned_copies=planned,
             exact=True,
         )
@@ -1355,10 +1362,11 @@ class TestPublishedCopyCredit:
         token = ledger.acquire(_scope(), "w1")
         ledger.record_delivery(token, "events", 0, 10, ["c1", "c2"])
         planned = [PublishedCopy("events", 0, 10, "c1"), PublishedCopy("events", 0, 10, "c2")]
+        ranges = [("events", 0, 10, 10)]
         attempt = ledger.begin_flush(
             token,
-            [("events", 0, 10, 10)],
-            commit_key="key-1",
+            ranges,
+            commit_key=derive_commit_key(token.scope, ranges, planned_copies=planned),
             planned_copies=planned,
             exact=True,
         )
@@ -1437,32 +1445,116 @@ class TestPublishedCopyCredit:
         assert ctrl.ledger.committed_intervals(scope, "events", 0) == [(10, 10)]
         ctrl.close()
 
-    def test_controller_open_reconciles_persisted_publication_subset(self, tmp_path):
+    def test_controller_open_reconciles_exact_submitted_set_after_crash_without_post_submit_writes(self, tmp_path):
         clock = _Clock(100.0)
         scope = _scope()
         path = tmp_path / "state.db"
         ledger = RecoveryLedger(path, now=clock)
         token = ledger.acquire(scope, "w1")
-        ledger.record_delivery(token, "events", 0, 10, ["c1", "c2"])
-        planned = [PublishedCopy("events", 0, 10, "c1"), PublishedCopy("events", 0, 10, "c2")]
-        key = derive_commit_key(scope, [("events", 0, 10, 10)], planned_copies=planned)
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        ledger.record_delivery(token, "events", 0, 11, ["c2"])
+        ledger.record_outside_selection(token, "events", 0, 10, reason="not selected")
+        # Only c2 is in the exact payload submitted under the receipt key.
+        planned = [PublishedCopy("events", 0, 11, "c2")]
+        ranges = [("events", 0, 10, 11)]
+        key = derive_commit_key(scope, ranges, planned_copies=planned)
         attempt = ledger.begin_flush(
             token,
-            [("events", 0, 10, 10)],
+            ranges,
             commit_key=key,
             planned_copies=planned,
             exact=True,
         )
         ledger.mark_submitted(token, attempt)
-        ledger.record_outside_selection(token, "events", 0, 10, reason="not selected")
-        ledger.record_published_copies(token, attempt, [planned[1]])
+        # Hard crash after the catalog commit but before any post-submit
+        # ledger write: reconciliation must credit only the exact submitted
+        # set and must not turn the omitted delivered copy into committed.
         ledger.close()
 
         sink = _FakeSink(scope, outcomes=["committed"])
         ctrl = RecoveryController.open(path, sink, "w2", now=clock, reconcile_wait_s=0)
         assert [a.flush_id for a in sink.reconcile_calls] == [attempt.flush_id]
-        assert ctrl.is_committed("events", 0, 10)
-        assert ctrl.checkpoint("events", 0).committed_offset == 11
+        assert ctrl.is_committed("events", 0, 11)
+        assert not ctrl.is_committed("events", 0, 10)
+        assert ctrl.checkpoint("events", 0).committed_offset == 12
+        assert ctrl.ledger.committed_intervals(scope, "events", 0) == [(11, 11)]
+        ctrl.close()
+
+    def test_mark_committed_rejects_publication_subset_of_exact_submitted_set(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        ledger.record_delivery(token, "events", 0, 10, ["c1", "c2"])
+        planned = [PublishedCopy("events", 0, 10, "c1"), PublishedCopy("events", 0, 10, "c2")]
+        ranges = [("events", 0, 10, 10)]
+        key = derive_commit_key(token.scope, ranges, planned_copies=planned)
+        attempt = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=planned, exact=True)
+        ledger.mark_submitted(token, attempt)
+        ledger.record_outside_selection(token, "events", 0, 10, reason="not selected")
+        with pytest.raises(UnsupportedRecoveryTransformError, match="exact submitted copy set"):
+            ledger.mark_committed(token, attempt, published_copies=[planned[1]])
+        assert ledger._conn.execute("SELECT count(*) FROM outcomes WHERE outcome = 'committed'").fetchone()[0] == 0
+        assert ledger.advance_checkpoint(token, "events", 0) == 10
+        ledger.close()
+
+    def test_mark_submitted_rejects_commit_key_not_bound_to_exact_submitted_set(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        copy = _copy("events", 0, 10)
+        attempt = ledger.begin_flush(
+            token,
+            [("events", 0, 10, 10)],
+            commit_key="unbound-key",
+            planned_copies=[copy],
+            exact=True,
+        )
+        with pytest.raises(UnsupportedRecoveryTransformError, match="commit key does not bind"):
+            ledger.mark_submitted(token, attempt)
+        assert (
+            ledger._conn.execute("SELECT state FROM flushes WHERE flush_id = ?", (attempt.flush_id,)).fetchone()[0]
+            == "preparing"
+        )
+        ledger.close()
+
+    def test_record_already_handled_rejects_copy_in_submitted_plan(self, tmp_path):
+        scope = _scope()
+        path = tmp_path / "state.db"
+        ledger = RecoveryLedger(path)
+        token = ledger.acquire(scope, "w1")
+        copy = PublishedCopy("events", 0, 10, "c1")
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        ranges = [("events", 0, 10, 10)]
+        key = derive_commit_key(scope, ranges, planned_copies=[copy])
+        first = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=[copy], exact=True)
+        ledger.mark_committed(token, first, published_copies=[copy])
+        ledger.record_delivery(token, "events", 0, 11, ["c1"])
+        retry_ranges = [("events", 0, 11, 11)]
+        retry_copy = PublishedCopy("events", 0, 11, "c1")
+        retry_key = derive_commit_key(scope, retry_ranges, planned_copies=[retry_copy])
+        submitted = ledger.begin_flush(
+            token, retry_ranges, commit_key=retry_key, planned_copies=[retry_copy], exact=True
+        )
+        ledger.mark_submitted(token, submitted)
+        with pytest.raises(OutcomeConflictError, match="submitted flush plan"):
+            ledger.record_already_handled(
+                token,
+                "events",
+                0,
+                11,
+                "c1",
+                reason="committed-copy:events:0:10:c1",
+            )
+        assert (
+            ledger._conn.execute(
+                "SELECT count(*) FROM outcomes WHERE offset_value = 11 AND outcome = 'already_handled'"
+            ).fetchone()[0]
+            == 0
+        )
+        ledger.close()
+
+        sink = _FakeSink(scope, outcomes=["committed"])
+        ctrl = RecoveryController.open(path, sink, "w2", reconcile_wait_s=0)
+        assert ctrl.is_committed("events", 0, 11)
+        assert ctrl.checkpoint("events", 0).committed_offset == 12
         ctrl.close()
 
     def test_non_exact_attempt_cannot_be_committed(self, tmp_path):
@@ -1631,7 +1723,9 @@ class TestCommitReconciliation:
         scope = _scope()
         ledger = RecoveryLedger(tmp_path / "state.db")
         token = ledger.acquire(scope, "w1")
-        attempt = ledger.begin_flush(token, [("events", 0, 10, 10)], exact=True)
+        ranges = [("events", 0, 10, 10)]
+        key = derive_commit_key(scope, ranges, planned_copies=[])
+        attempt = ledger.begin_flush(token, ranges, commit_key=key, exact=True)
         ledger.mark_submitted(token, attempt)
         with pytest.raises(OutcomeConflictError, match="uncertain"):
             ledger.mark_aborted(token, attempt)
@@ -1708,7 +1802,9 @@ class TestCommitReconciliation:
         sink = _FakeSink(scope)
         ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
         ctrl.ensure_bound(sink)
-        attempt = ctrl.begin_flush([("events", 0, 1, 2)], commit_key="key-1")
+        ranges = [("events", 0, 1, 2)]
+        key = derive_commit_key(scope, ranges, planned_copies=[])
+        attempt = ctrl.begin_flush(ranges, commit_key=key)
         ctrl.mark_submitted(attempt)
         ctrl.close()
 
@@ -1722,7 +1818,9 @@ class TestCommitReconciliation:
         sink = _FakeSink(scope)
         ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
         ctrl.ensure_bound(sink)
-        attempt = ctrl.begin_flush([("events", 0, 1, 2)], commit_key="key-1")
+        ranges = [("events", 0, 1, 2)]
+        key = derive_commit_key(scope, ranges, planned_copies=[])
+        attempt = ctrl.begin_flush(ranges, commit_key=key)
         ctrl.mark_submitted(attempt)
         ctrl.close()
 
@@ -1736,7 +1834,9 @@ class TestCommitReconciliation:
         sink = _FakeSink(scope, outcomes=["committed"])
         ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
         ctrl.ensure_bound(sink)
-        attempt = ctrl.begin_flush([("events", 0, 1, 2)], commit_key="key-1")
+        ranges = [("events", 0, 1, 2)]
+        key = derive_commit_key(scope, ranges, planned_copies=[])
+        attempt = ctrl.begin_flush(ranges, commit_key=key)
         ctrl.mark_submitted(attempt)
         ctrl.close()
 
@@ -2406,8 +2506,7 @@ class TestRecoveryPartitionEOF:
         expected = {("events", 0): 11}
         assert not _recovery_partition_eof(recovery, self._msg("events", 0, 11), expected)
         recovery.record_sparse_range.assert_not_called()
-        with pytest.raises(UnsupportedRecoveryTransformError, match="behind validated position"):
-            _recovery_partition_eof(recovery, self._msg("events", 0, 10), expected)
+        assert not _recovery_partition_eof(recovery, self._msg("events", 0, 10), expected)
         with pytest.raises(UnsupportedRecoveryTransformError, match="without a validated start"):
             _recovery_partition_eof(recovery, self._msg("events", 1, 12), expected)
         with pytest.raises(UnsupportedRecoveryTransformError, match="invalid partition EOF"):
