@@ -583,30 +583,6 @@ def derive_staged_commit_key(
     return str(uuid.UUID(bytes=hasher.digest()[:16], version=5))
 
 
-def staged_commit_key_matches(
-    commit_key: str | None,
-    *,
-    catalog: str,
-    namespace: str,
-    table: str,
-    table_uuid: str | None,
-    kafka_offsets: Iterable[Iterable[object]] | None,
-    identities: Iterable[Iterable[object]] | None = None,
-    stream_identity: str | None = None,
-) -> bool:
-    """Whether ``commit_key`` names this exact staged publication plan."""
-    expected = derive_staged_commit_key(
-        catalog=catalog,
-        namespace=namespace,
-        table=table,
-        table_uuid=table_uuid,
-        kafka_offsets=kafka_offsets,
-        identities=identities,
-        stream_identity=stream_identity,
-    )
-    return commit_key is not None and expected is not None and commit_key == expected
-
-
 # The server's 422 when a key is replayed with a payload that is not the
 # one the receipt was written for: "idempotency_key reused with a
 # different request". Matched as a substring because it is a message,
@@ -2293,27 +2269,6 @@ class HoglakeSink:
             stream_identity=stream_identity,
         )
 
-    def staged_commit_key_matches(
-        self,
-        table_uuid: str | None,
-        kafka_offsets: tuple[tuple[str, int, int, int], ...] | None,
-        identities: Sequence[Sequence[object]] | None,
-        commit_key: str | None,
-        *,
-        stream_identity: str | None = None,
-    ) -> bool:
-        """Whether a key names this exact staged publication plan."""
-        return staged_commit_key_matches(
-            commit_key,
-            catalog=self._cfg.hoglake_catalog,
-            namespace=self._cfg.hoglake_namespace,
-            table=self._cfg.hoglake_table,
-            table_uuid=table_uuid,
-            kafka_offsets=kafka_offsets,
-            identities=identities,
-            stream_identity=stream_identity,
-        )
-
     def reconcile_staged_receipt(self, commit_key: str, *, expected_table_uuid: str | None = None) -> bool:
         """Read-only check of a durable staged publication receipt against the live table."""
         if not isinstance(commit_key, str) or not commit_key:
@@ -2335,6 +2290,21 @@ class HoglakeSink:
             return False
         status = self._prepared_receipt_status(commit_key)
         if status == "confirmed":
+            confirmed_uuid = self._live_destination_table_uuid()
+            if confirmed_uuid is None:
+                raise HoglakeSinkError(
+                    "live destination table is missing; refusing to confirm staged commit receipt",
+                    retryable=True,
+                )
+            if confirmed_uuid != live_uuid:
+                log.warning(
+                    "Live destination table changed from %s to %s while checking staged commit receipt; "
+                    "refusing to confirm it",
+                    live_uuid,
+                    confirmed_uuid,
+                )
+                self.reset_caches()
+                return False
             return True
         if status == "absent":
             return False
@@ -2443,6 +2413,22 @@ class HoglakeSink:
                 "refusing to clear prepared state or advance offsets",
                 retryable=True,
             )
+        confirmed_uuid = self._live_destination_table_uuid()
+        if confirmed_uuid is None:
+            raise HoglakeSinkError(
+                f"live destination table is missing; refusing to confirm prepared receipt for idempotency key {key}",
+                retryable=True,
+            )
+        if confirmed_uuid != live_uuid:
+            log.warning(
+                "Live destination table changed from %s to %s while checking prepared receipt for idempotency key %s; "
+                "refusing to confirm it",
+                live_uuid,
+                confirmed_uuid,
+                key,
+            )
+            self.reset_caches()
+            return None
         rows = self._prepared_rows
         self._observe_variant_rows()
         self._book_skipped()

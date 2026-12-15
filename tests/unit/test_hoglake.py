@@ -8320,6 +8320,54 @@ class TestStagedPreparedReconciliation:
         assert table.prepare_append_tables.call_count == 1
         assert len(lookup_calls) == 1
 
+    @patch("millpond.main.time")
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
+    def test_prepared_recreation_during_receipt_lookup_holds_without_commit(self, mock_metrics, mock_server, mock_time):
+        from millpond import main
+
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("response lost")]
+        conversion = self._conversion()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)],
+        )
+        offsets = (("events_json", 0, 0, 0),)
+
+        with pytest.raises(httpx.ReadTimeout):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        key = inner._prepared["idempotency_key"]
+        replacement = "0e0b6c8e-0000-0000-0000-000000000099"
+
+        def receipt_request(method, path, **kwargs):
+            if path.endswith("/" + key):
+                table.table_uuid = replacement
+                _set_info(table, _FakeInfo(columns=tuple(self._columns()), table_uuid=replacement))
+                return {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+            raise AssertionError((method, path))
+
+        client._request.side_effect = receipt_request
+        kafka = MagicMock()
+
+        with pytest.raises(staged.StagingGenerationHeld):
+            main._flush(
+                sink,
+                _cfg(),
+                kafka,
+                conversion.table,
+                100,
+                1,
+                {("events_json", 0): (0, 0)},
+                1.0,
+            )
+
+        kafka.commit.assert_not_called()
+        assert inner._prepared is not None
+        assert catalog.commit_prepared.call_count == 1
+        assert table.prepare_append_tables.call_count == 1
+
     def test_reconcile_prepared_missing_destination_does_not_create_table(self):
         inner, client, catalog, ns, table = _sink(columns=self._columns())
         catalog.commit_prepared.side_effect = [httpx.ReadTimeout("response lost")]
@@ -8342,6 +8390,73 @@ class TestStagedPreparedReconciliation:
 
         ns.create_table.assert_not_called()
         assert inner._prepared is not None
+
+    def test_reconcile_prepared_recreation_during_receipt_lookup_keeps_prepared_state(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("response lost")]
+        conversion = self._conversion()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)],
+        )
+        offsets = (("events_json", 0, 0, 0),)
+
+        with pytest.raises(httpx.ReadTimeout):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        key = inner._prepared["idempotency_key"]
+        replacement = "0e0b6c8e-0000-0000-0000-000000000099"
+
+        def receipt_request(method, path, **kwargs):
+            if path.endswith("/" + key):
+                table.table_uuid = replacement
+                _set_info(table, _FakeInfo(columns=tuple(self._columns()), table_uuid=replacement))
+                return {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+            raise AssertionError((method, path))
+
+        client._request.side_effect = receipt_request
+
+        assert inner.reconcile_prepared(offsets) is None
+
+        assert inner._prepared is not None
+        assert inner._table is None
+
+    def test_reconcile_staged_receipt_recreation_during_receipt_lookup_refuses(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        key = "staged-key"
+        replacement = "0e0b6c8e-0000-0000-0000-000000000099"
+
+        def receipt_request(method, path, **kwargs):
+            if path.endswith("/" + key):
+                table.table_uuid = replacement
+                _set_info(table, _FakeInfo(columns=tuple(self._columns()), table_uuid=replacement))
+                return {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+            raise AssertionError((method, path))
+
+        client._request.side_effect = receipt_request
+
+        assert inner.reconcile_staged_receipt(key, expected_table_uuid=TABLE_UUID) is False
+
+        assert inner._table is None
+
+    def test_reconcile_staged_receipt_missing_destination_after_receipt_lookup_refuses(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        key = "staged-key"
+        live_calls = 0
+
+        def live_request(method, path, **kwargs):
+            nonlocal live_calls
+            live_calls += 1
+            if live_calls == 1:
+                return {"table_uuid": TABLE_UUID}
+            raise NotFoundError("missing", status_code=404)
+
+        ns._catalog._client._request.side_effect = live_request
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+
+        with pytest.raises(hoglake.HoglakeSinkError, match="live destination table is missing"):
+            inner.reconcile_staged_receipt(key, expected_table_uuid=TABLE_UUID)
 
     def test_unknown_receipt_confirmation_fails_closed_without_resend(self):
         inner, client, catalog, ns, table = _sink(columns=self._columns())

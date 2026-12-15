@@ -945,8 +945,12 @@ class _FlushHold:
     def release(self, kafka, offsets: dict[tuple[str, int], tuple[int, int]], now: float) -> None:
         """The held flush was accepted (its offsets are committed): resume.
 
-        `offsets` is the flush's own (topic, partition) -> (first, last)
-        map, read BEFORE the loop clears it."""
+        `offsets` is the high-water range per partition over every delivery
+        buffered in this process (the released flush plus any deferred
+        batches and held deliveries), read BEFORE the loop clears or drains
+        them. Only the released flush's offsets are committed; seeking past
+        all buffered deliveries prevents Kafka from redelivering rows this
+        process still holds in memory."""
         if self._until is None:
             return
         if self._paused:
@@ -1438,6 +1442,13 @@ def main():
             elif table_offsets:
                 _merge_offset_ranges(offsets, table_offsets)
 
+        def buffered_resume_offsets() -> dict[tuple[str, int], tuple[int, int]]:
+            resume = dict(offsets)
+            for _table, deferred_offsets in staged_deferred:
+                _merge_offset_ranges(resume, deferred_offsets)
+            _merge_offsets(resume, staged_buffer.deliveries)
+            return resume
+
         hold = _FlushHold()
         while not shutdown:
             remaining = cfg.flush_interval_s - (time.monotonic() - last_flush)
@@ -1478,7 +1489,7 @@ def main():
                         last_lag_sample = now
                 else:
                     accept_staged_table(table, table_offsets)
-                    hold.release(kafka, offsets, now)
+                    hold.release(kafka, buffered_resume_offsets(), now)
 
             if msgs:
                 values = []
@@ -1597,7 +1608,7 @@ def main():
                         _update_lag_metrics(kafka, lag_admin, _held_lag_positions(offsets), cfg.auto_offset_reset)
                         last_lag_sample = now
                     continue
-                hold.release(kafka, offsets, time.monotonic())
+                hold.release(kafka, buffered_resume_offsets(), time.monotonic())
 
                 # Sample lag metrics periodically, not on every flush
                 now = time.monotonic()
