@@ -1846,6 +1846,7 @@ class StagedSink:
                 return replayed
             check_live_generation_after_reconcile()
         elif defer_staged_receipt and staged_key is not None and kafka_offsets:
+            check_live_generation_after_reconcile()
             try:
                 if staged_receipt_evidence_fn(staged_key, published, expected_table_uuid=generation):
                     self._accept_generation(generation)
