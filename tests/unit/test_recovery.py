@@ -746,6 +746,94 @@ class TestCheckpointRecovery:
         )
         ledger.close()
 
+    def test_begin_flush_rejects_planned_copy_with_verified_exclusion(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        selection = SealedSelection("purge-1", team_id=7, permanent=True)
+        ledger.record_verified_exclusion(
+            token,
+            "events",
+            0,
+            10,
+            "c1",
+            selection,
+            team_id=7,
+            source_clock_us=None,
+            source_clock_present=False,
+        )
+        with pytest.raises(OutcomeConflictError, match="verified exclusion"):
+            ledger.begin_flush(
+                token,
+                [("events", 0, 10, 10)],
+                planned_copies=[_copy("events", 0, 10, "c1")],
+                exact=True,
+            )
+        ledger.close()
+
+    def test_begin_flush_rejects_changed_boundary_overlapping_uncertain_attempt(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        planned = [_copy("events", 0, offset) for offset in (10, 11, 12)]
+        attempt = ledger.begin_flush(
+            token,
+            [("events", 0, 10, 12)],
+            commit_key="key-1",
+            planned_copies=planned,
+            exact=True,
+        )
+        ledger.mark_submitted(token, attempt)
+        with pytest.raises(UnsupportedRecoveryTransformError, match="uncertain range"):
+            ledger.begin_flush(
+                token,
+                [("events", 0, 10, 13)],
+                commit_key="key-2",
+                planned_copies=[*planned, _copy("events", 0, 13)],
+                exact=True,
+            )
+        retry = ledger.begin_flush(
+            token,
+            [("events", 0, 10, 12)],
+            commit_key="key-1",
+            planned_copies=planned,
+            exact=True,
+        )
+        assert retry.flush_id == attempt.flush_id
+        assert retry.state == "uncertain"
+        ledger.close()
+
+    def test_checkpoint_pruning_bounds_closed_committed_intervals(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        scope = _scope()
+        token = ledger.acquire(scope, "w1")
+        for offset in range(11):
+            if offset % 2 == 0:
+                copy = _copy("events", 0, offset)
+                ledger.record_delivery(token, "events", 0, offset, [copy.copy_id])
+                attempt = ledger.begin_flush(
+                    token,
+                    [("events", 0, offset, offset)],
+                    planned_copies=[copy],
+                    exact=True,
+                )
+                ledger.mark_committed(token, attempt, published_copies=[copy])
+            else:
+                ledger.record_sparse_range(
+                    token,
+                    "events",
+                    0,
+                    first_offset=offset,
+                    last_offset=offset,
+                    source_confirmed=True,
+                )
+            assert ledger.advance_checkpoint(token, "events", 0) == offset + 1
+        assert ledger.committed_intervals(scope, "events", 0) == [(10, 10)]
+        assert not ledger.is_committed(scope, "events", 0, 0)
+        assert ledger.is_committed(scope, "events", 0, 10)
+        with ledger._tx() as conn:
+            assert ledger._committed_overlap(conn, scope.key, (OffsetRange("events", 0, 0, 0),))
+        ledger.close()
+
     def test_generic_outcome_requires_plan_and_interval_evidence(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
         token = ledger.acquire(_scope(), "w1")
@@ -2310,7 +2398,12 @@ class TestMainFlushRecoveryPath:
                 pending_deliveries=[("events", 0, 10), ("events", 0, 12)],
             )
         assert ctrl.checkpoint("events", 0).committed_offset == 13
-        assert ledger.committed_intervals(scope, "events", 0) == [(10, 10), (12, 12)]
+        # The interval touching the checkpoint boundary survives; the closed
+        # proof behind the sparse gap is pruned while the checkpoint still
+        # blocks overlap through coverage.
+        assert ledger.committed_intervals(scope, "events", 0) == [(12, 12)]
+        assert not ledger.is_committed(scope, "events", 0, 10)
+        assert ledger.is_committed(scope, "events", 0, 12)
         assert not ledger.is_committed(scope, "events", 0, 11)
         ctrl.close()
 
