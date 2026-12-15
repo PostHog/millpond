@@ -261,23 +261,18 @@ class TestStagedConversion:
         assert result.table is not None
         assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["ok"]
 
-    def test_nested_duplicate_json_keys_do_not_change_identity_validation(self):
+    def test_nested_duplicate_json_keys_are_rejected(self):
         messages = [
-            orjson.dumps(
-                {
-                    "team_id": 7,
-                    "source_id": "s1",
-                    "copy_id": "c1",
-                    "properties": {"k": "v"},
-                }
-            ).replace(b'{"k":"v"}', b'{"k":"v","k":"w"}')
+            _message(source_id="s1", copy_id="c1", properties={"k": "v"}).replace(b'{"k":"v"}', b'{"k":"v","k":"w"}'),
+            _message(source_id="s2", copy_id="c2", properties={"k": 1}).replace(b'{"k":1}', b'{"k":1,"\\u006b":2}'),
+            _message(source_id="ok", copy_id="c3"),
         ]
 
         result = staged.convert(messages)
 
-        assert result.rejections == (None,)
+        assert result.rejections == (staged.REASON_DUPLICATE_JSON_KEY,) * 2 + (None,)
         assert result.table is not None
-        assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["s1"]
+        assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["ok"]
 
     def test_valid_records_match_normal_conversion(self):
         messages = [
@@ -318,17 +313,17 @@ class TestStagedConversion:
     def test_wide_array_digest_memory_stays_bounded(self):
         import tracemalloc
 
-        def peak(n):
-            value = list(range(n))
-            tracemalloc.start()
-            try:
-                staged._canonical_source_payload(value)
-                _, peak_bytes = tracemalloc.get_traced_memory()
-            finally:
-                tracemalloc.stop()
-            return peak_bytes
+        numbers = b",".join(str(index).encode("ascii") for index in range(100_000))
+        raw = b'{"team_id":7,"properties":[' + numbers + b"]}"
+        tracemalloc.start()
+        try:
+            digest = staged._canonical_raw_source_payload(raw)
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
 
-        assert peak(100_000) < 100_000
+        assert len(digest) == 64
+        assert peak_bytes < 100_000
 
     def test_payload_beyond_conversion_limits_is_rejected_per_message(self):
         deep = _nested_message(300, source_id="deep", copy_id="c1")
