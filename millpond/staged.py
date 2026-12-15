@@ -37,6 +37,8 @@ STAGED_TABLE_METADATA_VALUE = b"v1"
 MAX_CANONICAL_OBJECT_MEMBERS = 100_000
 MAX_CANONICAL_TOTAL_OBJECT_MEMBERS = 500_000
 MAX_CANONICAL_CONTAINERS = 100_000
+MAX_CANONICAL_SCALAR_ELEMENTS = 100_000
+MAX_CANONICAL_NUMBER_BYTES = 64 * 1024
 MAX_SCAN_FAILURE_PARSE_BYTES = 64 * 1024
 INSERTED_AT_COLUMN = "inserted_at"
 SOURCE_INSERTED_AT_VERSION_COLUMN = "_source_inserted_at_version"
@@ -227,6 +229,8 @@ def _normalize_inserted_at(value: object) -> tuple[bool, datetime | None]:
 
 
 def _canonical_json_number(token: bytes) -> bytes:
+    if len(token) > MAX_CANONICAL_NUMBER_BYTES:
+        raise _CanonicalPayloadLimitError("JSON number token limit exceeded")
     try:
         number = Decimal(token.decode("ascii"))
         sign, digits, exponent = number.as_tuple()
@@ -250,6 +254,7 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
     captured: bytes | None = None
     total_object_members = 0
     container_count = 0
+    scalar_array_elements = 0
 
     def consume_container() -> None:
         nonlocal container_count
@@ -263,6 +268,7 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
         return index
 
     def scan_into(index: int, target, *, top_level: bool = False) -> int:
+        nonlocal scalar_array_elements
         index = skip_ws(index)
         if index >= len(raw):
             raise ValueError("missing JSON value")
@@ -285,7 +291,14 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
                 target.update(b"e")
                 return index + 1
             while True:
-                index = scan_into(index, target)
+                element_index = skip_ws(index)
+                if element_index >= len(raw):
+                    raise ValueError("unterminated JSON array")
+                if raw[element_index] not in (0x7B, 0x5B):
+                    if scalar_array_elements >= MAX_CANONICAL_SCALAR_ELEMENTS:
+                        raise _CanonicalPayloadLimitError("JSON scalar array element limit exceeded")
+                    scalar_array_elements += 1
+                index = scan_into(element_index, target)
                 index = skip_ws(index)
                 if index >= len(raw):
                     raise ValueError("unterminated JSON array")
@@ -308,6 +321,8 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
         end = index
         while end < len(raw) and raw[end] not in b" \t\r\n,]}":
             end += 1
+            if end - index > MAX_CANONICAL_NUMBER_BYTES:
+                raise _CanonicalPayloadLimitError("JSON number token limit exceeded")
         token = raw[index:end]
         if not token:
             raise ValueError("missing JSON value")

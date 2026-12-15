@@ -485,6 +485,46 @@ class TestStagedConversion:
         assert result.table is None
         assert result.rejections == (staged.REASON_UNSUPPORTED_PAYLOAD,)
 
+    def test_scalar_array_budget_is_cumulative_across_nested_arrays(self, monkeypatch):
+        monkeypatch.setattr(staged, "MAX_CANONICAL_SCALAR_ELEMENTS", 4)
+        assert len(staged._canonical_raw_source_payload(b'{"a":[[1,2],[3,4]]}')) == 64
+        with pytest.raises(ValueError, match="scalar array element limit"):
+            staged._canonical_raw_source_payload(b'{"a":[[1,2],[3,4,5]]}')
+
+    def test_scalar_array_budget_rejects_through_convert_before_parse(self, monkeypatch):
+        from millpond import arrow_converter
+
+        monkeypatch.setattr(staged, "MAX_CANONICAL_SCALAR_ELEMENTS", 3)
+        raw = b'{"uuid":"a","team_id":7,"source_id":"s1","copy_id":"c1","properties":["a","b","c","d"]}'
+
+        def fail_parse(_raw):
+            raise AssertionError("over-budget scalar array must not materialize JSON")
+
+        monkeypatch.setattr(arrow_converter, "parse_message_raw", fail_parse)
+        result = staged.convert([raw])
+
+        assert result.table is None
+        assert result.rejections == (staged.REASON_UNSUPPORTED_PAYLOAD,)
+
+    def test_numeric_token_limit_rejects_through_convert_before_parse(self, monkeypatch):
+        from millpond import arrow_converter
+
+        monkeypatch.setattr(staged, "MAX_CANONICAL_NUMBER_BYTES", 16)
+        raw = b'{"uuid":"a","team_id":7,"source_id":"s1","copy_id":"c1","properties":{"n":' + b"1" * 17 + b"}}"
+        with pytest.raises(ValueError, match="number token limit"):
+            staged._canonical_raw_source_payload(raw)
+        with pytest.raises(ValueError, match="number token limit"):
+            staged._canonical_json_number(b"1" * 17)
+
+        def fail_parse(_raw):
+            raise AssertionError("over-limit number must not materialize JSON")
+
+        monkeypatch.setattr(arrow_converter, "parse_message_raw", fail_parse)
+        result = staged.convert([raw])
+
+        assert result.table is None
+        assert result.rejections == (staged.REASON_UNSUPPORTED_PAYLOAD,)
+
     def test_payload_beyond_conversion_limits_is_rejected_per_message(self):
         deep = _nested_message(300, source_id="deep", copy_id="c1")
         valid = _message(uuid="b", source_id="s2", copy_id="c2")
