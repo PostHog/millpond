@@ -5,6 +5,12 @@ Staged rows preserve the source record's immutable opaque ``source_id`` and
 ``inserted_at``, including an explicit null. Receipts are keyed by
 ``(team_id, target_generation, source_id, copy_id)``; matching never uses event
 UUIDs or the sink's flush-time ``_inserted_at``.
+
+Payloads above the canonical scan budgets (object members, containers, scalar
+array elements, numeric token length) or the projected Arrow batch budget are
+rejected as ``unsupported_payload``. Any staged rejection holds the whole flush
+under ``staging_conversion`` until the offending payload is removed or the
+budget is changed.
 """
 
 from __future__ import annotations
@@ -1037,6 +1043,13 @@ class StagingConversionHeld(FlushHeld):
     errors_total_type = "staging_conversion"
 
 
+class StagingGenerationHeld(FlushHeld):
+    """The destination incarnation changed while a staged flush was pending."""
+
+    hold_reason = "staging_generation"
+    errors_total_type = "staging_generation"
+
+
 def _rejection_summary_from_table(table: pa.Table) -> str | None:
     summaries: list[str] = []
     metadata = table.schema.metadata or {}
@@ -1062,13 +1075,6 @@ def _rejection_summary_from_table(table: pa.Table) -> str | None:
             summaries.append("invalid rejection marker")
     unique = list(dict.fromkeys(summary for summary in summaries if summary))
     return "; ".join(unique) if unique else None
-
-
-class StagingGenerationHeld(FlushHeld):
-    """The destination table incarnation changed after staged receipts were bound."""
-
-    hold_reason = "staging_generation"
-    errors_total_type = "staging_generation"
 
 
 def _published_schema(schema: pa.Schema) -> pa.Schema:
@@ -1097,18 +1103,23 @@ class StagedSink:
         self,
         sink,
         *,
+        target_generation: str | None = None,
         receipt_lookup: Callable[[Iterable[ReceiptKey]], Iterable[Receipt | Mapping[str, object]]],
     ) -> None:
         if not callable(receipt_lookup):
             raise TypeError("StagedSink requires a callable receipt_lookup")
+        if target_generation is not None:
+            _validate_target_generation(target_generation)
         require_columns = getattr(sink, "require_columns", None)
         if require_columns is None:
             raise TypeError("StagedSink requires a sink that supports require_columns()")
         if (
             getattr(sink, "prepare_staged_generation", None) is None
             and getattr(sink, "staged_generation", None) is None
+            and getattr(sink, "live_staged_generation", None) is None
+            and target_generation is None
         ):
-            raise TypeError("StagedSink requires a sink that reports its destination table generation")
+            raise TypeError("StagedSink requires target_generation or a sink that reports its destination generation")
         self._required_columns = {
             TEAM_ID_COLUMN: pa.int64(),
             INSERTED_AT_COLUMN: INSERTED_AT_TYPE,
@@ -1122,6 +1133,7 @@ class StagedSink:
         if require_row_exact is not None:
             require_row_exact()
         self._sink = sink
+        self._target_generation = target_generation
         self._receipt_lookup = receipt_lookup
         owner = getattr(receipt_lookup, "__self__", None)
         timeout_s = getattr(receipt_lookup, "timeout_s", None)
@@ -1197,21 +1209,55 @@ class StagedSink:
         if expected_generation is not None:
             pinned = getattr(self._sink, "prepare_pinned_generation", None)
             if callable(pinned):
-                return self._accept_generation(pinned(expected_generation))
-        prepare = getattr(self._sink, "prepare_staged_generation", None)
-        if prepare is not None:
-            if expected_generation is not None:
+                try:
+                    pinned_generation = pinned(expected_generation)
+                except Exception as exc:
+                    if getattr(exc, "generation_changed", False):
+                        raise StagingGenerationHeld(str(exc)) from None
+                    raise
+                if pinned_generation != expected_generation:
+                    raise StagingGenerationHeld(
+                        f"destination table generation changed from {expected_generation} to {pinned_generation}; "
+                        "refusing staged publication against a recreated destination"
+                    )
+                return self._accept_generation(pinned_generation)
+            prepare = getattr(self._sink, "prepare_staged_generation", None)
+            if prepare is not None:
                 try:
                     parameters = inspect.signature(prepare).parameters
                 except (TypeError, ValueError):
                     parameters = {}
-                if "expected_table_uuid" in parameters:
-                    return self._accept_generation(prepare(schema, expected_table_uuid=expected_generation))
-            return self._accept_generation(prepare(schema))
+                try:
+                    if "expected_table_uuid" in parameters:
+                        generation = prepare(schema, expected_table_uuid=expected_generation)
+                    else:
+                        generation = prepare(schema)
+                except Exception as exc:
+                    if getattr(exc, "generation_changed", False):
+                        raise StagingGenerationHeld(str(exc)) from None
+                    raise
+                if generation != expected_generation:
+                    raise StagingGenerationHeld(
+                        f"destination table generation changed from {expected_generation} to {generation}; "
+                        "refusing staged publication against a recreated destination"
+                    )
+                return self._accept_generation(generation)
+            return self._accept_generation(expected_generation)
+        prepare = getattr(self._sink, "prepare_staged_generation", None)
+        if prepare is not None:
+            try:
+                return self._accept_generation(prepare(schema))
+            except Exception as exc:
+                if getattr(exc, "generation_changed", False):
+                    raise StagingGenerationHeld(str(exc)) from None
+                raise
         getter = getattr(self._sink, "staged_generation", None)
         if getter is None:
             raise StagingGenerationHeld("destination sink cannot report its table generation")
-        return self._accept_generation(getter())
+        generation = getter()
+        if generation is None:
+            raise StagingGenerationHeld("live destination table is missing; refusing staged publication")
+        return self._accept_generation(generation)
 
     def commit_key(self, scope, kafka_offsets, planned_copies=None):
         """Staged-only publication key bound to the live generation and planned copies.
@@ -1304,6 +1350,23 @@ class StagedSink:
         live_generation_fn = getattr(self._sink, "live_staged_generation", None)
         staged_receipt_fn = getattr(self._sink, "reconcile_staged_receipt", None)
         staged_key_supported = callable(staged_key_fn) and callable(live_generation_fn) and callable(staged_receipt_fn)
+        pinned_generation = (
+            expected_uuid if expected_uuid is not None else (self._generation or self._target_generation)
+        )
+        if (
+            expected_uuid is not None
+            and self._target_generation is not None
+            and expected_uuid != self._target_generation
+        ):
+            raise StagingGenerationHeld(
+                f"destination table generation is {self._target_generation!r}, but this staged flush is pinned "
+                f"to {expected_uuid!r}; refusing receipt lookup or publication"
+            )
+        if expected_uuid is not None and self._generation is not None and expected_uuid != self._generation:
+            raise StagingGenerationHeld(
+                f"destination table generation changed from {self._generation} to {expected_uuid}; "
+                "refusing receipt lookup or publication"
+            )
         staged_key = commit_key
         staged_key_generation: str | None = None
         live_generation: str | None = None
@@ -1325,16 +1388,23 @@ class StagedSink:
                 decoded_generation = generation
             return decoded_row_keys, decoded_identities
 
+        if pinned_generation is not None and callable(live_generation_fn):
+            live_generation = live_generation_fn()
+            if live_generation != pinned_generation:
+                raise StagingGenerationHeld(
+                    f"destination table generation is {live_generation!r}, but this staged flush is pinned "
+                    f"to {pinned_generation!r}; refusing receipt lookup or publication"
+                )
         if commit_key is not None:
             if not staged_key_supported or not kafka_offsets:
                 raise StagingEvidenceHeld("explicit staged commit key requires a live staged sink with Kafka offsets")
             if commit_plan is None:
                 raise StagingEvidenceHeld("explicit staged commit key requires an exact verified copy plan")
             live_generation = live_generation_fn()
-            if expected_uuid is not None and live_generation != expected_uuid:
+            if pinned_generation is not None and live_generation != pinned_generation:
                 raise StagingGenerationHeld(
                     f"destination table generation is {live_generation!r}, but this staged flush is pinned "
-                    f"to {expected_uuid!r}; refusing receipt lookup or publication"
+                    f"to {pinned_generation!r}; refusing receipt lookup or publication"
                 )
             if live_generation is None:
                 raise StagingGenerationHeld(
@@ -1370,10 +1440,10 @@ class StagedSink:
         if staged_key is None and staged_key_supported and kafka_offsets:
             if live_generation is None:
                 live_generation = live_generation_fn()
-            if expected_uuid is not None and live_generation != expected_uuid:
+            if pinned_generation is not None and live_generation != pinned_generation:
                 raise StagingGenerationHeld(
                     f"destination table generation is {live_generation!r}, but this staged flush is pinned "
-                    f"to {expected_uuid!r}; refusing receipt lookup or publication"
+                    f"to {pinned_generation!r}; refusing receipt lookup or publication"
                 )
             if live_generation is not None:
                 _batch_row_keys, identities = decode_staged_rows(live_generation)
@@ -1390,8 +1460,8 @@ class StagedSink:
         reconcile = getattr(self._sink, "reconcile_prepared", None)
         if reconcile is not None and kafka_offsets and (not staged_key_supported or staged_key is not None):
             reconcile_kwargs = {}
-            if expected_uuid is not None:
-                reconcile_kwargs["expected_table_uuid"] = expected_uuid
+            if pinned_generation is not None:
+                reconcile_kwargs["expected_table_uuid"] = pinned_generation
             if staged_key is not None:
                 reconcile_kwargs["commit_key"] = staged_key
             self._inner_write_attempted = True
@@ -1404,10 +1474,10 @@ class StagedSink:
         if staged_key_supported and kafka_offsets:
             if live_generation is None:
                 live_generation = live_generation_fn()
-            if expected_uuid is not None and live_generation != expected_uuid:
+            if pinned_generation is not None and live_generation != pinned_generation:
                 raise StagingGenerationHeld(
                     f"destination table generation is {live_generation!r}, but this staged flush is pinned "
-                    f"to {expected_uuid!r}; refusing receipt lookup or publication"
+                    f"to {pinned_generation!r}; refusing receipt lookup or publication"
                 )
             if live_generation is not None:
                 if staged_key is not None and staged_receipt_fn(staged_key, expected_table_uuid=live_generation):
@@ -1417,12 +1487,14 @@ class StagedSink:
                 raise StagingGenerationHeld(
                     "live destination table is missing; refusing to reconcile an explicit staged commit key"
                 )
-        bind_expected = expected_uuid if expected_uuid is not None else (staged_key_generation or live_generation)
+        bind_expected = (
+            pinned_generation if pinned_generation is not None else (staged_key_generation or live_generation)
+        )
         generation = self._bind_generation(
             _published_schema(batch.schema),
             expected_generation=bind_expected,
         )
-        if staged_key_supported and kafka_offsets:
+        if callable(staged_key_fn) and kafka_offsets:
             if staged_key_generation is not None and staged_key_generation != generation:
                 raise StagingGenerationHeld(
                     f"destination table generation changed from {staged_key_generation} to {generation}; "
@@ -1470,10 +1542,17 @@ class StagedSink:
         drop = [name for name in _PRIVATE_COLUMNS if name in joined.ready.column_names]
         published = joined.ready.drop_columns(drop)
         inner_write_kwargs = dict(write_kwargs)
-        if staged_key_supported and staged_key is not None:
+        if staged_key is not None and callable(staged_key_fn):
             inner_write_kwargs["commit_key"] = staged_key
+        if callable(staged_key_fn):
+            inner_write_kwargs["expected_table_uuid"] = generation
         self._inner_write_attempted = True
-        return self._sink.write(published, **inner_write_kwargs)
+        try:
+            return self._sink.write(published, **inner_write_kwargs)
+        except Exception as exc:
+            if getattr(exc, "generation_changed", False):
+                raise StagingGenerationHeld(str(exc)) from None
+            raise
 
     def prepare_scope(self, batch_schema: pa.Schema):
         inner = getattr(self._sink, "prepare_scope", None)

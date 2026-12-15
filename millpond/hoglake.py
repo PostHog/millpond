@@ -1080,9 +1080,10 @@ class HoglakeSinkError(RuntimeError):
     partition spec changing under an already-prepared payload.
     """
 
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    def __init__(self, message: str, *, retryable: bool = False, generation_changed: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.generation_changed = generation_changed
 
 
 def is_retryable(exc: BaseException) -> bool:
@@ -2538,7 +2539,8 @@ class HoglakeSink:
                 if prepared_for != expected_table_uuid:
                     raise HoglakeSinkError(
                         f"prepared payload targets table_uuid {prepared_for}, but this flush pins "
-                        f"generation {expected_table_uuid}; refusing to replay it"
+                        f"generation {expected_table_uuid}; refusing to replay it",
+                        generation_changed=True,
                     )
             if commit_key is None or self._prepared.get("idempotency_key") == commit_key:
                 return self._commit_prepared()
@@ -2556,7 +2558,8 @@ class HoglakeSink:
         if expected_table_uuid is not None and self._table_uuid != expected_table_uuid:
             raise HoglakeSinkError(
                 f"destination table generation changed to {self._table_uuid}, but this flush pins "
-                f"{expected_table_uuid}; refusing to prepare or commit"
+                f"{expected_table_uuid}; refusing to prepare or commit",
+                generation_changed=True,
             )
         key = commit_key or self._flush_key(self._table_uuid, kafka_offsets)
         batch = self._evolve_and_align(table, batch)
@@ -2647,7 +2650,8 @@ class HoglakeSink:
             if expected_table_uuid is not None and self._live_info.table_uuid != expected_table_uuid:
                 raise HoglakeSinkError(
                     f"destination table generation changed to {self._live_info.table_uuid}, but this flush pins "
-                    f"{expected_table_uuid}; refusing to prepare under the predecessor's key"
+                    f"{expected_table_uuid}; refusing to prepare under the predecessor's key",
+                    generation_changed=True,
                 )
             batch = self._null_fill_missing(batch)
             return self._prepare(table, batch, key, facts, **prepare_kwargs)
@@ -3221,7 +3225,8 @@ class HoglakeSink:
         ):
             raise HoglakeSinkError(
                 f"destination table generation is {info.table_uuid}, but this flush pins "
-                f"{expected_table_uuid}; refusing to prepare"
+                f"{expected_table_uuid}; refusing to prepare",
+                generation_changed=True,
             )
         target = columns_to_arrow_schema(info.columns, variant="json")
         self._check_required_schema(target)
@@ -4270,7 +4275,8 @@ class HoglakeSink:
             if self._table_uuid != expected_table_uuid:
                 raise HoglakeSinkError(
                     f"destination table generation changed to {self._table_uuid}, but this flush pins "
-                    f"{expected_table_uuid}; refusing to prepare or commit"
+                    f"{expected_table_uuid}; refusing to prepare or commit",
+                    generation_changed=True,
                 )
             return self._table
         cfg = self._cfg
@@ -4279,19 +4285,22 @@ class HoglakeSink:
         except NotFoundError as e:
             raise HoglakeSinkError(
                 f"destination table {cfg.hoglake_namespace}.{cfg.hoglake_table} is missing, "
-                f"but this flush pins generation {expected_table_uuid}; refusing to recreate it"
+                f"but this flush pins generation {expected_table_uuid}; refusing to recreate it",
+                generation_changed=True,
             ) from e
         if table.table_uuid != expected_table_uuid:
             raise HoglakeSinkError(
                 f"destination table generation changed to {table.table_uuid}, but this flush pins "
-                f"{expected_table_uuid}; refusing to prepare or commit"
+                f"{expected_table_uuid}; refusing to prepare or commit",
+                generation_changed=True,
             )
         log.info("Hoglake table %s.%s already exists", cfg.hoglake_namespace, cfg.hoglake_table)
         info = table.info(totals=False)
         if info.table_uuid != expected_table_uuid:
             raise HoglakeSinkError(
                 f"destination table generation changed to {info.table_uuid}, but this flush pins "
-                f"{expected_table_uuid}; refusing to prepare or commit"
+                f"{expected_table_uuid}; refusing to prepare or commit",
+                generation_changed=True,
             )
         self._adopt_info(info)
         self._reconcile_specs(table, info)

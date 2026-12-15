@@ -8725,7 +8725,7 @@ class TestStagedPreparedReconciliation:
             return result
 
         monkeypatch.setattr(inner, "reconcile_staged_receipt", drop_after_probe)
-        with pytest.raises(hoglake.HoglakeSinkError, match="missing"):
+        with pytest.raises(staged.StagingGenerationHeld, match="missing"):
             sink.write(
                 conversion.table,
                 kafka_offsets=(("events_json", 0, 0, 0),),
