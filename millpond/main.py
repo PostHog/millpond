@@ -1270,6 +1270,26 @@ def _commit_kafka_offsets(kafka, tp_offsets: list[TopicPartition], *, verify=Non
             time.sleep(delay)
 
 
+def _commit_sparse_progress(recovery, kafka, sparse_progress, offsets, *, verify=None) -> list[TopicPartition]:
+    """Advance and commit checkpoints for partitions with sparse-only progress."""
+    if recovery is None or recovery.token is None or not sparse_progress:
+        return []
+    sparse_offsets = []
+    for topic, partition in sorted(sparse_progress):
+        if (topic, partition) in offsets:
+            continue
+        recovery.advance_checkpoint(topic, partition)
+        checkpoint = recovery.checkpoint(topic, partition)
+        if checkpoint is not None:
+            sparse_offsets.append(TopicPartition(topic, partition, checkpoint.committed_offset))
+        sparse_progress.discard((topic, partition))
+    if sparse_offsets:
+        _commit_kafka_offsets(kafka, sparse_offsets, verify=verify)
+        for tp in sparse_offsets:
+            metrics.last_committed_offset.labels(partition=str(tp.partition)).set(tp.offset)
+    return sparse_offsets
+
+
 def _flush(
     sink,
     cfg,
@@ -2383,19 +2403,13 @@ def main():
                 last_flush = time.monotonic()
 
             if recovery is not None and recovery.token is not None and sparse_progress:
-                sparse_offsets = []
-                for topic, partition in sorted(sparse_progress):
-                    if (topic, partition) in offsets:
-                        continue
-                    recovery.advance_checkpoint(topic, partition)
-                    checkpoint = recovery.checkpoint(topic, partition)
-                    if checkpoint is not None:
-                        sparse_offsets.append(TopicPartition(topic, partition, checkpoint.committed_offset))
-                    sparse_progress.discard((topic, partition))
-                if sparse_offsets:
-                    _commit_kafka_offsets(kafka, sparse_offsets, verify=verify_runtime_commit)
-                    for tp in sparse_offsets:
-                        metrics.last_committed_offset.labels(partition=str(tp.partition)).set(tp.offset)
+                _commit_sparse_progress(
+                    recovery,
+                    kafka,
+                    sparse_progress,
+                    offsets,
+                    verify=verify_runtime_commit,
+                )
 
     except Exception as exc:
         loop_error = exc
