@@ -4803,7 +4803,6 @@ class TestStagedSink:
 
         fresh_inner = HoglakeSink(cfg)
         fresh_sink = staged.StagedSink(fresh_inner, receipt_lookup=partial)
-        kafka = MagicMock()
         try:
             assert fresh_sink.write(conversion.table, kafka_offsets=offsets) == 0
         finally:
