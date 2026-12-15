@@ -79,6 +79,12 @@ def valid_receipt_id(value: object) -> bool:
     return len(encoded) <= MAX_RECEIPT_ID_BYTES
 
 
+def _validate_target_generation(value: object) -> str:
+    if not valid_receipt_id(value):
+        raise ValueError(f"target_generation must be a non-empty string of at most {MAX_RECEIPT_ID_BYTES} UTF-8 bytes")
+    return value
+
+
 @dataclass(frozen=True)
 class ReceiptKey:
     """Exact join key: canonical positive team ID plus opaque copy identifiers."""
@@ -490,6 +496,7 @@ def _validate_table(table: pa.Table) -> None:
 
 
 def _row_keys(table: pa.Table, target_generation: str) -> list[tuple[ReceiptKey | None, str | None]]:
+    _validate_target_generation(target_generation)
     team_ids = table.column(TEAM_ID_COLUMN).to_pylist()
     source_ids = table.column(SOURCE_ID_COLUMN).to_pylist()
     copy_ids = table.column(COPY_ID_COLUMN).to_pylist()
@@ -518,8 +525,7 @@ def _unique_receipt_keys(
 
 def receipt_keys(table: pa.Table | None, *, target_generation: str) -> tuple[ReceiptKey, ...]:
     """Unique receipt keys referenced by a staged table, in first-seen order."""
-    if not isinstance(target_generation, str) or target_generation == "":
-        raise ValueError("target_generation must be a non-empty string")
+    _validate_target_generation(target_generation)
     if table is None:
         return ()
     _validate_table(table)
@@ -540,6 +546,7 @@ def _plan_receipt_join(
     target_generation: str,
     row_keys: list[tuple[ReceiptKey | None, str | None]] | None = None,
 ) -> _ReceiptJoinPlan:
+    _validate_target_generation(target_generation)
     by_key: dict[ReceiptKey, list[_Evidence]] = {}
     for raw in receipts:
         receipt = _coerce_receipt(raw)
@@ -642,8 +649,7 @@ def join_receipts(
     the whole group. Ready rows carry ``inserted_at`` and
     ``_source_inserted_at_version = 1``.
     """
-    if not isinstance(target_generation, str) or target_generation == "":
-        raise ValueError("target_generation must be a non-empty string")
+    _validate_target_generation(target_generation)
     if table is None:
         return ReceiptJoin(None, None, ())
     _validate_table(table)
@@ -710,8 +716,7 @@ class StagedSink:
         target_generation: str,
         receipt_lookup: Callable[[Iterable[ReceiptKey]], Iterable[Receipt | Mapping[str, object]]],
     ) -> None:
-        if not isinstance(target_generation, str) or target_generation == "":
-            raise ValueError("target_generation must be a non-empty string")
+        _validate_target_generation(target_generation)
         require_columns = getattr(sink, "require_columns", None)
         if require_columns is None:
             raise TypeError("StagedSink requires a sink that supports require_columns()")

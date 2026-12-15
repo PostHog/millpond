@@ -19,6 +19,7 @@ from millpond import (
     logging_config,
     metrics,
     server,
+    staged,
 )
 from millpond import sink as sink_mod
 
@@ -988,6 +989,17 @@ def _flush(
     trigger="time",
 ):
     """Write to the sink, commit offsets, update metrics."""
+    if isinstance(consolidated, staged.StagedConversion):
+        counts = consolidated.rejection_counts()
+        if counts:
+            summary = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
+            raise staged.StagingConversionHeld(
+                f"holding flush of {len(consolidated.rejections)} message(s): "
+                f"{sum(counts.values())} rejected ({summary})"
+            )
+        if consolidated.table is None:
+            raise staged.StagingConversionHeld("holding flush of 0 converted row(s): staged buffer has no rows")
+        consolidated = consolidated.table
     consolidated = _apply_sort(consolidated, cfg)
 
     t0 = time.monotonic()

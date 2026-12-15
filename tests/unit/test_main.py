@@ -1496,6 +1496,107 @@ class TestFlushCommit:
         assert [(tp.partition, tp.offset) for tp in committed] == [(0, 101)]
 
 
+class TestStagedFlushBoundary:
+    @staticmethod
+    def _cfg(*, sort_by=None):
+        cfg = MagicMock()
+        cfg.destination = "ducklake"
+        cfg.sort_by = sort_by
+        return cfg
+
+    @staticmethod
+    def _consolidated(*messages_by_poll):
+        from millpond import staged
+
+        buffer = staged.StagedConversionBuffer()
+        for messages in messages_by_poll:
+            buffer.add(staged.convert(messages))
+        return buffer.consolidate()
+
+    @staticmethod
+    def _message(event, source_id, copy_id):
+        return (
+            f'{{"uuid":"{source_id}","event":"{event}","team_id":7,"source_id":"{source_id}","copy_id":"{copy_id}"}}'
+        ).encode()
+
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
+    def test_sorted_flush_handles_consolidated_conversion_outcome(self, mock_metrics, mock_server):
+        sink = _make_sink()
+        kafka = MagicMock()
+        consolidated = self._consolidated(
+            [self._message("b", "s1", "c1")],
+            [self._message("a", "s2", "c2")],
+        )
+
+        _flush(
+            sink,
+            self._cfg(sort_by=("event",)),
+            kafka,
+            consolidated,
+            100,
+            2,
+            {("events", 0): (0, 1)},
+            1.0,
+        )
+
+        written = sink.write.call_args.args[0]
+        assert isinstance(written, pa.Table)
+        assert written.column("event").to_pylist() == ["a", "b"]
+        kafka.commit.assert_called_once()
+
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
+    def test_unsorted_flush_handles_consolidated_conversion_outcome(self, mock_metrics, mock_server):
+        sink = _make_sink()
+        kafka = MagicMock()
+        consolidated = self._consolidated(
+            [self._message("b", "s1", "c1")],
+            [self._message("a", "s2", "c2")],
+        )
+
+        _flush(
+            sink,
+            self._cfg(),
+            kafka,
+            consolidated,
+            100,
+            2,
+            {("events", 0): (0, 1)},
+            1.0,
+        )
+
+        written = sink.write.call_args.args[0]
+        assert isinstance(written, pa.Table)
+        assert written.column("event").to_pylist() == ["b", "a"]
+        kafka.commit.assert_called_once()
+
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
+    def test_rejection_only_consolidated_outcome_holds_before_write_and_commit(self, mock_metrics, mock_server):
+        from millpond import staged
+
+        sink = _make_sink()
+        kafka = MagicMock()
+        consolidated = self._consolidated([b"not json"])
+        assert consolidated.table is None
+
+        with pytest.raises(staged.StagingConversionHeld, match="json_parse=1"):
+            _flush(
+                sink,
+                self._cfg(sort_by=("event",)),
+                kafka,
+                consolidated,
+                100,
+                1,
+                {("events", 0): (0, 0)},
+                1.0,
+            )
+
+        sink.write.assert_not_called()
+        kafka.commit.assert_not_called()
+
+
 class TestConsumeTimeout:
     """_consume_timeout must never exceed the liveness poll-age budget.
 

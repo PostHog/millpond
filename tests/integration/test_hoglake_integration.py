@@ -2828,7 +2828,7 @@ class TestStagedSink:
                     sink,
                     cfg,
                     kafka,
-                    conversion.table,
+                    conversion,
                     100,
                     1,
                     {("events_json", 0): (0, 1)},
@@ -2853,9 +2853,15 @@ class TestStagedSink:
         deep = deep_base[:-1] + b',"x":' + b"[" * 300 + b"0" + b"]" * 300 + b"}"
         mixed = staged.convert([valid, deep])
         assert clean.table is not None and mixed.table is not None
-        consolidated = pa.concat_tables([clean.table, mixed.table], promote_options="default")
-        assert staged.REJECTIONS_METADATA_KEY not in (consolidated.schema.metadata or {})
-        assert consolidated.column(staged.REJECTIONS_COLUMN).to_pylist() == [None, "unsupported_payload=1"]
+        buffer = staged.StagedConversionBuffer()
+        buffer.add(clean)
+        buffer.add(mixed)
+        consolidated = buffer.consolidate()
+        assert (consolidated.table.schema.metadata or {})[
+            staged.REJECTIONS_METADATA_KEY
+        ] == b'{"unsupported_payload":1}'
+        assert consolidated.rejection_counts() == {staged.REASON_UNSUPPORTED_PAYLOAD: 1}
+        assert staged.REJECTIONS_COLUMN in consolidated.table.column_names
 
         sink = staged.StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
         kafka = MagicMock()
@@ -2902,7 +2908,7 @@ class TestStagedSink:
                     sink,
                     cfg,
                     kafka,
-                    consolidated.table,
+                    consolidated,
                     100,
                     1,
                     {("events_json", 0): (0, 1)},
@@ -2914,6 +2920,85 @@ class TestStagedSink:
             assert _snapshots(client, cfg) == []
         finally:
             inner.close()
+
+    def test_all_rejected_consolidate_outcome_holds_through_flush(self, hog_stack, client):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        buffer = staged.StagedConversionBuffer()
+        buffer.add(staged.convert([b"not json"]))
+        consolidated = buffer.consolidate()
+        assert consolidated.table is None
+
+        sink = staged.StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        kafka = MagicMock()
+        try:
+            with pytest.raises(staged.StagingConversionHeld) as held:
+                _flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    consolidated,
+                    100,
+                    1,
+                    {("events_json", 0): (0, 0)},
+                    1.0,
+                )
+            assert held.value.hold_reason == "staging_conversion"
+            assert "json_parse=1" in str(held.value)
+            kafka.commit.assert_not_called()
+            assert _snapshots(client, cfg) == []
+        finally:
+            inner.close()
+
+    @pytest.mark.parametrize("sort_by", [None, ("event",)])
+    def test_consolidated_conversion_outcome_flushes_sorted_and_unsorted(self, hog_stack, client, sort_by):
+        cfg = _fresh(sort_by=sort_by)
+        inner = HoglakeSink(cfg)
+        buffer = staged.StagedConversionBuffer()
+        for event in ("b", "a"):
+            buffer.add(
+                staged.convert(
+                    [
+                        orjson.dumps(
+                            {
+                                "uuid": f"uuid-{event}",
+                                "event": event,
+                                "team_id": 7,
+                                "source_id": f"s-{event}",
+                                "copy_id": "c1",
+                            }
+                        )
+                    ]
+                )
+            )
+        consolidated = buffer.consolidate()
+        clock = datetime(2026, 3, 1, 12, 0, 0, 123456, tzinfo=UTC)
+
+        def lookup(keys):
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
+        sink = staged.StagedSink(inner, target_generation="events-v1", receipt_lookup=lookup)
+        kafka = MagicMock()
+        try:
+            _flush(
+                sink,
+                cfg,
+                kafka,
+                consolidated,
+                100,
+                2,
+                {("events_json", 0): (0, 1)},
+                1.0,
+            )
+        finally:
+            inner.close()
+
+        kafka.commit.assert_called_once()
+        table = _read_all(client, cfg)
+        assert sorted(table.column("event").to_pylist()) == ["a", "b"]
 
     def test_incompatible_schema_across_polls_holds_through_flush(self, hog_stack, client):
         cfg = _fresh()
@@ -2963,7 +3048,7 @@ class TestStagedSink:
                     sink,
                     cfg,
                     kafka,
-                    consolidated.table,
+                    consolidated,
                     100,
                     2,
                     {("events_json", 0): (0, 1)},

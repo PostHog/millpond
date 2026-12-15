@@ -258,6 +258,16 @@ def _is_variant_arrow_type(data_type: pa.DataType) -> bool:
     return isinstance(data_type, pa.BaseExtensionType) and data_type.extension_name == "arrow.json"
 
 
+def _required_uuid_bytes(value: object) -> bytes:
+    if isinstance(value, uuid.UUID):
+        return value.bytes
+    if isinstance(value, (bytes, bytearray)) and len(value) == 16:
+        return bytes(value)
+    if isinstance(value, str):
+        return arrow_converter.uuid_bytes(value)
+    raise ValueError("not a UUID value")
+
+
 # The two values pyhoglake's `variant_on_invalid` takes; config.load()
 # validates MILLPOND_HOGLAKE_VARIANT_ON_INVALID against the same pair.
 _VARIANT_ON_INVALID: frozenset[str] = frozenset({"null", "raise"})
@@ -4715,17 +4725,48 @@ class HoglakeSink:
                         name,
                         "a live variant column cannot preserve the supplied value",
                     )
-            elif field.type == arrow_converter.UUID_TYPE and column.type != arrow_converter.UUID_TYPE:
-                for value in column.to_pylist():
-                    if value is None:
-                        continue
-                    try:
-                        arrow_converter.uuid_bytes(value)
-                    except ValueError:
+                continue
+            try:
+                casted = column.cast(field.type)
+            except (
+                pa.ArrowInvalid,
+                pa.ArrowNotImplementedError,
+                pa.ArrowTypeError,
+                ValueError,
+                TypeError,
+                OverflowError,
+            ):
+                raise self._required_columns_preserved_held(
+                    name,
+                    "the destination cast cannot preserve the supplied value",
+                ) from None
+            original_values = column.to_pylist()
+            casted_values = casted.to_pylist()
+            for original, converted in zip(original_values, casted_values, strict=True):
+                if original is None:
+                    if converted is not None:
                         raise self._required_columns_preserved_held(
                             name,
-                            "a live uuid column cannot preserve the supplied value",
-                        ) from None
+                            "the destination cast cannot preserve the supplied value",
+                        )
+                    continue
+                if converted is None:
+                    raise self._required_columns_preserved_held(
+                        name,
+                        "the destination cast cannot preserve the supplied value",
+                    )
+                if field.type == arrow_converter.UUID_TYPE:
+                    try:
+                        same = _required_uuid_bytes(original) == _required_uuid_bytes(converted)
+                    except ValueError:
+                        same = False
+                else:
+                    same = type(original) is type(converted) and original == converted
+                if not same:
+                    raise self._required_columns_preserved_held(
+                        name,
+                        "the destination cast cannot preserve the supplied value",
+                    )
 
     def _rewrite_column(self, batch: pa.Table, name: str, live_type: str, want: str) -> pa.Table:
         """Convert a batch column between uuid bytes and uuid text, whichever

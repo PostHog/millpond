@@ -871,6 +871,26 @@ class TestReceiptJoin:
         with pytest.raises(ValueError, match="target_generation"):
             join_receipts(conversion.table, [], target_generation="")
 
+    def test_target_generation_must_fit_receipt_id_byte_limit_everywhere(self):
+        conversion = staged.convert([_message()])
+        assert conversion.table is not None
+        at_limit = "é" * 256
+        over_limit = "é" * 257
+        assert len(at_limit.encode("utf-8")) == 512
+        assert len(over_limit.encode("utf-8")) == 514
+
+        assert receipt_keys(None, target_generation=at_limit) == ()
+        assert receipt_keys(conversion.table, target_generation=at_limit)[0].target_generation == at_limit
+        assert join_receipts(None, [], target_generation=at_limit) == staged.ReceiptJoin(None, None, ())
+
+        for call in (
+            lambda: receipt_keys(conversion.table, target_generation=over_limit),
+            lambda: join_receipts(conversion.table, [], target_generation=over_limit),
+            lambda: StagedSink(_FakeSink(), target_generation=over_limit, receipt_lookup=lambda keys: ()),
+        ):
+            with pytest.raises(ValueError, match="target_generation"):
+                call()
+
     def test_join_handles_none_and_empty_table(self):
         assert join_receipts(None, [], target_generation="events-v1") == staged.ReceiptJoin(None, None, ())
         empty = pa.table(

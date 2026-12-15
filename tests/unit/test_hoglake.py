@@ -7772,6 +7772,79 @@ class TestRequiredColumns:
         catalog.commit_prepared.assert_not_called()
 
     @patch("millpond.hoglake.metrics")
+    def test_required_uuid_live_numeric_column_holds_before_upload(self, mock_metrics):
+        columns = [
+            _col("uuid", "long", 1, 1),
+            _col("event", "string", 2, 2),
+            _col("team_id", "long", 3, 3),
+            _col("properties", "string", 4, 4),
+            _col("_inserted_at", "timestamptz", 5, 5),
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        s, client, catalog, ns, table = _sink(columns=columns)
+        s.require_columns(self._TYPES)
+        s.require_columns_when_present(("uuid",))
+        batch = self._evidence_batch().set_column(
+            self._evidence_batch().schema.get_field_index("uuid"),
+            pa.field("uuid", pa.string(), nullable=True),
+            pa.array(["0007"], type=pa.string()),
+        )
+
+        with pytest.raises(hoglake.RequiredColumnsRefusedError, match="cannot be preserved") as held:
+            s.write(batch)
+
+        assert held.value.hold_reason == "hoglake_required_columns"
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+    @patch("millpond.hoglake.metrics")
+    def test_required_uuid_live_string_column_preserves_supplied_text(self, mock_metrics):
+        columns = [
+            _col("uuid", "string", 1, 1),
+            _col("event", "string", 2, 2),
+            _col("team_id", "long", 3, 3),
+            _col("properties", "string", 4, 4),
+            _col("_inserted_at", "timestamptz", 5, 5),
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        s, client, catalog, ns, table = _sink(columns=columns)
+        s.require_columns(self._TYPES)
+        s.require_columns_when_present(("uuid",))
+        batch = self._evidence_batch().set_column(
+            self._evidence_batch().schema.get_field_index("uuid"),
+            pa.field("uuid", pa.string(), nullable=True),
+            pa.array(["0007"], type=pa.string()),
+        )
+
+        assert s.write(batch) == 1
+        table.prepare_append_tables.assert_called_once()
+
+    @patch("millpond.hoglake.metrics")
+    def test_required_uuid_live_uuid_column_preserves_valid_uuid_text(self, mock_metrics):
+        columns = [
+            _col("uuid", "uuid", 1, 1),
+            _col("event", "string", 2, 2),
+            _col("team_id", "long", 3, 3),
+            _col("properties", "string", 4, 4),
+            _col("_inserted_at", "timestamptz", 5, 5),
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        s, client, catalog, ns, table = _sink(columns=columns)
+        s.require_columns(self._TYPES)
+        s.require_columns_when_present(("uuid",))
+        batch = self._evidence_batch().set_column(
+            self._evidence_batch().schema.get_field_index("uuid"),
+            pa.field("uuid", pa.string(), nullable=True),
+            pa.array(["018f3c7e-6b2a-7c3d-9e4f-5a6b7c8d9e0f"], type=pa.string()),
+        )
+
+        assert s.write(batch) == 1
+        table.prepare_append_tables.assert_called_once()
+
+    @patch("millpond.hoglake.metrics")
     def test_required_uuid_live_uuid_column_holds(self, mock_metrics):
         columns = [
             _col("uuid", "uuid", 1, 1),
@@ -7821,9 +7894,7 @@ class TestRequiredColumns:
         catalog.commit_prepared.assert_not_called()
 
     @patch("millpond.hoglake.metrics")
-    def test_required_uuid_refresh_from_string_to_variant_holds_before_upload(
-        self, mock_metrics, monkeypatch
-    ):
+    def test_required_uuid_refresh_from_string_to_variant_holds_before_upload(self, mock_metrics, monkeypatch):
         string_columns = [
             _col("uuid", "string", 1, 1),
             _col("event", "string", 2, 2),
