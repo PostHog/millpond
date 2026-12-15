@@ -459,6 +459,33 @@ class TestFlushErrorDistinction:
         resolve.assert_called_once_with(admin, "topic")
         kafka.commit.assert_not_called()
 
+    @patch("millpond.main.metrics")
+    def test_sparse_only_commit_verification_stops_before_replacement_topic_commit(self, mock_metrics):
+        from types import SimpleNamespace
+
+        from millpond import main as main_module
+        from millpond import recovery
+
+        kafka = MagicMock()
+        fake_recovery = MagicMock(token=object())
+        fake_recovery.checkpoint.return_value = SimpleNamespace(committed_offset=3)
+        sparse_progress = {("topic", 0)}
+
+        def verify(_offsets):
+            raise recovery.UnsupportedRecoveryTransformError("Kafka stream identity changed")
+
+        with pytest.raises(recovery.UnsupportedRecoveryTransformError, match="stream identity"):
+            main_module._commit_sparse_progress(
+                fake_recovery,
+                kafka,
+                sparse_progress,
+                {},
+                verify=verify,
+            )
+        fake_recovery.advance_checkpoint.assert_called_once_with("topic", 0)
+        kafka.commit.assert_not_called()
+        assert sparse_progress == set()
+
     def test_partition_eof_is_not_a_position_error(self):
         from confluent_kafka import KafkaError
 
