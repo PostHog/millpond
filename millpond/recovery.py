@@ -959,7 +959,12 @@ class RecoveryLedger:
                     )
                 # An aborted attempt can be retried under the current owner.
                 # A fresh flush ID keeps late callbacks from the aborted
-                # attempt from resolving the replacement attempt.
+                # attempt from resolving the replacement attempt, and removing
+                # superseded aborted rows bounds storage during repeated holds.
+                conn.execute(
+                    "DELETE FROM flushes WHERE scope_key = ? AND flush_key = ? AND state = 'aborted'",
+                    (token.scope.key, flush_key),
+                )
             unproven = self._unproven_overlap(conn, token.scope.key, normalized)
             if unproven is not None:
                 raise UnsupportedRecoveryTransformError(
@@ -1523,6 +1528,20 @@ class RecoveryLedger:
             (scope_key, topic, partition, first, last + 1, first, now),
         )
 
+    def _uncertain_flush_ranges(
+        self,
+        conn: sqlite3.Connection,
+        scope_key: str,
+    ) -> list[tuple[str, OffsetRange]]:
+        rows = conn.execute(
+            "SELECT flush_id, ranges_json FROM flushes WHERE scope_key = ? AND state = ?",
+            (scope_key, STATE_UNCERTAIN),
+        ).fetchall()
+        ranges: list[tuple[str, OffsetRange]] = []
+        for flush_id, ranges_json in rows:
+            ranges.extend((flush_id, OffsetRange.from_wire(item)) for item in json.loads(ranges_json))
+        return ranges
+
     def _record_delivery_row(
         self,
         conn: sqlite3.Connection,
@@ -1532,6 +1551,8 @@ class RecoveryLedger:
         offset: int,
         copies: Iterable[str] | None,
         now: float,
+        *,
+        submitted_ranges: list[tuple[str, OffsetRange]] | None = None,
     ) -> None:
         if offset < 0:
             raise ValueError("offset must be non-negative")
@@ -1567,15 +1588,10 @@ class RecoveryLedger:
                     f"delivery {topic}:{partition}:{offset} was already recorded with different copies"
                 )
         else:
-            submitted = conn.execute(
-                "SELECT flush_id, ranges_json FROM flushes WHERE scope_key = ? AND state = ?",
-                (token.scope.key, STATE_UNCERTAIN),
-            ).fetchall()
-            for flush_id, ranges_json in submitted:
-                if any(
-                    r.topic == topic and r.partition == partition and r.first <= offset <= r.last
-                    for r in (OffsetRange.from_wire(item) for item in json.loads(ranges_json))
-                ):
+            if submitted_ranges is None:
+                submitted_ranges = self._uncertain_flush_ranges(conn, token.scope.key)
+            for flush_id, r in submitted_ranges:
+                if r.topic == topic and r.partition == partition and r.first <= offset <= r.last:
                     raise OutcomeConflictError(
                         f"delivery {topic}:{partition}:{offset} is inside submitted flush {flush_id} "
                         "range; refusing to add a new delivery"
@@ -1612,6 +1628,7 @@ class RecoveryLedger:
         now = self._now()
         with self._tx() as conn:
             self._require_owner(conn, token)
+            submitted_ranges = self._uncertain_flush_ranges(conn, token.scope.key)
             for item in deliveries:
                 if len(item) == 3:
                     topic, partition, offset = item
@@ -1620,7 +1637,16 @@ class RecoveryLedger:
                     topic, partition, offset, copies = item
                 else:
                     raise ValueError(f"invalid delivery record {item!r}")
-                self._record_delivery_row(conn, token, str(topic), int(partition), int(offset), copies, now)
+                self._record_delivery_row(
+                    conn,
+                    token,
+                    str(topic),
+                    int(partition),
+                    int(offset),
+                    copies,
+                    now,
+                    submitted_ranges=submitted_ranges,
+                )
 
     def _record_sparse_range_row(
         self,

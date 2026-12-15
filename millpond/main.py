@@ -1117,6 +1117,7 @@ def _flush(
     attempt = None
     commit_key = None
     planned_copies = ()
+    ranges = ()
     if recovery is not None:
         if pending_deliveries is None:
             raise ValueError("recovery mode requires the exact delivered offsets for this flush")
@@ -1179,7 +1180,7 @@ def _flush(
     definitive_refusal_seen = False
 
     def note_write_failure(_exc):
-        nonlocal uncertain_submission, definitive_refusal_seen
+        nonlocal attempt, uncertain_submission, definitive_refusal_seen
         if uncertain_submission:
             return
         if isinstance(_exc, sink_mod.FlushHeld):
@@ -1191,8 +1192,31 @@ def _flush(
         pre_submit = getattr(sink, "last_write_was_pre_submit", lambda: True)()
         definitive = getattr(sink, "last_write_was_definitive_refusal", lambda: False)()
         if definitive:
-            definitive_refusal_seen = True
-        elif not pre_submit:
+            # The server answered and refused this commit, so no receipt
+            # can exist. Resolve that attempt durably before the retry
+            # and give the next send a fresh ledger attempt ID.
+            try:
+                recovery.abort_flush(attempt, verified_not_committed=True)
+                attempt = recovery.begin_flush(
+                    ranges,
+                    commit_key=commit_key,
+                    planned_copies=planned_copies,
+                    exact=True,
+                )
+
+                def mark_submitted_fresh(_attempt=attempt):
+                    recovery.mark_submitted(_attempt)
+
+                write_kwargs["on_commit_submit"] = mark_submitted_fresh
+            except Exception:
+                log.warning(
+                    "Could not resolve refused recovery attempt %s before retrying",
+                    attempt.flush_id,
+                    exc_info=True,
+                )
+                definitive_refusal_seen = True
+            return
+        if not pre_submit:
             uncertain_submission = True
 
     try:

@@ -1650,21 +1650,21 @@ class TestPublishedCopyCredit:
         new_key = derive_commit_key(scope, ranges, planned_copies=[c2])
         new = ledger.begin_flush(token, ranges, commit_key=new_key, planned_copies=[c2], exact=True)
         assert new.flush_id != old.flush_id
-        with pytest.raises(ValueError, match="already aborted"):
+        with pytest.raises(ValueError, match="unknown flush attempt"):
             ledger.mark_submitted(token, old)
-        state, key = ledger._conn.execute(
-            "SELECT state, commit_key FROM flushes WHERE flush_id = ?", (old.flush_id,)
-        ).fetchone()
-        assert (state, key) == ("aborted", old_key)
+        assert (
+            ledger._conn.execute("SELECT count(*) FROM flushes WHERE flush_id = ?", (old.flush_id,)).fetchone()[0] == 0
+        )
         state, key = ledger._conn.execute(
             "SELECT state, commit_key FROM flushes WHERE flush_id = ?", (new.flush_id,)
         ).fetchone()
         assert (state, key) == ("preparing", new_key)
         ledger.mark_submitted(token, new)
-        with pytest.raises(ValueError, match="already aborted"):
+        with pytest.raises(ValueError, match="unknown flush attempt"):
             ledger.mark_submitted(token, old)
-        ledger.mark_aborted(token, old, verified_not_committed=True)
-        with pytest.raises(ValueError, match="already aborted"):
+        with pytest.raises(ValueError, match="unknown flush attempt"):
+            ledger.mark_aborted(token, old, verified_not_committed=True)
+        with pytest.raises(ValueError, match="unknown flush attempt"):
             ledger.mark_unproven(token, old)
         state, key = ledger._conn.execute(
             "SELECT state, commit_key FROM flushes WHERE flush_id = ?", (new.flush_id,)
@@ -1685,13 +1685,28 @@ class TestPublishedCopyCredit:
         new = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=[copy], exact=True)
         assert new.flush_id != old.flush_id
         ledger.mark_submitted(token, new)
-        ledger.mark_aborted(token, old, verified_not_committed=True)
+        with pytest.raises(ValueError, match="unknown flush attempt"):
+            ledger.mark_aborted(token, old, verified_not_committed=True)
         state, stored_key = ledger._conn.execute(
             "SELECT state, commit_key FROM flushes WHERE flush_id = ?", (new.flush_id,)
         ).fetchone()
         assert (state, stored_key) == ("uncertain", key)
         ledger.mark_committed(token, new, published_copies=[copy])
         assert ledger.is_committed(scope, "events", 0, 10)
+        ledger.close()
+
+    def test_repeated_aborted_reopen_bounds_retained_attempt_rows(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(scope, "w1")
+        copy = _copy("events", 0, 10, "c1")
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        ranges = [("events", 0, 10, 10)]
+        key = derive_commit_key(scope, ranges, planned_copies=[copy])
+        for _ in range(5):
+            attempt = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=[copy], exact=True)
+            ledger.mark_aborted(token, attempt)
+        assert ledger._conn.execute("SELECT count(*) FROM flushes").fetchone()[0] == 1
         ledger.close()
 
     def test_record_delivery_cannot_add_new_copy_inside_uncertain_flush_range(self, tmp_path):
@@ -1712,6 +1727,25 @@ class TestPublishedCopyCredit:
         ledger.mark_committed(token, attempt, published_copies=[c10, c12])
         assert ledger.is_committed(scope, "events", 0, 10)
         assert ledger.is_committed(scope, "events", 0, 12)
+        ledger.close()
+
+    def test_record_deliveries_loads_submitted_ranges_once_per_batch(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(scope, "w1")
+        copy = _copy("events", 0, 100, "c100")
+        ledger.record_delivery(token, "events", 0, 100, ["c100"])
+        ranges = [("events", 0, 100, 100)]
+        key = derive_commit_key(scope, ranges, planned_copies=[copy])
+        attempt = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=[copy], exact=True)
+        ledger.mark_submitted(token, attempt)
+        statements = []
+        ledger._conn.set_trace_callback(statements.append)
+        try:
+            ledger.record_deliveries(token, [("events", 0, offset) for offset in range(50)])
+        finally:
+            ledger._conn.set_trace_callback(None)
+        assert len([sql for sql in statements if "FROM flushes" in sql]) == 1
         ledger.close()
 
     def test_begin_flush_batches_planned_conflict_outcome_queries(self, tmp_path):
@@ -2987,6 +3021,85 @@ class TestMainFlushRecoveryPath:
         assert ledger.pending_flushes(scope) == []
         assert ctrl.checkpoint("events", 0).committed_offset == 11
         ctrl.close()
+
+    def test_retryable_definitive_refusal_resolves_before_next_submit_and_restart(self, tmp_path):
+        scope = _scope()
+        path = tmp_path / "state.db"
+        ledger = RecoveryLedger(path)
+        sink = _FakeSink(scope)
+
+        class Refused(RuntimeError):
+            pass
+
+        class SimulatedCrash(BaseException):
+            pass
+
+        calls = 0
+
+        def write(batch, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                sink.pre_submit = False
+                on_submit = kwargs.get("on_commit_submit")
+                if on_submit is not None:
+                    on_submit()
+                sink.definitive_refusal = True
+                raise Refused("retryable refusal")
+            raise SimulatedCrash()
+
+        sink.write = write
+        sink.is_retryable = lambda exc: isinstance(exc, Refused)
+        sink.write_retry_budget = lambda: (2, 0.0)
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        kafka = MagicMock()
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+            pytest.raises(SimulatedCrash),
+        ):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                pa.table({"a": [1]}),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10)],
+            )
+        assert calls == 2
+        pending = ledger.pending_flushes(scope)
+        assert len(pending) == 1
+        assert pending[0].state == "preparing"
+        ctrl.close()
+
+        sink2 = _FakeSink(scope, outcomes=["committed"])
+        ctrl2 = RecoveryController.open(path, sink2, "w2", reconcile_wait_s=0)
+        assert sink2.reconcile_calls == []
+        assert ctrl2.ledger.pending_flushes(scope) == []
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+        ):
+            _flush(
+                sink2,
+                self._cfg(),
+                MagicMock(),
+                pa.table({"a": [1]}),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl2,
+                pending_deliveries=[("events", 0, 10)],
+            )
+        assert ctrl2.checkpoint("events", 0).committed_offset == 11
+        ctrl2.close()
 
     def test_flush_aborts_pending_attempt_on_definitive_refusal(self, tmp_path):
         scope = _scope()
