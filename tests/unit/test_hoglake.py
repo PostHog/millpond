@@ -3109,6 +3109,36 @@ class TestIdempotentPublication:
         # The abandoned upload is an orphan and is counted as one.
         assert _orphans(mock_metrics) == [("superseded", 1)]
 
+    def test_a_prepared_payload_is_not_reused_for_a_new_commit_key(self):
+        # A pre-submit callback failure leaves the uploaded payload cached.
+        # If the caller aborts that attempt and replans the same offsets with
+        # a new key (for example omitting an excluded copy), the cached
+        # payload belongs to the old plan and must not be submitted under
+        # the new attempt's key.
+        s, client, catalog, ns, table = _sink()
+
+        class PlanRefused(RuntimeError):
+            pass
+
+        def refuse_submit():
+            raise PlanRefused("plan refused before commit")
+
+        with pytest.raises(PlanRefused):
+            s.write(
+                _rows(2),
+                kafka_offsets=self.OFFSETS,
+                commit_key="plan-key-a",
+                on_commit_submit=refuse_submit,
+            )
+        assert s._prepared is not None
+        catalog.commit_prepared.assert_not_called()
+
+        assert s.write(_rows(1), kafka_offsets=self.OFFSETS, commit_key="plan-key-b") == 1
+        assert table.prepare_append_tables.call_count == 2
+        sent = catalog.commit_prepared.call_args.args[0]
+        assert sent["idempotency_key"] == "plan-key-b"
+        assert sum(file["record_count"] for file in sent["appends"][0]["files"]) == 1
+
     def test_a_retry_is_recognized_by_its_kafka_identity_not_by_a_re_derived_key(self):
         # The identity the payload was BUILT for is what makes a retry a
         # retry. Re-deriving the key here instead would consult the live

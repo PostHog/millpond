@@ -249,6 +249,7 @@ class TestOwnershipFencing:
         ledger.record_delivery(token, "events", 0, 10)
         copy = _copy("events", 0, 10)
         attempt = ledger.begin_flush(token, [("events", 0, 10, 20)], planned_copies=[copy], exact=True)
+        ledger.mark_submitted(token, attempt)
         ledger.mark_committed(token, attempt, published_copies=[copy])
         assert ledger.uncommitted_ranges(scope, "events", 0, 10, 25) == [(11, 25)]
         with pytest.raises(OverlappingCommittedRangeError):
@@ -372,9 +373,15 @@ class TestOwnershipFencing:
         for offset in range(10, 14):
             ledger.record_delivery(token, "events", 0, offset)
         planned = [_copy("events", 0, offset) for offset in range(10, 14)]
+        ranges = [("events", 0, 10, 13)]
         committed = ledger.begin_flush(
-            token, [("events", 0, 10, 13)], commit_key="key-2", planned_copies=planned, exact=True
+            token,
+            ranges,
+            commit_key=derive_commit_key(token.scope, ranges, planned_copies=planned),
+            planned_copies=planned,
+            exact=True,
         )
+        ledger.mark_submitted(token, committed)
         ledger.mark_committed(token, committed, published_copies=planned)
         with pytest.raises(OverlappingCommittedRangeError):
             ledger.begin_flush(token, [("events", 0, 10, 12)], commit_key="key-1", exact=True)
@@ -735,6 +742,7 @@ class TestCheckpointRecovery:
             ledger.record_delivery(token, "events", 0, offset)
         planned = [_copy("events", 0, 10), _copy("events", 0, 12)]
         attempt = ledger.begin_flush(token, [("events", 0, 10, 12)], planned_copies=planned, exact=True)
+        ledger.mark_submitted(token, attempt)
         ledger.mark_committed(token, attempt, published_copies=planned)
         assert ledger.committed_intervals(scope, "events", 0) == [(10, 10), (12, 12)]
         assert ledger.is_committed(scope, "events", 0, 10)
@@ -760,6 +768,7 @@ class TestCheckpointRecovery:
         )
         assert attempt.already_handled_copies == ((duplicate, kept),)
         assert attempt.published_plan_copies == (kept,)
+        ledger.mark_submitted(token, attempt)
         ledger.mark_committed(token, attempt, published_copies=[kept])
         assert ledger.committed_intervals(scope, "events", 0) == [(10, 10)]
         assert ledger.is_committed(scope, "events", 0, 10)
@@ -797,6 +806,7 @@ class TestCheckpointRecovery:
         attempt = ledger.begin_flush(
             token,
             [("events", 0, 10, 11)],
+            commit_key="staged-plan-key",
             planned_copies=[first.projection, duplicate.projection],
             staged_plan=[first, duplicate],
             already_handled_copies=[(duplicate.projection, first.projection)],
@@ -809,6 +819,7 @@ class TestCheckpointRecovery:
         ).fetchone()
         assert json.loads(stored[0]) == [first.projection.to_wire(), duplicate.projection.to_wire()]
         assert json.loads(stored[1]) == [first.to_wire(), duplicate.to_wire()]
+        ledger.mark_submitted(token, attempt)
         ledger.mark_committed(token, attempt, published_copies=[first])
         assert ledger.advance_checkpoint(token, "events", 0) == 12
         ledger.close()
@@ -859,6 +870,7 @@ class TestCheckpointRecovery:
         ).fetchone()
         assert json.loads(stored[0]) == [["events", 0, 10, "events:0:10"]]
         assert json.loads(stored[1]) == []
+        ledger.mark_submitted(token, attempt)
         ledger.mark_committed(token, attempt, published_copies=[copy])
         ledger.close()
 
@@ -1000,6 +1012,7 @@ class TestCheckpointRecovery:
             planned_copies=[first],
             exact=True,
         )
+        ledger.mark_submitted(token, attempt)
         ledger.mark_committed(token, attempt, published_copies=[first])
         ledger.record_delivery(token, "events", 0, 11, ["c1"])
         ledger.record_already_handled(
@@ -1085,6 +1098,7 @@ class TestCheckpointRecovery:
                     planned_copies=[copy],
                     exact=True,
                 )
+                ledger.mark_submitted(token, attempt)
                 ledger.mark_committed(token, attempt, published_copies=[copy])
             else:
                 ledger.record_sparse_range(
@@ -1119,6 +1133,7 @@ class TestCheckpointRecovery:
             planned_copies=[_copy("events", 0, 10, "c1")],
             exact=True,
         )
+        ledger.mark_submitted(token, attempt)
         with pytest.raises(UnsupportedRecoveryTransformError, match="not in the durable publication plan"):
             ledger.mark_committed(token, attempt, published_copies=[PublishedCopy("events", 0, 10, "outside-plan")])
         ledger.close()
@@ -1166,6 +1181,7 @@ class TestCheckpointRecovery:
         for offset in range(50):
             copy = _copy("events", 0, offset)
             attempt = ledger.begin_flush(token, [("events", 0, offset, offset)], planned_copies=[copy], exact=True)
+            ledger.mark_submitted(token, attempt)
             ledger.mark_committed(token, attempt, published_copies=[copy])
             assert ledger.advance_checkpoint(token, "events", 0) == offset + 1
         scope = _scope()
@@ -1187,6 +1203,7 @@ class TestCheckpointRecovery:
         for copy in planned:
             ledger.record_delivery(token, copy.topic, copy.partition, copy.offset, [copy.copy_id])
         attempt = ledger.begin_flush(token, ranges, planned_copies=planned, exact=True)
+        ledger.mark_submitted(token, attempt)
         ledger.mark_committed(token, attempt, published_copies=planned)
 
         statements = []
@@ -1302,6 +1319,7 @@ class TestVerifiedExclusions:
         assert ledger2.advance_checkpoint(token2, "events", 0) == 50
         copy = PublishedCopy("events", 0, 50, "c2")
         attempt = ledger2.begin_flush(token2, [("events", 0, 50, 50)], planned_copies=[copy], exact=True)
+        ledger2.mark_submitted(token2, attempt)
         ledger2.mark_committed(token2, attempt, published_copies=[copy])
         assert ledger2.advance_checkpoint(token2, "events", 0) == 51
         # The excluded copy stayed excluded; only the survivor was committed.
@@ -1347,6 +1365,7 @@ class TestVerifiedExclusions:
         assert ledger2.advance_checkpoint(token2, "events", 0) == 101
         copy = PublishedCopy("events", 0, 101, "new-copy")
         attempt = ledger2.begin_flush(token2, [("events", 0, 101, 101)], planned_copies=[copy], exact=True)
+        ledger2.mark_submitted(token2, attempt)
         ledger2.mark_committed(token2, attempt, published_copies=[copy])
         assert ledger2.advance_checkpoint(token2, "events", 0) == 102
         ledger2.close()
@@ -1374,13 +1393,17 @@ class TestVerifiedExclusions:
 
 
 class TestPublishedCopyCredit:
-    def test_unaccounted_delivery_fails_closed(self, tmp_path):
+    def test_unaccounted_delivery_is_rejected_before_submission(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
         token = ledger.acquire(_scope(), "w1")
         ledger.record_delivery(token, "events", 0, 10)
         attempt = ledger.begin_flush(token, [("events", 0, 10, 10)], planned_copies=[], exact=True)
-        with pytest.raises(UnsupportedRecoveryTransformError, match="not accounted for"):
-            ledger.mark_committed(token, attempt, published_copies=[])
+        with pytest.raises(UnsupportedRecoveryTransformError, match="omitted from the exact submitted copy set"):
+            ledger.mark_submitted(token, attempt)
+        assert (
+            ledger._conn.execute("SELECT state FROM flushes WHERE flush_id = ?", (attempt.flush_id,)).fetchone()[0]
+            == "preparing"
+        )
         assert ledger.advance_checkpoint(token, "events", 0) == 10
         ledger.close()
 
@@ -1397,6 +1420,7 @@ class TestPublishedCopyCredit:
         )
         copy = PublishedCopy("events", 0, 10, "c2")
         attempt = ledger.begin_flush(token, [("events", 0, 10, 10)], planned_copies=[copy], exact=True)
+        ledger.mark_submitted(token, attempt)
         ledger.mark_committed(token, attempt, published_copies=[copy])
         assert ledger.advance_checkpoint(token, "events", 0) == 11
         rows = ledger._conn.execute(
@@ -1646,6 +1670,7 @@ class TestPublishedCopyCredit:
         ranges = [("events", 0, 10, 10)]
         key = derive_commit_key(scope, ranges, planned_copies=[copy])
         first = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=[copy], exact=True)
+        ledger.mark_submitted(token, first)
         ledger.mark_committed(token, first, published_copies=[copy])
         ledger.record_delivery(token, "events", 0, 11, ["c1"])
         retry_ranges = [("events", 0, 11, 11)]
@@ -1678,6 +1703,56 @@ class TestPublishedCopyCredit:
         assert ctrl.checkpoint("events", 0).committed_offset == 12
         ctrl.close()
 
+    def test_mark_committed_refuses_preparing_attempt_until_submitted(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(scope, "w1")
+        copy = _copy("events", 0, 10)
+        ledger.record_delivery(token, "events", 0, 10, [copy.copy_id])
+        attempt = ledger.begin_flush(token, [("events", 0, 10, 10)], planned_copies=[copy], exact=True)
+        with pytest.raises(UnsupportedRecoveryTransformError, match="has not been submitted"):
+            ledger.mark_committed(token, attempt, published_copies=[copy])
+        assert not ledger.is_committed(scope, "events", 0, 10)
+        assert ledger.advance_checkpoint(token, "events", 0) == 10
+        ledger.mark_submitted(token, attempt)
+        ledger.mark_committed(token, attempt, published_copies=[copy])
+        assert ledger.is_committed(scope, "events", 0, 10)
+        ledger.close()
+
+    def test_mark_submitted_requires_outcomes_for_omitted_copies(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(scope, "w1")
+        kept = _copy("events", 0, 10, "c2")
+        ledger.record_delivery(token, "events", 0, 10, ["c1", "c2"])
+        ranges = [("events", 0, 10, 10)]
+        key = derive_commit_key(scope, ranges, planned_copies=[kept])
+        attempt = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=[kept], exact=True)
+        with pytest.raises(UnsupportedRecoveryTransformError, match="omitted from the exact submitted copy set"):
+            ledger.mark_submitted(token, attempt)
+        assert (
+            ledger._conn.execute("SELECT state FROM flushes WHERE flush_id = ?", (attempt.flush_id,)).fetchone()[0]
+            == "preparing"
+        )
+        selection = SealedSelection(
+            "rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=100, expires_at=time.time() + 100
+        )
+        ledger.record_verified_exclusion(
+            token,
+            "events",
+            0,
+            10,
+            "c1",
+            selection,
+            team_id=7,
+            source_clock_us=50,
+            source_clock_present=True,
+        )
+        ledger.mark_submitted(token, attempt)
+        ledger.mark_committed(token, attempt, published_copies=[kept])
+        assert ledger.is_committed(scope, "events", 0, 10)
+        ledger.close()
+
     def test_non_exact_attempt_cannot_be_committed(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
         token = ledger.acquire(_scope(), "w1")
@@ -1686,6 +1761,51 @@ class TestPublishedCopyCredit:
         with pytest.raises(UnsupportedRecoveryTransformError, match="exact row-preserving"):
             ledger.mark_committed(token, attempt, published_copies=[_copy("events", 0, 10)])
         ledger.close()
+
+    def test_flush_verifies_stream_identity_before_sink_write(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope)
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        ctrl.ensure_bound(sink)
+        kafka = MagicMock()
+        cfg = MagicMock(
+            destination="hoglake",
+            table_label="events",
+            sort_by=None,
+            filter_keep_field=None,
+            filter_drop_field=None,
+        )
+        seen = []
+
+        def verify(tps):
+            seen.append([(tp.topic, tp.partition) for tp in tps])
+            raise UnsupportedRecoveryTransformError("Kafka stream identity changed")
+
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+            pytest.raises(UnsupportedRecoveryTransformError, match="stream identity"),
+        ):
+            _flush(
+                sink,
+                cfg,
+                kafka,
+                pa.table({"a": [1]}),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10)],
+                commit_verify=verify,
+            )
+        assert seen == [[("events", 0)]]
+        assert sink.writes == []
+        kafka.commit.assert_not_called()
+        assert not ledger.is_committed(scope, "events", 0, 10)
+        ctrl.close()
 
     def test_zero_row_write_blocks_attempt_as_unproven(self, tmp_path):
         scope = _scope()
@@ -1849,6 +1969,39 @@ class TestCommitReconciliation:
         assert ctrl2.checkpoint("events", 0).committed_offset == 12
         ctrl2.close()
 
+    def test_controller_open_reconciles_staged_duplicate_plan_without_post_submit_write(self, tmp_path):
+        scope = _scope()
+        path = tmp_path / "state.db"
+        ledger = RecoveryLedger(path)
+        token = ledger.acquire(scope, "w1")
+        ledger.record_deliveries(token, [("events", 0, 10, ("c1",)), ("events", 0, 11, ("c1",))])
+        kept = StagedPlanCopy("events", 0, 10, 7, "s1", "c1")
+        duplicate = StagedPlanCopy("events", 0, 11, 7, "s1", "c1")
+        ranges = [("events", 0, 10, 11)]
+        attempt = ledger.begin_flush(
+            token,
+            ranges,
+            commit_key="staged-plan-key",
+            planned_copies=[kept.projection, duplicate.projection],
+            staged_plan=[kept, duplicate],
+            already_handled_copies=[(duplicate.projection, kept.projection)],
+            exact=True,
+        )
+        ledger.mark_submitted(token, attempt)
+        ledger.close()
+
+        class _StagedFakeSink(_FakeSink):
+            def commit_key_matches(self, scope, ranges, planned, commit_key):
+                return commit_key == "staged-plan-key"
+
+        sink = _StagedFakeSink(scope, outcomes=["committed"])
+        ctrl = RecoveryController.open(path, sink, "w2", reconcile_wait_s=0)
+        assert ctrl.is_committed("events", 0, 10)
+        assert not ctrl.is_committed("events", 0, 11)
+        assert ctrl.ledger.committed_intervals(scope, "events", 0) == [(10, 10)]
+        assert ctrl.checkpoint("events", 0).committed_offset == 12
+        ctrl.close()
+
     def test_reconcile_pending_rejects_old_ambiguous_staged_plan(self, tmp_path):
         scope = _scope()
         ledger = RecoveryLedger(tmp_path / "state.db")
@@ -1975,6 +2128,7 @@ class TestCommitReconciliation:
         assert not ledger2.is_committed(scope, "events", 0, 10)
         assert ctrl2.advance_checkpoint("events", 0) == 10
         retry = ctrl2.begin_flush([("events", 0, 10, 10)], commit_key=key, planned_copies=[copy], exact=True)
+        ctrl2.mark_submitted(retry)
         ctrl2.commit_flush(retry, published_copies=[copy])
         assert ctrl2.advance_checkpoint("events", 0) == 11
         ctrl2.close()
@@ -2055,6 +2209,7 @@ class TestCommitReconciliation:
         ledger.record_delivery(token, "events", 0, 90, [copy_id])
         copy = _copy("events", 0, 90, copy_id)
         original = ledger.begin_flush(token, [("events", 0, 90, 90)], planned_copies=[copy], exact=True)
+        ledger.mark_submitted(token, original)
         ledger.mark_committed(token, original, published_copies=[copy])
         ledger.record_sparse(token, "events", 0, range(91, 200), source_confirmed=True)
         assert ledger.is_committed(scope, "events", 0, 90)

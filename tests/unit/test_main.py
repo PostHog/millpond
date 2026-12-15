@@ -681,6 +681,9 @@ class _RecordingSink:
 
     def write(self, batch, *, expected_table_uuid=None, **kwargs):
         self.writes.append((batch, kwargs))
+        on_submit = kwargs.get("on_commit_submit")
+        if on_submit is not None:
+            on_submit()
         return batch.num_rows
 
     def reset_caches(self):
@@ -845,6 +848,37 @@ class TestStagedMainWiring:
         assert "json_parse=1" in str(held.value)
         assert offsets == {}
         assert buffer.held is True
+
+    @patch("millpond.main.metrics")
+    def test_convert_staged_buffer_returns_validated_copy_ids_and_deliveries_once(self, mock_metrics, monkeypatch):
+        buffer = _StagedConversionBuffer()
+        buffer.add(b'{"team_id":7,"source_id":"s1","copy_id":"c1","event":"e"}', "t", 0, 10)
+        buffer.add(b'{"team_id":7,"source_id":"s2","copy_id":"c2","event":"e"}', "t", 0, 11)
+        offsets = {}
+        original = staged.StagedSink.row_copy_ids
+        calls = []
+
+        def counting(table):
+            calls.append(1)
+            return original(table)
+
+        monkeypatch.setattr(staged.StagedSink, "row_copy_ids", staticmethod(counting))
+        copy_ids = []
+        deliveries = []
+        table = _convert_staged_buffer(
+            buffer,
+            MagicMock(spec=["write"]),
+            MagicMock(typed_columns=None),
+            offsets,
+            copy_ids_out=copy_ids,
+            deliveries_out=deliveries,
+        )
+
+        assert table is not None and table.num_rows == 2
+        assert copy_ids == ["c1", "c2"]
+        assert deliveries == [("t", 0, 10), ("t", 0, 11)]
+        assert len(calls) == 1
+        assert offsets == {("t", 0): (10, 11)}
 
     @patch("millpond.main.metrics")
     def test_clean_poll_then_fully_rejected_poll_keeps_rejected_offset_buffered(self, mock_metrics):
@@ -1235,6 +1269,31 @@ class TestStagedMainWiring:
         assert [batch.column("event").to_pylist() for batch, _ in inner.writes] == [["a"], ["b"], ["c"]]
         assert kafka.seeks == [2]
         assert kafka.commits == [[(0, 1)], [(0, 2)], [(0, 3)]]
+
+    def test_sparse_evidence_verifies_stream_identity_before_recording(self, monkeypatch):
+        order = []
+        tombstone = _StagedMessage("events_json", 0, 0, None)
+
+        def verify(_recovery, _admin, topics):
+            order.append(("verify", tuple(topics)))
+
+        original_record = main_module.recovery_mod.RecoveryController.record_sparse_ranges
+
+        def record(self, spans, *, source_confirmed=False):
+            order.append(("record", list(spans)))
+            return original_record(self, spans, source_confirmed=source_confirmed)
+
+        monkeypatch.setattr(main_module, "_verify_recovery_stream_identity", verify)
+        monkeypatch.setattr(main_module.recovery_mod.RecoveryController, "record_sparse_ranges", record)
+        _run_staged_main(
+            monkeypatch,
+            [[tombstone], []],
+            shutdown_on_call=2,
+            flush_size=10**9,
+        )
+
+        assert order[0] == ("verify", ("events_json",))
+        assert order[1][0] == "record"
 
     def test_main_splits_full_poll_over_decoded_budget_and_publishes_all_rows(self, monkeypatch):
         from datetime import UTC, datetime
