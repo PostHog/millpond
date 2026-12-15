@@ -9302,6 +9302,20 @@ class TestRecoveryBootstrapScope:
         finally:
             ctrl.close()
 
+    def test_recovery_scope_refresh_after_held_retry_does_not_declare_missing_specs(self):
+        cfg = _cfg(hoglake_partition_by=(("team_id", "identity", None),))
+        inner, _client, _catalog, _ns, table = _sink(
+            cfg=cfg,
+            columns=_EVENTS_COLUMNS,
+            partition_spec=None,
+        )
+        inner._table = table
+        inner._table_uuid = table.table_uuid
+        inner.refresh_for_held_retry()
+        scope = inner.resolve_recovery_scope(pa.schema([]))
+        assert scope is not None
+        table.alter.assert_not_called()
+
 
 class TestStagedCommitKeyCompatibility:
     @staticmethod

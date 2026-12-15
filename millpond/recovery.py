@@ -1018,25 +1018,25 @@ class RecoveryLedger:
     ) -> OffsetRange | None:
         return self._state_overlap(conn, scope_key, ranges, STATE_UNCERTAIN)
 
-    def _excluded_planned_copy(
+    def _conflicting_planned_copy(
         self,
         conn: sqlite3.Connection,
         scope_key: str,
         planned: tuple[PublishedCopy, ...],
-        now: float,
-    ) -> PublishedCopy | None:
+    ) -> tuple[PublishedCopy, str] | None:
         for copy in planned:
             rows = conn.execute(
                 """
-                SELECT outcome, expires_at FROM outcomes
+                SELECT outcome, deletion_revision, reason, expires_at FROM outcomes
                 WHERE scope_key = ? AND topic = ? AND partition_id = ?
                   AND offset_value = ? AND copy_id IN (?, '')
                 """,
                 (scope_key, copy.topic, copy.partition, copy.offset, copy.copy_id),
             ).fetchall()
-            for outcome, expires_at in rows:
-                if outcome == "excluded" and (expires_at is None or float(expires_at) > now):
-                    return copy
+            for outcome, deletion_revision, reason, expires_at in rows:
+                if outcome == "committed" and deletion_revision is None and reason is None and expires_at is None:
+                    continue
+                return copy, str(outcome)
         return None
 
     def begin_flush(
@@ -1073,10 +1073,15 @@ class RecoveryLedger:
         now = self._now()
         with self._tx() as conn:
             self._require_owner(conn, token)
-            excluded = self._excluded_planned_copy(conn, token.scope.key, planned, now)
-            if excluded is not None:
+            conflicting = self._conflicting_planned_copy(conn, token.scope.key, planned)
+            if conflicting is not None:
+                copy, outcome = conflicting
+                if outcome == "excluded":
+                    raise OutcomeConflictError(
+                        f"planned copy {copy!r} is covered by a verified exclusion; refusing to submit it"
+                    )
                 raise OutcomeConflictError(
-                    f"planned copy {excluded!r} is covered by a verified exclusion; refusing to submit it"
+                    f"planned copy {copy!r} already has conflicting outcome {outcome!r}; refusing to submit it"
                 )
             existing = conn.execute(
                 """
@@ -1371,6 +1376,9 @@ class RecoveryLedger:
                 raise ValueError(f"unknown flush attempt {attempt.flush_id}")
             state, exact = row[0], bool(row[1])
             stored_ranges = tuple(OffsetRange.from_wire(r) for r in json.loads(row[2]))
+            ranges_by_partition: dict[tuple[str, int], list[OffsetRange]] = {}
+            for stored_range in stored_ranges:
+                ranges_by_partition.setdefault((stored_range.topic, stored_range.partition), []).append(stored_range)
             stored_plan = _normalize_published_copies(json.loads(row[3] or "[]"))
             stored_handled = _normalize_already_handled_copies(
                 [
@@ -1429,8 +1437,7 @@ class RecoveryLedger:
                         f"{attempt.flush_id}; refusing to credit it"
                     )
                 if not any(
-                    r.topic == copy.topic and r.partition == copy.partition and r.first <= copy.offset <= r.last
-                    for r in stored_ranges
+                    r.first <= copy.offset <= r.last for r in ranges_by_partition.get((copy.topic, copy.partition), ())
                 ):
                     raise ValueError(f"published copy {copy!r} is outside flush attempt {attempt.flush_id} ranges")
                 delivery = conn.execute(
@@ -2861,6 +2868,18 @@ class RecoveryLedger:
         if last < first:
             return []
         intervals = self.committed_intervals(scope, topic, partition)
+        checkpoint = self._conn.execute(
+            """
+            SELECT start_offset, committed_offset FROM checkpoints
+            WHERE scope_key = ? AND topic = ? AND partition_id = ?
+            """,
+            (scope.key, topic, partition),
+        ).fetchone()
+        if checkpoint is not None:
+            start, committed = int(checkpoint[0]), int(checkpoint[1])
+            if committed > start:
+                intervals.append((start, committed - 1))
+        intervals.sort()
         merged: list[tuple[int, int]] = []
         for start, end in intervals:
             if end < first or start > last:

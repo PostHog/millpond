@@ -2929,7 +2929,7 @@ class HoglakeSink:
         """
         expected_uuid = self._table_uuid
         if self._table is not None and self._handle_needs_refresh:
-            self._refresh_handle()
+            self._refresh_handle(reconcile=False)
         if self._table is None:
             try:
                 table = self._resolve_existing_table(expected_table_uuid=expected_uuid, reconcile=False)
