@@ -3112,9 +3112,9 @@ class TestRecoveryLedgerLive:
                 assert new_ctrl.scope.key == new_scope.key
                 assert new_ctrl.checkpoint(topic, 0) is None
                 assert new_ctrl.uncommitted_ranges(topic, 0, 30, 32) == [(30, 32)]
-                # The old receipt still answers for the old scope, but the
-                # replacement generation is not credited with it.
-                assert sink.reconcile_commit(old_scope, old_attempt) == "committed"
+                # A restart against the recreated destination must not credit
+                # the old receipt to the predecessor generation.
+                assert new_sink.reconcile_commit(old_scope, old_attempt) == "unknown"
                 new_ctrl.record_deliveries([(topic, 0, offset) for offset in (30, 31, 32)])
                 new_ranges = ((topic, 0, 30, 32),)
                 new_planned = [PublishedCopy(topic, 0, offset, f"{topic}:0:{offset}") for offset in (30, 31, 32)]
@@ -4240,18 +4240,20 @@ class TestStagedRecoveryLive:
     """Staged receipt publication and destination-scoped recovery together."""
 
     @staticmethod
-    def _conversion(copy_ids=("copy-a", "copy-b")):
+    def _conversion(copy_ids=("copy-a", "copy-b"), events=None):
+        if events is None:
+            events = tuple(f"event-{index}" for index in range(len(copy_ids)))
         messages = [
             orjson.dumps(
                 {
                     "uuid": f"event-{index}",
-                    "event": f"event-{index}",
+                    "event": event,
                     "team_id": 7,
                     "source_id": f"source-{index}",
                     "copy_id": copy_id,
                 }
             )
-            for index, copy_id in enumerate(copy_ids)
+            for index, (event, copy_id) in enumerate(zip(events, copy_ids, strict=True))
         ]
         conversion = staged.convert(messages)
         assert conversion.table is not None
@@ -4334,10 +4336,13 @@ class TestStagedRecoveryLive:
             ctrl.close()
             inner.close()
 
-    def test_staged_recovery_rejects_reordered_copy_ids_without_checkpoint_advance(self, hog_stack, client, tmp_path):
+    @pytest.mark.parametrize("sort_by", [None, ("event",)])
+    def test_staged_recovery_rejects_reordered_copy_ids_without_checkpoint_advance(
+        self, hog_stack, client, tmp_path, sort_by
+    ):
         from millpond.recovery import RecoveryController, UnsupportedRecoveryTransformError
 
-        cfg = _fresh(sort_by=None)
+        cfg = _fresh(sort_by=sort_by)
         topic = cfg.topic
         clock = datetime(2026, 3, 1, tzinfo=UTC)
         inner = HoglakeSink(cfg)
@@ -4457,3 +4462,178 @@ class TestStagedRecoveryLive:
         finally:
             ctrl.close()
             inner.close()
+
+    def test_staged_recovery_allows_sort_by_permutation_without_relaxing_delivery_mapping(
+        self, hog_stack, client, tmp_path
+    ):
+        from millpond.recovery import RecoveryController
+
+        cfg = _fresh(sort_by=("event",))
+        topic = cfg.topic
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        inner = HoglakeSink(cfg)
+        table = self._conversion(("copy-b", "copy-a"), events=("b", "a"))
+        sink = self._sink(inner, clock)
+        ctrl = RecoveryController.open(
+            tmp_path / "recovery.db",
+            sink,
+            "w1",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        kafka = MagicMock()
+        try:
+            _flush(
+                sink,
+                cfg,
+                kafka,
+                table,
+                table.nbytes,
+                len(table),
+                {(topic, 0): (0, 1)},
+                1.0,
+                "size",
+                recovery=ctrl,
+                pending_deliveries=[
+                    (topic, 0, 0, "copy-b"),
+                    (topic, 0, 1, "copy-a"),
+                ],
+            )
+            assert ctrl.checkpoint(topic, 0).committed_offset == 2
+            assert _record_count(client, cfg) == 2
+            assert _read_all(client, cfg).column("event").to_pylist() == ["a", "b"]
+            committed = kafka.commit.call_args.kwargs["offsets"]
+            assert [(tp.topic, tp.partition, tp.offset) for tp in committed] == [(topic, 0, 2)]
+        finally:
+            ctrl.close()
+            inner.close()
+
+    def test_staged_recovery_restart_reconciles_pending_commit_with_real_copy_ids(self, hog_stack, client, tmp_path):
+        from millpond.recovery import PublishedCopy, RecoveryController
+
+        cfg = _fresh(sort_by=None)
+        topic = cfg.topic
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        state = tmp_path / "recovery.db"
+        inner = HoglakeSink(cfg)
+        table = self._conversion(("copy-b", "copy-a"))
+        sink = self._sink(inner, clock)
+        ctrl = RecoveryController.open(
+            state,
+            sink,
+            "w1",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        try:
+            scope = ctrl.ensure_bound(sink, table.schema)
+            deliveries = [(topic, 0, 0, "copy-b"), (topic, 0, 1, "copy-a")]
+            ctrl.record_deliveries([(t, p, o, (copy_id,)) for t, p, o, copy_id in deliveries])
+            ranges = ((topic, 0, 0, 1),)
+            planned = tuple(PublishedCopy(t, p, o, copy_id) for t, p, o, copy_id in deliveries)
+            key = sink.commit_key(scope, ranges, planned_copies=planned)
+            attempt = ctrl.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
+            assert (
+                sink.write(
+                    table,
+                    kafka_offsets=ranges,
+                    commit_key=key,
+                    expected_table_uuid=scope.generation,
+                    require_all_rows=True,
+                    on_commit_submit=lambda: ctrl.mark_submitted(attempt),
+                )
+                == 2
+            )
+            assert _record_count(client, cfg) == 2
+            # Simulate a crash before the ledger records the committed flush.
+        finally:
+            ctrl.close()
+            inner.close()
+
+        restarted_inner = HoglakeSink(cfg)
+        restarted_sink = self._sink(restarted_inner, clock)
+        restarted = RecoveryController.open(
+            state,
+            restarted_sink,
+            "w2",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        try:
+            assert restarted.scope is not None
+            assert restarted.scope.key == scope.key
+            assert restarted.checkpoint(topic, 0).committed_offset == 2
+            assert restarted.is_committed(topic, 0, 0)
+            assert restarted.is_committed(topic, 0, 1)
+            assert _record_count(client, cfg) == 2
+        finally:
+            restarted.close()
+            restarted_inner.close()
+
+    def test_staged_recovery_restart_does_not_credit_recreated_destination(self, hog_stack, client, tmp_path):
+        from millpond.recovery import PublishedCopy, RecoveryController
+
+        cfg = _fresh(sort_by=None)
+        topic = cfg.topic
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        state = tmp_path / "recovery.db"
+        inner = HoglakeSink(cfg)
+        table = self._conversion(("copy-b", "copy-a"))
+        sink = self._sink(inner, clock)
+        ctrl = RecoveryController.open(
+            state,
+            sink,
+            "w1",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        try:
+            scope = ctrl.ensure_bound(sink, table.schema)
+            deliveries = [(topic, 0, 0, "copy-b"), (topic, 0, 1, "copy-a")]
+            ctrl.record_deliveries([(t, p, o, (copy_id,)) for t, p, o, copy_id in deliveries])
+            ranges = ((topic, 0, 0, 1),)
+            planned = tuple(PublishedCopy(t, p, o, copy_id) for t, p, o, copy_id in deliveries)
+            key = sink.commit_key(scope, ranges, planned_copies=planned)
+            attempt = ctrl.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
+            assert (
+                sink.write(
+                    table,
+                    kafka_offsets=ranges,
+                    commit_key=key,
+                    expected_table_uuid=scope.generation,
+                    require_all_rows=True,
+                    on_commit_submit=lambda: ctrl.mark_submitted(attempt),
+                )
+                == 2
+            )
+            old_uuid = _table(client, cfg).table_uuid
+            _table(client, cfg).drop(**_EXTERNAL_DROP)
+            ns = client.catalog(cfg.hoglake_catalog).namespace(cfg.hoglake_namespace)
+            reborn = ns.create_table(
+                cfg.hoglake_table,
+                table_schema_for_batch(pa.table({"uuid": ["x"], "event": ["x"], "team_id": [7]}).schema),
+            )
+            assert reborn.table_uuid != old_uuid
+        finally:
+            ctrl.close()
+            inner.close()
+
+        restarted_inner = HoglakeSink(cfg)
+        restarted_sink = self._sink(restarted_inner, clock)
+        restarted = RecoveryController.open(
+            state,
+            restarted_sink,
+            "w2",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        try:
+            assert restarted.scope is not None
+            assert restarted.scope.generation == reborn.table_uuid
+            assert restarted.scope.key != scope.key
+            assert restarted.checkpoint(topic, 0) is None
+            assert restarted_sink.reconcile_commit(scope, attempt) == "unknown"
+            assert _record_count(client, cfg) == 0
+        finally:
+            restarted.close()
+            restarted_inner.close()

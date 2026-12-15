@@ -2754,6 +2754,22 @@ class HoglakeSink:
         caps = tuple(getattr(getattr(self._catalog, "info", None), "capabilities", ()) or ())
         if "idempotent-append-v1" not in caps:
             return "unknown"
+        live_uuid = self._live_destination_table_uuid()
+        if live_uuid is None:
+            log.warning(
+                "Live destination table is missing; refusing to credit commit receipt for idempotency key %s",
+                key,
+            )
+            return "unknown"
+        if live_uuid != scope.generation:
+            log.warning(
+                "Commit receipt for idempotency key %s targets table_uuid %s, but live destination resolves to %s; "
+                "refusing to credit it",
+                key,
+                scope.generation,
+                live_uuid,
+            )
+            return "unknown"
         from urllib.parse import quote
 
         path = f"/catalogs/{quote(self._cfg.hoglake_catalog, safe='')}/commit/receipts/{quote(key, safe='')}"

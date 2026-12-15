@@ -609,6 +609,43 @@ def _apply_drop_filter(table: pa.Table, cfg: config.Config) -> pa.Table:
     return filtered
 
 
+def _sort_indices(table: pa.Table, cfg: config.Config) -> pa.Array | None:
+    """Return the ascending sort permutation for `cfg.sort_by`, or None.
+
+    Warnings and skip metrics are emitted here so callers that need the
+    permutation itself do not repeat them.
+    """
+    if cfg.sort_by is None:
+        return None
+
+    missing = [f for f in cfg.sort_by if f not in table.column_names]
+    if missing:
+        key = ",".join(missing)
+        if key not in _sort_missing_fields_warned:
+            log.warning("Sort field(s) missing from batch schema: %s; skipping sort for affected flushes", missing)
+            _sort_missing_fields_warned.add(key)
+        metrics.sort_skipped_total.labels(reason="field_missing").inc(len(table))
+        return None
+
+    # PyArrow's sort_indices is stable; null_placement defaults to "at_end"
+    # which is the sensible default for ascending sort by a key with null
+    # values.
+    sort_keys = [(field, "ascending") for field in cfg.sort_by]
+    try:
+        return pc.sort_indices(_sortable_key_projection(table, cfg.sort_by), sort_keys=sort_keys)
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError) as e:
+        key = ",".join(cfg.sort_by)
+        if key not in _sort_unsortable_warned:
+            log.warning(
+                "Sort field(s) %s have no usable sort kernel (%s); skipping sort for affected flushes",
+                cfg.sort_by,
+                e,
+            )
+            _sort_unsortable_warned.add(key)
+        metrics.sort_skipped_total.labels(reason="unsortable_type").inc(len(table))
+        return None
+
+
 def _apply_sort(table: pa.Table, cfg: config.Config) -> pa.Table:
     """Sort the consolidated batch by `cfg.sort_by` (ascending) before write.
 
@@ -643,37 +680,8 @@ def _apply_sort(table: pa.Table, cfg: config.Config) -> pa.Table:
     operators specify sort keys against the source schema, not the
     lake's derived columns.
     """
-    if cfg.sort_by is None:
-        return table
-
-    missing = [f for f in cfg.sort_by if f not in table.column_names]
-    if missing:
-        key = ",".join(missing)
-        if key not in _sort_missing_fields_warned:
-            log.warning("Sort field(s) missing from batch schema: %s; skipping sort for affected flushes", missing)
-            _sort_missing_fields_warned.add(key)
-        metrics.sort_skipped_total.labels(reason="field_missing").inc(len(table))
-        return table
-
-    # PyArrow's sort_indices is stable; null_placement defaults to "at_end"
-    # which is the sensible default for ascending sort by a key with null
-    # values. Take() rewrites the table once — a full copy at flush size
-    # (~256 MB at production batches). That's the cost we pay for the
-    # write-side layout improvement; it's expected to be small relative
-    # to the sink.write() that follows.
-    sort_keys = [(field, "ascending") for field in cfg.sort_by]
-    try:
-        indices = pc.sort_indices(_sortable_key_projection(table, cfg.sort_by), sort_keys=sort_keys)
-    except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError) as e:
-        key = ",".join(cfg.sort_by)
-        if key not in _sort_unsortable_warned:
-            log.warning(
-                "Sort field(s) %s have no usable sort kernel (%s); skipping sort for affected flushes",
-                cfg.sort_by,
-                e,
-            )
-            _sort_unsortable_warned.add(key)
-        metrics.sort_skipped_total.labels(reason="unsortable_type").inc(len(table))
+    indices = _sort_indices(table, cfg)
+    if indices is None:
         return table
     return table.take(indices)
 
@@ -1248,13 +1256,14 @@ def _flush(
             metrics.errors_total.labels(type="staging_evidence").inc()
             raise staged.StagingEvidenceHeld("staged conversion requires a receipt-aware sink")
         consolidated = consolidated.table
-    consolidated = _apply_sort(consolidated, cfg)
-
     attempt = None
     commit_key = None
     planned_copies = ()
     staged_recovery = False
-    planned_staged_copy_ids: tuple[str, ...] = ()
+    staged_input_copy_ids: tuple[str, ...] = ()
+    expected_published_copy_ids: tuple[str, ...] = ()
+    deliveries_to_record = None
+    ranges = ()
     if recovery is not None:
         if pending_deliveries is None:
             raise ValueError("recovery mode requires the exact delivered offsets for this flush")
@@ -1310,13 +1319,13 @@ def _flush(
                     "staged recovery received duplicate delivery offsets"
                 )
             try:
-                planned_staged_copy_ids = staged.StagedSink.row_copy_ids(consolidated)
+                staged_input_copy_ids = staged.StagedSink.row_copy_ids(consolidated)
             except (TypeError, ValueError) as exc:
                 raise recovery_mod.UnsupportedRecoveryTransformError(
                     f"staged batch does not carry valid copy identities: {exc}"
                 ) from exc
             delivered_copy_ids = tuple(item[3] for item in pending_deliveries)
-            if planned_staged_copy_ids != delivered_copy_ids:
+            if staged_input_copy_ids != delivered_copy_ids:
                 raise recovery_mod.UnsupportedRecoveryTransformError(
                     "staged row copy IDs do not match the delivered copy IDs in order; "
                     "refusing to bind copies or advance the checkpoint"
@@ -1342,6 +1351,31 @@ def _flush(
                 )
                 for topic, partition, offset in pending_deliveries
             )
+
+    sort_indices = _sort_indices(consolidated, cfg)
+    if sort_indices is not None:
+        consolidated = consolidated.take(sort_indices)
+    if staged_recovery:
+        # The delivery mapping is fixed before sorting: row i belongs to
+        # pending_deliveries[i]. Sorting may permute rows for layout only
+        # through the exact permutation returned by _sort_indices; it must
+        # preserve every bound copy identity.
+        if sort_indices is None:
+            expected_published_copy_ids = staged_input_copy_ids
+        else:
+            expected_published_copy_ids = tuple(staged_input_copy_ids[index] for index in sort_indices.to_pylist())
+            try:
+                sorted_copy_ids = staged.StagedSink.row_copy_ids(consolidated)
+            except (TypeError, ValueError) as exc:
+                raise recovery_mod.UnsupportedRecoveryTransformError(
+                    f"sorted staged batch does not carry valid copy identities: {exc}"
+                ) from exc
+            if sorted_copy_ids != expected_published_copy_ids:
+                raise recovery_mod.UnsupportedRecoveryTransformError(
+                    "sorted staged row copy IDs do not match the sort permutation of the delivered copies"
+                )
+
+    if recovery is not None:
         exactness = getattr(sink, "row_exactness_problem", None)
         if exactness is None:
             raise recovery_mod.UnsupportedRecoveryTransformError(
@@ -1350,13 +1384,17 @@ def _flush(
         problem = exactness(consolidated)
         if problem is not None:
             raise recovery_mod.UnsupportedRecoveryTransformError(problem)
-        recovery.record_deliveries(deliveries_to_record)
         ranges = tuple((topic, partition, first, last) for (topic, partition), (first, last) in sorted(offsets.items()))
         commit_key_fn = getattr(sink, "commit_key", None)
         if commit_key_fn is not None:
             commit_key = commit_key_fn(recovery.scope, ranges, planned_copies=planned_copies)
         if commit_key is None:
             commit_key = recovery_mod.derive_commit_key(recovery.scope, ranges, planned_copies=planned_copies)
+        if not recovery_mod.commit_key_matches_plan(recovery.scope, ranges, planned_copies, commit_key):
+            raise recovery_mod.UnsupportedRecoveryTransformError(
+                "recovery commit key does not bind the planned ordered copy identities and offset ranges"
+            )
+        recovery.record_deliveries(deliveries_to_record)
         attempt = recovery.begin_flush(
             ranges,
             commit_key=commit_key,
@@ -1364,6 +1402,10 @@ def _flush(
             exact=True,
         )
         commit_key = attempt.commit_key or commit_key
+        if not recovery_mod.commit_key_matches_plan(recovery.scope, ranges, planned_copies, commit_key):
+            raise recovery_mod.UnsupportedRecoveryTransformError(
+                "recovery attempt commit key does not bind the planned ordered copy identities and offset ranges"
+            )
 
     t0 = time.monotonic()
     write_kwargs = _sink_write_kwargs(cfg, offsets, trigger, commit_key=commit_key)
@@ -1436,7 +1478,7 @@ def _flush(
                 actual_copy_ids = actual_copy_ids()
             actual_copy_ids = tuple(actual_copy_ids or ())
             if actual_copy_ids:
-                if actual_copy_ids != planned_staged_copy_ids:
+                if actual_copy_ids != expected_published_copy_ids:
                     recovery.mark_unproven(attempt)
                     raise recovery_mod.UnsupportedRecoveryTransformError(
                         "published staged copy IDs do not match the planned copy IDs in order; "
@@ -1448,17 +1490,22 @@ def _flush(
                     "staged sink did not report published copy IDs; refusing to credit unproven copies"
                 )
             else:
-                try:
-                    replayed_copy_ids = staged.StagedSink.row_copy_ids(consolidated)
-                except (TypeError, ValueError) as exc:
+                # A replay has no fresh receipt join to report copy IDs.
+                # The durable commit key binds the scope, ranges, and the
+                # ordered (offset, copy_id) publication plan; the sink only
+                # reports replay after confirming the prepared payload or
+                # receipt under that exact key. Require the durable key to
+                # match the recorded plan before checkpointing instead of
+                # re-reading the input table as evidence.
+                if not recovery_mod.commit_key_matches_plan(
+                    recovery.scope,
+                    ranges,
+                    planned_copies,
+                    attempt.commit_key or commit_key,
+                ):
                     recovery.mark_unproven(attempt)
                     raise recovery_mod.UnsupportedRecoveryTransformError(
-                        f"staged replay batch does not carry valid copy identities: {exc}"
-                    ) from exc
-                if replayed_copy_ids != planned_staged_copy_ids:
-                    recovery.mark_unproven(attempt)
-                    raise recovery_mod.UnsupportedRecoveryTransformError(
-                        "replayed staged copy IDs do not match the planned copy IDs in order; "
+                        "replayed staged commit key does not bind the planned copy identities; "
                         "refusing to advance the checkpoint"
                     )
         if replayed or records_written == pending_records:

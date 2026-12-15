@@ -25,6 +25,7 @@ from millpond.recovery import (
     SealedSelection,
     UnsupportedRecoveryTransformError,
     _derive_legacy_commit_key,
+    commit_key_matches_plan,
     derive_commit_key,
     deterministic_copy_id,
 )
@@ -1318,6 +1319,8 @@ class TestHoglakeCommitReconciliation:
         cfg.topic = "events"
         sink._cfg = cfg
         sink._table_uuid = "uuid-1"
+        sink._table = MagicMock()
+        sink._table.info.return_value.table_uuid = "uuid-1"
         sink._live_info = MagicMock(object_prefix_field=None)
         catalog = MagicMock()
         catalog.info = MagicMock()
@@ -1344,6 +1347,24 @@ class TestHoglakeCommitReconciliation:
         )
         sink._client._request.side_effect = NotFoundError("missing")
         assert sink.reconcile_commit(scope, attempt) == "unknown"
+
+    def test_reconcile_commit_refuses_missing_or_recreated_destination(self):
+        from pyhoglake import NotFoundError
+
+        sink = self._sink()
+        scope = DestinationScope("hoglake:cat:ns:events", "uuid-1", "uuid-1", "events")
+        attempt = MagicMock(commit_key="11111111-1111-5111-8111-111111111111")
+        sink._client._request.return_value = {
+            "operation_id": attempt.commit_key,
+            "snapshot_id": 7,
+            "schema_version": 1,
+        }
+        sink._table.info.return_value.table_uuid = "uuid-2"
+        assert sink.reconcile_commit(scope, attempt) == "unknown"
+        sink._client._request.assert_not_called()
+        sink._table.info.side_effect = NotFoundError("missing")
+        assert sink.reconcile_commit(scope, attempt) == "unknown"
+        sink._client._request.assert_not_called()
 
     def test_reconcile_commit_fails_closed_without_capability_or_on_unknown(self):
         from pyhoglake import HoglakeError
@@ -1521,6 +1542,22 @@ class TestHoglakeCommitReconciliation:
         assert key_a != key_b
         assert key_a == derive_commit_key(scope, offsets, planned_copies=plan_a)
 
+    def test_recovery_commit_key_binds_ordered_copy_identities_per_offset(self):
+        scope = _scope()
+        ranges = (("events", 0, 0, 1),)
+        ordered = [
+            PublishedCopy("events", 0, 0, "copy-a"),
+            PublishedCopy("events", 0, 1, "copy-b"),
+        ]
+        swapped = [
+            PublishedCopy("events", 0, 0, "copy-b"),
+            PublishedCopy("events", 0, 1, "copy-a"),
+        ]
+        key = derive_commit_key(scope, ranges, planned_copies=ordered)
+        assert key != derive_commit_key(scope, ranges, planned_copies=swapped)
+        assert commit_key_matches_plan(scope, ranges, ordered, key)
+        assert not commit_key_matches_plan(scope, ranges, swapped, key)
+
     def test_commit_key_encoding_is_unambiguous_for_copy_ids_with_delimiters(self):
         scope = _scope()
         ranges = [("events", 0, 1, 2)]
@@ -1633,6 +1670,41 @@ class TestMainFlushRecoveryPath:
         cfg.filter_keep_field = None
         cfg.filter_drop_field = None
         return cfg
+
+    def test_flush_rejects_commit_key_not_bound_to_planned_copies(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+
+        class BadKeySink(_FakeSink):
+            def commit_key(self, scope, kafka_offsets, planned_copies=None):
+                return "not-bound-to-plan"
+
+        sink = BadKeySink(scope)
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        kafka = MagicMock()
+        table = pa.table({"a": [1]})
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+            pytest.raises(UnsupportedRecoveryTransformError, match="commit key does not bind"),
+        ):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                table,
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10)],
+            )
+        assert sink.writes == []
+        assert ledger.pending_flushes(scope) == []
+        kafka.commit.assert_not_called()
+        ctrl.close()
 
     def test_flush_aborts_pending_attempt_on_pre_submit_failure(self, tmp_path):
         from millpond.sink import FlushHeld
