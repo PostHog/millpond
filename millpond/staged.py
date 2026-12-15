@@ -1931,18 +1931,27 @@ class StagedSink:
         prepared_evidence_digest_fn = sink_hook("prepared_evidence_digest")
         prepared_evidence_matches_fn = sink_hook("prepared_evidence_matches")
         prepared_commit_key_fn = sink_hook("prepared_commit_key")
+        prepared_reused_key_fn = sink_hook("prepared_reused_key")
+        reused_prepared_key = prepared_reused_key_fn() if callable(prepared_reused_key_fn) else None
+        prepared_reused = (
+            bool(kafka_offsets)
+            and isinstance(reused_prepared_key, str)
+            and bool(reused_prepared_key)
+            and (staged_key is None or reused_prepared_key == staged_key)
+        )
         defer_prepared_reconcile = (
             bool(kafka_offsets)
             and callable(prepared_evidence_digest_fn)
             and callable(prepared_evidence_matches_fn)
             and prepared_evidence_digest_fn() is not None
+            and not prepared_reused
             and (not callable(prepared_commit_key_fn) or staged_key is None or prepared_commit_key_fn() == staged_key)
         )
         staged_receipt_evidence_fn = sink_hook("reconcile_staged_receipt_with_evidence")
         partial_receipt_evidence_fn = sink_hook("reconcile_staged_receipt_with_partial_evidence")
         defer_staged_receipt = bool(kafka_offsets) and callable(staged_receipt_evidence_fn)
 
-        def reconcile_prepared_now() -> int | None:
+        def reconcile_prepared_now(staged_evidence_digest: str | None = None) -> int | None:
             if reconcile is None or not kafka_offsets or (staged_key_supported and staged_key is None):
                 return None
             reconcile_kwargs = {}
@@ -1950,8 +1959,19 @@ class StagedSink:
                 reconcile_kwargs["expected_table_uuid"] = pinned_generation
             if staged_key is not None:
                 reconcile_kwargs["commit_key"] = staged_key
+            if staged_evidence_digest is not None and _accepts_keyword(reconcile, "staged_evidence_digest"):
+                reconcile_kwargs["staged_evidence_digest"] = staged_evidence_digest
             self._inner_write_attempted = True
-            replayed = reconcile(kafka_offsets, **reconcile_kwargs) if reconcile_kwargs else reconcile(kafka_offsets)
+            try:
+                replayed = (
+                    reconcile(kafka_offsets, **reconcile_kwargs) if reconcile_kwargs else reconcile(kafka_offsets)
+                )
+            except Exception as exc:
+                if getattr(exc, "generation_changed", False):
+                    raise StagingGenerationHeld(str(exc)) from None
+                if getattr(exc, "staged_evidence_changed", False):
+                    raise StagingEvidenceHeld(str(exc)) from None
+                raise
             if replayed is not None:
                 if live_generation is not None:
                     self._accept_generation(live_generation)
@@ -1977,11 +1997,17 @@ class StagedSink:
                 )
             self._accept_generation(current_live)
 
-        if not defer_prepared_reconcile:
+        if not defer_prepared_reconcile and not prepared_reused:
             replayed = reconcile_prepared_now()
             if replayed is not None:
                 return replayed
-        if staged_key_supported and kafka_offsets and not defer_prepared_reconcile and not defer_staged_receipt:
+        if (
+            staged_key_supported
+            and kafka_offsets
+            and not defer_prepared_reconcile
+            and not defer_staged_receipt
+            and not prepared_reused
+        ):
             if live_generation is None:
                 live_generation = live_generation_fn()
             if pinned_generation is not None and live_generation != pinned_generation:
@@ -2062,7 +2088,12 @@ class StagedSink:
         if plan.blocked_reason:
             missing_only = all(reason == REASON_MISSING_RECEIPT for reason in plan.blocked_reason.values())
             if missing_only:
-                if defer_prepared_reconcile:
+                if prepared_reused:
+                    replayed = reconcile_prepared_now()
+                    if replayed is not None:
+                        return replayed
+                    check_live_generation_after_reconcile()
+                elif defer_prepared_reconcile:
                     subset_matches = sink_hook("prepared_evidence_matches_subset")
                     if evidence_entries and (not callable(subset_matches) or not subset_matches(evidence_entries)):
                         raise StagingEvidenceHeld(
@@ -2120,6 +2151,11 @@ class StagedSink:
                     f"destination table generation changed from {generation} to {live_generation!r}; "
                     "refusing staged publication"
                 )
+        if prepared_reused:
+            check_live_generation_after_reconcile()
+            replayed = reconcile_prepared_now(staged_evidence_digest=evidence_digest)
+            if replayed is not None:
+                return replayed
         if defer_prepared_reconcile:
             matches_kwargs = (
                 {"staged_evidence_digest": evidence_digest}

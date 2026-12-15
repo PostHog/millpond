@@ -2720,6 +2720,12 @@ class HoglakeSink:
         key = self._prepared.get("idempotency_key")
         return key if isinstance(key, str) and key else None
 
+    def prepared_reused_key(self) -> str | None:
+        """Commit key already confirmed to exist by the server, if any."""
+        if self._prepared is None:
+            return None
+        return self._prepared_reused_key
+
     def prepared_evidence_matches(
         self,
         batch: pa.Table,
@@ -2758,6 +2764,7 @@ class HoglakeSink:
         *,
         expected_table_uuid: str | None = None,
         commit_key: str | None = None,
+        staged_evidence_digest: str | None = None,
     ) -> int | None:
         """Confirm a held prepared commit from its receipt without resending.
 
@@ -2835,7 +2842,10 @@ class HoglakeSink:
             )
             self.reset_caches()
             return None
-        if self._prepared_evidence_digest is not None:
+        comparison_digest = (
+            staged_evidence_digest if staged_evidence_digest is not None else self._prepared_evidence_digest
+        )
+        if comparison_digest is not None:
             evidence_status, stored, _manifest = self._published_evidence_details(key)
             if evidence_status == "forbidden":
                 raise HoglakeSinkError(
@@ -2855,7 +2865,7 @@ class HoglakeSink:
                     "stored staged publication evidence is unavailable; refusing to acknowledge the existing receipt",
                     staged_evidence_changed=True,
                 )
-            if stored != self._prepared_evidence_digest:
+            if stored != comparison_digest:
                 raise HoglakeSinkError(
                     "stored staged publication evidence does not match this prepared payload; "
                     "refusing to acknowledge the existing receipt",
@@ -3002,9 +3012,8 @@ class HoglakeSink:
             if commit_key is not None and self._prepared.get("idempotency_key") != commit_key:
                 self._discard_prepared("superseded by a different staged commit key", reason="superseded")
             else:
-                if (
-                    self._prepared_reused_key is not None
-                    and self._prepared_reused_key == self._prepared.get("idempotency_key")
+                if self._prepared_reused_key is not None and self._prepared_reused_key == self._prepared.get(
+                    "idempotency_key"
                 ):
                     current_digest = evidence_digest if evidence_digest is not None else self._prepared_evidence_digest
                     return self._accept_already_published(
