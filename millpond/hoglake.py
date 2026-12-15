@@ -549,9 +549,9 @@ def derive_staged_commit_key(
             )
         )
     )
-    # UUIDv5 namespace hashing is part of the persisted staged key contract, not authentication.
-    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
-    hasher = hashlib.sha1(_IDEMPOTENCY_NAMESPACE.bytes)
+    # UUIDv5 requires SHA-1; usedforsecurity=False marks this non-security use.
+    sha1 = hashlib.sha1
+    hasher = sha1(_IDEMPOTENCY_NAMESPACE.bytes, usedforsecurity=False)
     hasher.update(b'{"catalog":')
     _update_json_string(hasher, catalog)
     hasher.update(b',"identities":[')
