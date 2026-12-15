@@ -9,12 +9,14 @@ UUIDs or the sink's flush-time ``_inserted_at``.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+import orjson
 import pyarrow as pa
 
 from millpond import arrow_converter
@@ -23,6 +25,8 @@ from millpond.sink import FlushHeld
 SOURCE_ID_COLUMN = "source_id"
 COPY_ID_COLUMN = "copy_id"
 TEAM_ID_COLUMN = "team_id"
+EVENT_UUID_COLUMN = "uuid"
+SOURCE_PAYLOAD_COLUMN = "_source_payload_digest"
 INSERTED_AT_COLUMN = "inserted_at"
 SOURCE_INSERTED_AT_VERSION_COLUMN = "_source_inserted_at_version"
 SINK_INSERTED_AT_COLUMN = "_inserted_at"
@@ -33,7 +37,8 @@ SOURCE_INSERTED_AT_VERSION_TYPE = pa.int16()
 
 RESERVED_INPUT_COLUMNS = frozenset({INSERTED_AT_COLUMN, SOURCE_INSERTED_AT_VERSION_COLUMN, SINK_INSERTED_AT_COLUMN})
 _RESERVED_FOLDED = frozenset(name.casefold() for name in RESERVED_INPUT_COLUMNS)
-_PRIVATE_COLUMNS = (SOURCE_ID_COLUMN, COPY_ID_COLUMN)
+_INTERNAL_FOLDED = frozenset({SOURCE_PAYLOAD_COLUMN.casefold()})
+_PRIVATE_COLUMNS = (SOURCE_ID_COLUMN, COPY_ID_COLUMN, SOURCE_PAYLOAD_COLUMN)
 _IDENTITY_COLUMNS = frozenset({SOURCE_ID_COLUMN, COPY_ID_COLUMN, TEAM_ID_COLUMN})
 _IDENTITY_BY_FOLDED = {name.casefold(): name for name in _IDENTITY_COLUMNS}
 
@@ -185,12 +190,35 @@ def _normalize_inserted_at(value: object) -> tuple[bool, datetime | None]:
         return False, None
 
 
+def _canonical_source_payload(value: object) -> str:
+    """Type-tagged canonical JSON used to compare copies before lossy conversion."""
+
+    def encode(item: object) -> object:
+        if item is None:
+            return ["null"]
+        if type(item) is bool:
+            return ["bool", item]
+        if type(item) is int:
+            return ["int", str(item)]
+        if type(item) is float:
+            return ["float", item.hex()]
+        if isinstance(item, str):
+            return ["str", item]
+        if isinstance(item, list):
+            return ["list", [encode(v) for v in item]]
+        if isinstance(item, dict):
+            return ["dict", [[key, encode(v)] for key, v in sorted(item.items())]]
+        return ["other", type(item).__name__, repr(item)]
+
+    return hashlib.sha256(orjson.dumps(encode(value))).hexdigest()
+
+
 def _validate_source_record(record: dict) -> str | None:
     for key in record:
         if not isinstance(key, str):
             continue
         folded = key.casefold()
-        if folded in _RESERVED_FOLDED:
+        if folded in _RESERVED_FOLDED or folded in _INTERNAL_FOLDED:
             return REASON_RESERVED_COLUMN
         canonical = _IDENTITY_BY_FOLDED.get(folded)
         if canonical is not None and key != canonical:
@@ -216,6 +244,7 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
         raise ValueError(f"identity columns cannot be JSON-text columns: {sorted(reserved_columns)}")
 
     records: list[dict] = []
+    payloads: list[str] = []
     rejections: list[str | None] = []
     for raw in messages:
         try:
@@ -231,9 +260,15 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
             rejections.append(reason)
             continue
         records.append(parsed)
+        payloads.append(_canonical_source_payload(parsed))
         rejections.append(None)
 
     table = arrow_converter.convert_records(records, json_text_columns=json_text_columns)
+    if table is not None:
+        table = table.append_column(
+            pa.field(SOURCE_PAYLOAD_COLUMN, pa.string(), nullable=False),
+            pa.array(payloads, type=pa.string()),
+        )
     return StagedConversion(table=table, rejections=tuple(rejections))
 
 
@@ -277,6 +312,11 @@ def _validate_table(table: pa.Table) -> None:
     ]
     if aliases:
         raise ValueError(f"staged table must not contain noncanonical identity columns: {sorted(aliases)}")
+    payload_index = table.schema.get_field_index(SOURCE_PAYLOAD_COLUMN)
+    if payload_index >= 0:
+        payload_type = table.schema.field(payload_index).type
+        if not (pa.types.is_string(payload_type) or pa.types.is_large_string(payload_type)):
+            raise ValueError("staged source payload comparison column must be a string")
 
 
 def _row_keys(table: pa.Table, target_generation: str) -> list[tuple[ReceiptKey | None, str | None]]:
@@ -363,15 +403,19 @@ def join_receipts(
         ready_clock[index] = inserted_at
         ready_keys[index] = key
 
+    payload_index = table.schema.get_field_index(SOURCE_PAYLOAD_COLUMN)
+    payloads = table.column(payload_index).to_pylist() if payload_index >= 0 else None
+
     groups: dict[ReceiptKey, list[int]] = {}
     for index, key in ready_keys.items():
         groups.setdefault(key, []).append(index)
     for indices in groups.values():
         if len(indices) < 2:
             continue
+        source_payloads_match = payloads is None or len({payloads[i] for i in indices}) == 1
         rows = table.take(indices)
         first = rows.slice(0, 1)
-        if all(rows.slice(i, 1).equals(first) for i in range(1, len(indices))):
+        if source_payloads_match and all(rows.slice(i, 1).equals(first) for i in range(1, len(indices))):
             for index in indices[1:]:
                 ready_clock.pop(index)
                 ready_keys.pop(index)
@@ -380,6 +424,9 @@ def join_receipts(
                 ready_clock.pop(index)
                 ready_keys.pop(index)
                 blocked_reason[index] = REASON_CONFLICTING_DUPLICATES
+
+    if payload_index >= 0:
+        table = table.drop_columns([SOURCE_PAYLOAD_COLUMN])
 
     ready_indices = sorted(ready_clock)
     blocked_indices = sorted(blocked_reason)
@@ -428,14 +475,25 @@ class StagedSink:
         require_columns = getattr(sink, "require_columns", None)
         if require_columns is None:
             raise TypeError("StagedSink requires a sink that supports require_columns()")
-        require_columns(
-            {INSERTED_AT_COLUMN: INSERTED_AT_TYPE, SOURCE_INSERTED_AT_VERSION_COLUMN: SOURCE_INSERTED_AT_VERSION_TYPE}
-        )
+        self._required_columns = {
+            TEAM_ID_COLUMN: pa.int64(),
+            INSERTED_AT_COLUMN: INSERTED_AT_TYPE,
+            SOURCE_INSERTED_AT_VERSION_COLUMN: SOURCE_INSERTED_AT_VERSION_TYPE,
+        }
+        require_columns(self._required_columns)
+        self._require_columns_when_present = getattr(sink, "require_columns_when_present", None)
+        if self._require_columns_when_present is not None:
+            self._require_columns_when_present((EVENT_UUID_COLUMN,))
         self._sink = sink
         self._target_generation = target_generation
         self._receipt_lookup = receipt_lookup
 
     def write(self, batch: pa.Table, **write_kwargs) -> int:
+        if self._require_columns_when_present is None:
+            required = dict(self._required_columns)
+            if EVENT_UUID_COLUMN in batch.column_names:
+                required[EVENT_UUID_COLUMN] = batch.schema.field(EVENT_UUID_COLUMN).type
+            self._sink.require_columns(required)
         keys = receipt_keys(batch, target_generation=self._target_generation)
         joined = join_receipts(
             batch,
@@ -451,7 +509,8 @@ class StagedSink:
             )
         if joined.ready is None:
             return 0
-        published = joined.ready.drop_columns(list(_PRIVATE_COLUMNS))
+        drop = [name for name in _PRIVATE_COLUMNS if name in joined.ready.column_names]
+        published = joined.ready.drop_columns(drop)
         return self._sink.write(published, **write_kwargs)
 
     def reset_caches(self) -> None:

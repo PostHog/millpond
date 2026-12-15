@@ -1877,6 +1877,7 @@ class HoglakeSink:
         # path for a column an operator never applied.
         self._held_schema: dict[str, str | None] = {}
         self._required_columns: frozenset[str] = frozenset()
+        self._required_when_present: frozenset[str] = frozenset()
         self._required_column_types: dict[str, pa.DataType] = {}
         self._live_columns: dict[str, Column] = {}
         # The last `TableInfo` read for the destination — the columns AND
@@ -1985,6 +1986,10 @@ class HoglakeSink:
         else:
             self._required_columns = frozenset(columns)
             self._required_column_types = {}
+
+    def require_columns_when_present(self, columns: Iterable[str]) -> None:
+        """Declare batch columns that must not be dropped when the batch carries them."""
+        self._required_when_present = frozenset(columns)
 
     def write(
         self,
@@ -2705,6 +2710,7 @@ class HoglakeSink:
         # can then only ever narrow.
         batch = self._null_fill_missing(batch)
         self._check_required_schema(batch.schema)
+        self._check_required_publication(target, batch)
         # Cast to the strict schema in two steps when the object-prefix
         # column is NOT NULL: see `_grouping_schema`. The groups pyhoglake
         # receives carry `target` exactly, either way.
@@ -4591,7 +4597,9 @@ class HoglakeSink:
                 # DuckLake's INSERT-side cast).
 
         self._check_held_schema()
-        required_failed = sorted(name for name in self._required_columns if name in failed)
+        required_failed = sorted(
+            name for name in (self._required_columns | self._required_when_present) if name in failed
+        )
         if required_failed:
             raise self._required_columns_held(required_failed)
         if failed:
@@ -4621,7 +4629,6 @@ class HoglakeSink:
                 raise self._required_columns_type_held(name, actual, expected)
 
     def _required_columns_held(self, missing: list[str]) -> RequiredColumnsRefusedError:
-        self._held_schema.update({name: None for name in missing})
         cfg = self._cfg
         where = f"{cfg.hoglake_catalog}.{cfg.hoglake_namespace}.{cfg.hoglake_table}"
         return RequiredColumnsRefusedError(
@@ -4632,18 +4639,33 @@ class HoglakeSink:
     def _required_columns_type_held(
         self, name: str, actual: pa.DataType, expected: pa.DataType
     ) -> RequiredColumnsRefusedError:
-        try:
-            expected_coltype, _params = arrow_type_to_coltype(expected)
-        except UnsupportedTypeError:
-            expected_coltype = None
-        if expected_coltype is not None:
-            self._held_schema.update({name: expected_coltype})
         cfg = self._cfg
         where = f"{cfg.hoglake_catalog}.{cfg.hoglake_namespace}.{cfg.hoglake_table}"
         return RequiredColumnsRefusedError(
             f"required column {name!r} would be written as {actual} instead of {expected} on hoglake table {where}; "
             "refusing to publish"
         )
+
+    def _required_columns_null_held(self, name: str) -> RequiredColumnsRefusedError:
+        cfg = self._cfg
+        where = f"{cfg.hoglake_catalog}.{cfg.hoglake_namespace}.{cfg.hoglake_table}"
+        return RequiredColumnsRefusedError(
+            f"required column {name!r} is NOT NULL on hoglake table {where} and cannot store null values; "
+            "refusing to publish"
+        )
+
+    def _check_required_publication(self, target: pa.Schema, batch: pa.Table) -> None:
+        missing = sorted(
+            name for name in self._required_when_present if name in batch.column_names and name not in target.names
+        )
+        if missing:
+            raise self._required_columns_held(missing)
+        for name in sorted(self._required_columns):
+            field = target.field(name)
+            if field.nullable:
+                continue
+            if name not in batch.column_names or batch.column(name).null_count:
+                raise self._required_columns_null_held(name)
 
     def _rewrite_column(self, batch: pa.Table, name: str, live_type: str, want: str) -> pa.Table:
         """Convert a batch column between uuid bytes and uuid text, whichever

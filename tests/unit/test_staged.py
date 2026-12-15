@@ -62,10 +62,14 @@ class _FakeSink:
         self.reset_count = 0
         self.closed = False
         self.required_columns = frozenset()
+        self.required_when_present = frozenset()
         self.is_retryable = lambda exc: False
 
     def require_columns(self, columns):
         self.required_columns = dict(columns) if isinstance(columns, dict) else frozenset(columns)
+
+    def require_columns_when_present(self, columns):
+        self.required_when_present = frozenset(columns)
 
     def write(self, batch, **kwargs):
         self.writes.append((batch, kwargs))
@@ -256,7 +260,8 @@ class TestStagedConversion:
 
         assert staged_table is not None
         assert normal_table is not None
-        assert staged_table.equals(normal_table)
+        assert staged.SOURCE_PAYLOAD_COLUMN in staged_table.column_names
+        assert staged_table.drop_columns([staged.SOURCE_PAYLOAD_COLUMN]).equals(normal_table)
 
     def test_no_accepted_rows_returns_none_table(self):
         result = staged.convert([b"bad", _message(source_id="")])
@@ -741,6 +746,50 @@ class TestStagedSink:
         assert sink.write(conversion.table) == 1
         published, _kwargs = inner.writes[0]
         assert published.num_rows == 1
+        assert staged.SOURCE_PAYLOAD_COLUMN not in published.column_names
+
+    def test_staged_sink_holds_copies_that_only_collide_after_conversion(self):
+        inner = _FakeSink()
+        receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)
+        sink = StagedSink(
+            inner,
+            target_generation="events-v1",
+            receipt_lookup=lambda keys: [receipt],
+        )
+        conversion = staged.convert(
+            [
+                _message(source_id="s1", copy_id="c1", event=1),
+                _message(source_id="s1", copy_id="c1", event="1"),
+            ]
+        )
+        assert conversion.table is not None
+        assert conversion.table.column("event").to_pylist() == ["1", "1"]
+
+        with pytest.raises(StagingEvidenceHeld) as held:
+            sink.write(conversion.table)
+
+        assert "conflicting_duplicates=2" in str(held.value)
+        assert inner.writes == []
+
+    def test_copies_colliding_after_conversion_hold_across_batches(self):
+        inner = _FakeSink()
+        receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)
+        sink = StagedSink(
+            inner,
+            target_generation="events-v1",
+            receipt_lookup=lambda keys: [receipt],
+        )
+        first = staged.convert([_message(source_id="s1", copy_id="c1", event=1)], json_text_columns=("event",))
+        second = staged.convert([_message(source_id="s1", copy_id="c1", event="1")], json_text_columns=("event",))
+        assert first.table is not None and second.table is not None
+        merged = pa.concat_tables([first.table, second.table], promote_options="default")
+        assert merged.column("event").to_pylist() == ["1", "1"]
+
+        with pytest.raises(StagingEvidenceHeld) as held:
+            sink.write(merged)
+
+        assert "conflicting_duplicates=2" in str(held.value)
+        assert inner.writes == []
 
     def test_staged_sink_requires_sink_to_preserve_evidence_columns(self):
         with pytest.raises(TypeError, match="require_columns"):
@@ -749,9 +798,11 @@ class TestStagedSink:
         inner = _FakeSink()
         StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
         assert inner.required_columns == {
+            "team_id": pa.int64(),
             INSERTED_AT_COLUMN: INSERTED_AT_TYPE,
             SOURCE_INSERTED_AT_VERSION_COLUMN: SOURCE_INSERTED_AT_VERSION_TYPE,
         }
+        assert inner.required_when_present == {"uuid"}
 
     def test_staged_sink_delegates_sink_protocol_and_hooks(self):
         inner = _FakeSink()

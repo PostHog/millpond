@@ -2788,6 +2788,7 @@ class TestStagedSink:
         assert table.num_rows == 3
         assert "source_id" not in table.column_names
         assert "copy_id" not in table.column_names
+        assert staged.SOURCE_PAYLOAD_COLUMN not in table.column_names
         assert "_inserted_at" in table.column_names
         assert table.column("_inserted_at").null_count == 0
         rows = {row["event"]: row for row in table.to_pylist()}
@@ -2803,7 +2804,7 @@ class TestStagedSink:
         cfg = _fresh()
         inner = HoglakeSink(cfg)
         try:
-            assert inner.write(pa.table({"uuid": ["base"], "event": ["base"], "team_id": [7]})) == 1
+            assert inner.write(pa.table({"uuid": ["base"], "event": ["base"]})) == 1
             conversion = staged.convert(
                 [
                     orjson.dumps(
@@ -2823,7 +2824,7 @@ class TestStagedSink:
 
             def drop_evidence(self, table, fields):
                 names = {field.name for field in fields}
-                return [name for name in ("inserted_at", "_source_inserted_at_version") if name in names]
+                return [name for name in ("team_id", "inserted_at", "_source_inserted_at_version") if name in names]
 
             monkeypatch.setattr(HoglakeSink, "_add_columns", drop_evidence)
             with pytest.raises(RequiredColumnsRefusedError):
@@ -2834,4 +2835,5 @@ class TestStagedSink:
         rows = _read_all(client, cfg)
         assert rows.num_rows == 1
         assert rows.column("uuid").to_pylist() == ["base"]
+        assert "team_id" not in rows.column_names
         assert "inserted_at" not in rows.column_names

@@ -7685,7 +7685,7 @@ class TestRequiredColumns:
         assert "would be dropped" in str(held.value)
         table.prepare_append_tables.assert_not_called()
         catalog.commit_prepared.assert_not_called()
-        assert set(s._held_schema) == {"inserted_at", "_source_inserted_at_version"}
+        assert s._held_schema == {}
 
     def test_required_column_missing_from_batch_refuses_before_prepare(self):
         s, client, catalog, ns, table = _sink()
@@ -7707,7 +7707,49 @@ class TestRequiredColumns:
         s, client, catalog, ns, table = _sink(_cfg(hoglake_allow_python_variant_codec=True), columns=columns)
         s.require_columns(self._TYPES)
 
-        with pytest.raises(hoglake.RequiredColumnsRefusedError, match="would be written as"):
+        for _attempt in range(2):
+            with pytest.raises(hoglake.RequiredColumnsRefusedError, match="would be written as") as held:
+                s.write(self._evidence_batch())
+            assert held.value.hold_reason == "hoglake_required_columns"
+            s.refresh_for_held_retry()
+
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+    @patch("millpond.hoglake.metrics")
+    def test_required_nullable_evidence_holds_when_destination_is_not_null(self, mock_metrics):
+        columns = [
+            *_EVENTS_COLUMNS,
+            _col("inserted_at", "timestamptz", 6, 6, nullable=False),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        s, client, catalog, ns, table = _sink(columns=columns)
+        s.require_columns(self._TYPES)
+        batch = self._evidence_batch().set_column(
+            self._evidence_batch().schema.get_field_index("inserted_at"),
+            pa.field("inserted_at", pa.timestamp("us", tz="UTC"), nullable=True),
+            pa.array([None], type=pa.timestamp("us", tz="UTC")),
+        )
+
+        with pytest.raises(hoglake.RequiredColumnsRefusedError, match="NOT NULL") as held:
+            s.write(batch)
+
+        assert held.value.hold_reason == "hoglake_required_columns"
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+    @patch("millpond.hoglake.metrics")
+    def test_required_uuid_present_in_batch_cannot_be_dropped(self, mock_metrics):
+        columns = [c for c in _EVENTS_COLUMNS if c.name != "uuid"] + [
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        s, client, catalog, ns, table = _sink(columns=columns)
+        s.require_columns(self._TYPES)
+        s.require_columns_when_present(("uuid",))
+        table.alter.side_effect = ValidationError("nope", status_code=422)
+
+        with pytest.raises(hoglake.RequiredColumnsRefusedError, match="uuid"):
             s.write(self._evidence_batch())
 
         table.prepare_append_tables.assert_not_called()
