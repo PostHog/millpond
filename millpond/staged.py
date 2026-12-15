@@ -16,7 +16,6 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-import orjson
 import pyarrow as pa
 
 from millpond import arrow_converter
@@ -44,6 +43,7 @@ _IDENTITY_BY_FOLDED = {name.casefold(): name for name in _IDENTITY_COLUMNS}
 
 REASON_JSON_PARSE = "json_parse"
 REASON_DUPLICATE_JSON_KEY = "duplicate_json_key"
+REASON_UNSUPPORTED_PAYLOAD = "unsupported_payload"
 REASON_INVALID_SOURCE_ID = "invalid_source_id"
 REASON_INVALID_COPY_ID = "invalid_copy_id"
 REASON_MISSING_TEAM_ID = "missing_team_id"
@@ -191,26 +191,43 @@ def _normalize_inserted_at(value: object) -> tuple[bool, datetime | None]:
 
 
 def _canonical_source_payload(value: object) -> str:
-    """Type-tagged canonical JSON used to compare copies before lossy conversion."""
-
-    def encode(item: object) -> object:
-        if item is None:
-            return ["null"]
-        if type(item) is bool:
-            return ["bool", item]
-        if type(item) is int:
-            return ["int", str(item)]
-        if type(item) is float:
-            return ["float", item.hex()]
-        if isinstance(item, str):
-            return ["str", item]
-        if isinstance(item, list):
-            return ["list", [encode(v) for v in item]]
-        if isinstance(item, dict):
-            return ["dict", [[key, encode(v)] for key, v in sorted(item.items())]]
-        return ["other", type(item).__name__, repr(item)]
-
-    return hashlib.sha256(orjson.dumps(encode(value))).hexdigest()
+    """Incremental type-tagged digest used to compare copies before lossy conversion."""
+    digest = hashlib.sha256()
+    stack: list[tuple[str, object]] = [("value", value)]
+    while stack:
+        kind, item = stack.pop()
+        if kind == "key":
+            if not isinstance(item, str):
+                raise TypeError("source payload object keys must be strings")
+            encoded = item.encode("utf-8")
+            digest.update(b"k" + len(encoded).to_bytes(8, "big") + encoded)
+        elif item is None:
+            digest.update(b"n")
+        elif type(item) is bool:
+            digest.update(b"b1" if item else b"b0")
+        elif type(item) is int:
+            encoded = str(item).encode("ascii")
+            digest.update(b"i" + len(encoded).to_bytes(8, "big") + encoded)
+        elif type(item) is float:
+            encoded = item.hex().encode("ascii")
+            digest.update(b"f" + len(encoded).to_bytes(8, "big") + encoded)
+        elif isinstance(item, str):
+            encoded = item.encode("utf-8")
+            digest.update(b"s" + len(encoded).to_bytes(8, "big") + encoded)
+        elif isinstance(item, list):
+            digest.update(b"l" + len(item).to_bytes(8, "big"))
+            stack.extend(("value", child) for child in reversed(item))
+        elif isinstance(item, dict):
+            if not all(isinstance(key, str) for key in item):
+                raise TypeError("source payload object keys must be strings")
+            items = sorted(item.items(), key=lambda pair: pair[0])
+            digest.update(b"d" + len(items).to_bytes(8, "big"))
+            for key, child in reversed(items):
+                stack.append(("value", child))
+                stack.append(("key", key))
+        else:
+            raise TypeError(f"unsupported source payload value type: {type(item).__name__}")
+    return digest.hexdigest()
 
 
 def _validate_source_record(record: dict) -> str | None:
@@ -237,6 +254,31 @@ def _validate_source_record(record: dict) -> str | None:
     return None
 
 
+def _convert_accepted_records(
+    records: list[dict],
+    payloads: list[str],
+    accepted_indices: list[int],
+    json_text_columns: Collection[str],
+    rejections: list[str | None],
+) -> tuple[pa.Table | None, list[str]]:
+    try:
+        return arrow_converter.convert_records(records, json_text_columns=json_text_columns), payloads
+    except Exception:
+        good_records: list[dict] = []
+        good_payloads: list[str] = []
+        for record, payload, index in zip(records, payloads, accepted_indices, strict=True):
+            try:
+                arrow_converter.convert_records([record], json_text_columns=json_text_columns)
+            except Exception:
+                rejections[index] = REASON_UNSUPPORTED_PAYLOAD
+                continue
+            good_records.append(record)
+            good_payloads.append(payload)
+        if not good_records:
+            return None, []
+        return arrow_converter.convert_records(good_records, json_text_columns=json_text_columns), good_payloads
+
+
 def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> StagedConversion:
     """Convert raw Kafka values into staged rows with immutable identities."""
     reserved_columns = set(json_text_columns) & _IDENTITY_COLUMNS
@@ -245,6 +287,7 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
 
     records: list[dict] = []
     payloads: list[str] = []
+    accepted_indices: list[int] = []
     rejections: list[str | None] = []
     for raw in messages:
         try:
@@ -259,11 +302,17 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
         if reason is not None:
             rejections.append(reason)
             continue
+        try:
+            payload = _canonical_source_payload(parsed)
+        except Exception:
+            rejections.append(REASON_UNSUPPORTED_PAYLOAD)
+            continue
+        accepted_indices.append(len(rejections))
         records.append(parsed)
-        payloads.append(_canonical_source_payload(parsed))
+        payloads.append(payload)
         rejections.append(None)
 
-    table = arrow_converter.convert_records(records, json_text_columns=json_text_columns)
+    table, payloads = _convert_accepted_records(records, payloads, accepted_indices, json_text_columns, rejections)
     if table is not None:
         table = table.append_column(
             pa.field(SOURCE_PAYLOAD_COLUMN, pa.string(), nullable=False),

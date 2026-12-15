@@ -43,6 +43,19 @@ def _message(**overrides) -> bytes:
     return orjson.dumps(record)
 
 
+def _nested_message(depth: int, **overrides) -> bytes:
+    record = {
+        "uuid": "11111111-1111-1111-1111-111111111111",
+        "event": "$pageview",
+        "team_id": 7,
+        "source_id": "source-1",
+        "copy_id": "copy-1",
+    }
+    record.update(overrides)
+    base = orjson.dumps(record)
+    return base[:-1] + b',"x":' + b"[" * depth + b"0" + b"]" * depth + b"}"
+
+
 def _receipt(**overrides) -> dict:
     receipt = {
         "team_id": 7,
@@ -268,6 +281,42 @@ class TestStagedConversion:
 
         assert result.table is None
         assert result.rejections == (staged.REASON_JSON_PARSE, staged.REASON_INVALID_SOURCE_ID)
+
+    def test_deeply_nested_payload_boundary_converts_mixed_batch(self):
+        messages = [
+            _nested_message(160, source_id="deep", copy_id="c1"),
+            _message(uuid="b", source_id="s2", copy_id="c2"),
+        ]
+
+        result = staged.convert(messages)
+
+        assert result.rejections == (None, None)
+        assert result.table is not None
+        assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["deep", "s2"]
+        normal = arrow_converter.convert(messages)
+        assert normal is not None and normal.num_rows == 2
+        assert result.table.drop_columns([staged.SOURCE_PAYLOAD_COLUMN]).equals(normal)
+
+    def test_payload_beyond_conversion_limits_is_rejected_per_message(self):
+        deep = _nested_message(300, source_id="deep", copy_id="c1")
+        valid = _message(uuid="b", source_id="s2", copy_id="c2")
+        with pytest.raises(Exception):
+            arrow_converter.convert([deep])
+
+        for messages, expected_rejections in (
+            ([deep, valid], (staged.REASON_UNSUPPORTED_PAYLOAD, None)),
+            ([valid, deep], (None, staged.REASON_UNSUPPORTED_PAYLOAD)),
+        ):
+            result = staged.convert(messages)
+
+            assert result.rejections == expected_rejections
+            assert result.table is not None
+            assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["s2"]
+            assert staged.SOURCE_PAYLOAD_COLUMN in result.table.column_names
+
+        all_bad = staged.convert([deep])
+        assert all_bad.table is None
+        assert all_bad.rejections == (staged.REASON_UNSUPPORTED_PAYLOAD,)
 
     def test_empty_input(self):
         result = staged.convert([])
