@@ -84,6 +84,7 @@ import uuid
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from urllib.parse import quote
 
 import httpx
 import pyarrow as pa
@@ -2211,28 +2212,48 @@ class HoglakeSink:
         """Return the resolved destination table UUID, if any."""
         return self._table_uuid
 
-    def prepare_staged_generation(self, batch_schema: pa.Schema) -> str:
-        """Ensure the destination table exists for the published schema and return its UUID."""
-        table = self._ensure_table(_drop_unwritable_schema(batch_schema))
+    def prepare_staged_generation(
+        self,
+        batch_schema: pa.Schema,
+        *,
+        expected_table_uuid: str | None = None,
+    ) -> str:
+        """Ensure or resolve the destination table for the published schema and return its UUID."""
+        if expected_table_uuid is not None:
+            table = self._ensure_pinned_table(expected_table_uuid)
+        else:
+            table = self._ensure_table(_drop_unwritable_schema(batch_schema))
         if self._live_info is None:
             self._adopt_info(table.info(totals=False))
         if not isinstance(self._table_uuid, str) or not self._table_uuid:
             raise HoglakeSinkError("could not resolve hoglake table uuid after ensure")
         return self._table_uuid
 
+    def prepare_pinned_generation(self, expected_table_uuid: str) -> str:
+        """Resolve an existing table pinned to one generation, never creating it."""
+        return self.prepare_staged_generation(pa.schema([]), expected_table_uuid=expected_table_uuid)
+
     def _live_destination_table_uuid(self) -> str | None:
-        """Read the current destination incarnation through a separate handle.
+        """Read the current destination incarnation without totals or touching the writer handle.
 
         Never call ``info`` on the active writer handle here: that refreshes
         pyhoglake's commit snapshot without refreshing Millpond's cached
         partition spec, which can publish files under the wrong layout after
         a same-arity partition ALTER.
         """
+        cfg = self._cfg
         try:
-            table = _namespace_handle(self._catalog, self._cfg.hoglake_namespace).table(self._cfg.hoglake_table)
+            namespace = _namespace_handle(self._catalog, cfg.hoglake_namespace)
+            body = namespace._catalog._client._request(
+                "GET",
+                namespace._path(f"/tables/{quote(cfg.hoglake_table, safe='')}"),
+                params={"totals": "false"},
+            )
         except NotFoundError:
             return None
-        table_uuid = getattr(table, "table_uuid", None)
+        if not isinstance(body, Mapping):
+            return None
+        table_uuid = body.get("table_uuid")
         return table_uuid if isinstance(table_uuid, str) and table_uuid else None
 
     def live_staged_generation(self) -> str | None:

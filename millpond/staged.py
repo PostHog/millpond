@@ -10,6 +10,7 @@ UUIDs or the sink's flush-time ``_inserted_at``.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 import re
@@ -40,6 +41,8 @@ MAX_CANONICAL_CONTAINERS = 100_000
 MAX_CANONICAL_SCALAR_ELEMENTS = 100_000
 MAX_CANONICAL_NUMBER_BYTES = 64 * 1024
 MAX_SCAN_FAILURE_PARSE_BYTES = 64 * 1024
+MAX_STAGED_PROJECTED_FIELDS = 10_000
+MAX_STAGED_PROJECTED_CELLS = 2_000_000
 INSERTED_AT_COLUMN = "inserted_at"
 SOURCE_INSERTED_AT_VERSION_COLUMN = "_source_inserted_at_version"
 SINK_INSERTED_AT_COLUMN = "_inserted_at"
@@ -498,6 +501,20 @@ def _filter_unpreserved_uuids(
     return table.take(pa.array(keep, type=pa.int64())), [payloads[i] for i in keep]
 
 
+def _projected_conversion_exceeds_budget(records: list[dict]) -> bool:
+    """Refuse a sparse batch whose dense Arrow projection would be too large."""
+    if not records:
+        return False
+    max_fields = min(MAX_STAGED_PROJECTED_FIELDS, MAX_STAGED_PROJECTED_CELLS // len(records))
+    fields: set[str] = set()
+    for record in records:
+        for key in record:
+            fields.add(key)
+            if len(fields) > max_fields:
+                return True
+    return False
+
+
 def _convert_accepted_records(
     records: list[dict],
     payloads: list[str],
@@ -506,6 +523,10 @@ def _convert_accepted_records(
     rejections: list[str | None],
     raw_uuid_tokens: list[bytes | None],
 ) -> tuple[pa.Table | None, list[str]]:
+    if _projected_conversion_exceeds_budget(records):
+        for index in accepted_indices:
+            rejections[index] = REASON_UNSUPPORTED_PAYLOAD
+        return None, []
     try:
         table = arrow_converter.convert_records(records, json_text_columns=json_text_columns)
     except Exception:
@@ -524,6 +545,10 @@ def _convert_accepted_records(
             good_indices.append(index)
             good_tokens.append(raw_token)
         if not good_records:
+            return None, []
+        if _projected_conversion_exceeds_budget(good_records):
+            for index in good_indices:
+                rejections[index] = REASON_UNSUPPORTED_PAYLOAD
             return None, []
         try:
             table = arrow_converter.convert_records(good_records, json_text_columns=json_text_columns)
@@ -1227,9 +1252,20 @@ class StagedSink:
             )
         return self._generation
 
-    def _bind_generation(self, schema: pa.Schema) -> str:
+    def _bind_generation(self, schema: pa.Schema, *, expected_generation: str | None = None) -> str:
+        if expected_generation is not None:
+            pinned = getattr(self._sink, "prepare_pinned_generation", None)
+            if callable(pinned):
+                return self._accept_generation(pinned(expected_generation))
         prepare = getattr(self._sink, "prepare_staged_generation", None)
         if prepare is not None:
+            if expected_generation is not None:
+                try:
+                    parameters = inspect.signature(prepare).parameters
+                except (TypeError, ValueError):
+                    parameters = {}
+                if "expected_table_uuid" in parameters:
+                    return self._accept_generation(prepare(schema, expected_table_uuid=expected_generation))
             return self._accept_generation(prepare(schema))
         getter = getattr(self._sink, "staged_generation", None)
         if getter is None:
@@ -1436,7 +1472,11 @@ class StagedSink:
                 raise StagingGenerationHeld(
                     "live destination table is missing; refusing to reconcile an explicit staged commit key"
                 )
-        generation = self._bind_generation(_published_schema(batch.schema))
+        bind_expected = expected_uuid if expected_uuid is not None else (staged_key_generation or live_generation)
+        generation = self._bind_generation(
+            _published_schema(batch.schema),
+            expected_generation=bind_expected,
+        )
         if staged_key_supported and kafka_offsets:
             if staged_key_generation is not None and staged_key_generation != generation:
                 raise StagingGenerationHeld(

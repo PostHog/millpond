@@ -420,6 +420,7 @@ def _mock_stack(columns, partition_spec=None, sort_spec=None):
     catalog.namespace.return_value = ns
     ns.table.return_value = table
     ns.create_table.return_value = table
+    ns._catalog._client._request.side_effect = lambda method, path, **kwargs: {"table_uuid": ns.table().table_uuid}
     _wire_prepared_commit(table, catalog)
     return client, catalog, ns, table
 
@@ -8686,16 +8687,20 @@ class TestStagedPreparedReconciliation:
 
     def test_probe_other_handle(self):
         inner, _client, _catalog, _ns, table = _sink(columns=self._columns())
-        probe = MagicMock(table_uuid=TABLE_UUID)
         probe_ns = MagicMock()
-        probe_ns.table.return_value = probe
+        probe_ns._path.side_effect = lambda suffix="": "/catalogs/test/namespaces/analytics" + suffix
+        probe_ns._catalog._client._request.return_value = {"table_uuid": TABLE_UUID}
         inner._table = table
         table.info.side_effect = AssertionError("active writer handle must not be read")
 
         with patch("millpond.hoglake._namespace_handle", return_value=probe_ns):
             assert inner.live_staged_generation() == TABLE_UUID
 
-        probe_ns.table.assert_called_once_with(_cfg().hoglake_table)
+        probe_ns._catalog._client._request.assert_called_once_with(
+            "GET",
+            "/catalogs/test/namespaces/analytics/tables/events",
+            params={"totals": "false"},
+        )
 
     def test_staged_explicit_commit_key_rejects_wrong_range_stream_or_plan_before_lookup(self):
         inner, _client, _catalog, _ns, _table = _sink(columns=self._columns())
@@ -8771,6 +8776,33 @@ class TestStagedPreparedReconciliation:
                 expected_table_uuid=other_uuid,
                 require_all_rows=True,
             )
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+    def test_staged_pinned_binding_drop_after_receipt_miss_does_not_create_table(self, monkeypatch):
+        inner, _client, catalog, ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)],
+        )
+        original = inner.reconcile_staged_receipt
+
+        def drop_after_probe(commit_key, *, expected_table_uuid=None):
+            result = original(commit_key, expected_table_uuid=expected_table_uuid)
+            assert result is False
+            ns.table.side_effect = NotFoundError("missing", status_code=404)
+            return result
+
+        monkeypatch.setattr(inner, "reconcile_staged_receipt", drop_after_probe)
+        with pytest.raises(hoglake.HoglakeSinkError, match="missing"):
+            sink.write(
+                conversion.table,
+                kafka_offsets=(("events_json", 0, 0, 0),),
+                expected_table_uuid=TABLE_UUID,
+            )
+        ns.create_table.assert_not_called()
         table.prepare_append_tables.assert_not_called()
         catalog.commit_prepared.assert_not_called()
 
