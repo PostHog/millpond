@@ -821,11 +821,17 @@ def _write_with_retry(
     destination: str = "ducklake",
     write_kwargs=None,
     now=time.monotonic,
+    on_attempt_failure=None,
 ):
     """Write to the sink with exponential backoff on transient failures.
 
     Returns the record count the sink actually wrote (0 when it skipped the
     batch whole, e.g. every column was a VARIANT companion collision).
+
+    `on_attempt_failure`, when supplied, observes each failed sink.write
+    attempt before retry classification; recovery uses it to remember an
+    earlier uncertain submission across retries so a later refusal cannot
+    abort it.
 
     `write_kwargs` is the per-call escape hatch for backends that need to
     know WHICH batch this is, not just what is in it (the icebox sink
@@ -864,6 +870,8 @@ def _write_with_retry(
         try:
             return sink.write(consolidated, **write_kwargs)
         except Exception as exc:
+            if on_attempt_failure is not None:
+                on_attempt_failure(exc)
             error_type = _classify_write_error(exc, destination)
             metrics.errors_total.labels(type=error_type).inc()
             if isinstance(exc, sink_mod.FlushHeld):
@@ -1060,7 +1068,12 @@ def _flush(
         recovery.record_deliveries(pending_deliveries)
         ranges = tuple((topic, partition, first, last) for (topic, partition), (first, last) in sorted(offsets.items()))
         planned_copies = tuple(
-            recovery_mod.PublishedCopy(topic, partition, offset, f"{topic}:{partition}:{offset}")
+            recovery_mod.PublishedCopy(
+                topic,
+                partition,
+                offset,
+                recovery_mod.deterministic_copy_id(topic, partition, offset),
+            )
             for topic, partition, offset in pending_deliveries
         )
         commit_key_fn = getattr(sink, "commit_key", None)
@@ -1081,18 +1094,30 @@ def _flush(
     if recovery is not None:
         write_kwargs["expected_table_uuid"] = recovery.scope.generation
         write_kwargs["require_all_rows"] = True
+    uncertain_submission = False
+
+    def note_write_failure(_exc):
+        nonlocal uncertain_submission
+        if uncertain_submission:
+            return
+        pre_submit = getattr(sink, "last_write_was_pre_submit", lambda: True)()
+        definitive = getattr(sink, "last_write_was_definitive_refusal", lambda: False)()
+        if not pre_submit and not definitive:
+            uncertain_submission = True
+
     try:
         records_written = _write_with_retry(
             sink,
             consolidated,
             destination=cfg.destination,
             write_kwargs=write_kwargs,
+            on_attempt_failure=note_write_failure if recovery is not None and attempt is not None else None,
         )
     except Exception as exc:
         if recovery is not None and attempt is not None:
             pre_submit = getattr(sink, "last_write_was_pre_submit", lambda: True)()
             definitive = getattr(sink, "last_write_was_definitive_refusal", lambda: False)()
-            if (
+            if not uncertain_submission and (
                 pre_submit
                 or definitive
                 or isinstance(

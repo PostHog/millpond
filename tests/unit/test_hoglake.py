@@ -3333,6 +3333,8 @@ class TestRefusedCommitsDropThePayload:
         with pytest.raises(httpx.ReadTimeout):
             s.write(_rows(2), kafka_offsets=self.OFFSETS)
         assert s._prepared is not None
+        assert s.last_write_was_pre_submit() is False
+        assert s.last_write_was_definitive_refusal() is False
 
     def test_server_side_5xx_keeps_the_payload(self):
         s, client, catalog, ns, table = _sink()

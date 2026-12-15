@@ -25,6 +25,7 @@ from millpond.recovery import (
     SealedSelection,
     UnsupportedRecoveryTransformError,
     derive_commit_key,
+    deterministic_copy_id,
 )
 
 
@@ -386,17 +387,84 @@ class TestCheckpointRecovery:
         ledger.record_delivery(token, "events", 0, 91, ["other"])
         _mark_committed(ledger, token, "events", 0, 91, "other")
         assert ledger.committed_intervals(scope, "events", 0) == [(90, 91)]
-        ledger.record_sparse(token, "events", 0, range(92, 200), source_confirmed=True)
-        assert ledger.advance_checkpoint(token, "events", 0) == 200
-        # Pruning drops the deliveries and the flush row below the
-        # checkpoint; the committed copy reference remains durable.
+        ledger.record_sparse_range(token, "events", 0, first_offset=92, last_offset=149, source_confirmed=True)
         ledger.record_delivery(token, "events", 0, 200, ["dup-copy"])
         ledger.record_already_handled(token, "events", 0, 200, "dup-copy", reason="committed-copy:events:0:90:dup-copy")
+        # The gap at 150 stops the checkpoint after pruning rows below 150.
+        # Proof 90 is below the checkpoint but still referenced by the
+        # retained outcome at 200, so it must survive; proof 91 is not.
+        assert ledger.advance_checkpoint(token, "events", 0) == 150
+        rows = ledger._conn.execute("SELECT offset_value, copy_id FROM committed_copies").fetchall()
+        assert rows == [(90, "dup-copy")]
+        ledger.record_sparse_range(token, "events", 0, first_offset=150, last_offset=199, source_confirmed=True)
         assert ledger.advance_checkpoint(token, "events", 0) == 201
+        assert ledger._conn.execute("SELECT count(*) FROM committed_copies").fetchone()[0] == 0
+        # Once the outcome is checkpointed and its proof pruned, a replay
+        # cannot be verified and is refused instead of being credited.
         ledger.record_delivery(token, "events", 0, 201, ["other-copy"])
         with pytest.raises(ValueError, match="same stable copy identity"):
             ledger.record_already_handled(
                 token, "events", 0, 201, "other-copy", reason="committed-copy:events:0:90:dup-copy"
+            )
+        ledger.record_delivery(token, "events", 0, 202, ["dup-copy"])
+        with pytest.raises(ValueError, match="same stable copy identity"):
+            ledger.record_already_handled(
+                token, "events", 0, 202, "dup-copy", reason="committed-copy:events:0:90:dup-copy"
+            )
+        ledger.close()
+
+    def test_deterministic_copy_proofs_use_compact_ranges(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        scope = _scope()
+        token = ledger.acquire(scope, "w1")
+        for offset in range(5):
+            ledger.record_delivery(token, "events", 0, offset)
+            _mark_committed(ledger, token, "events", 0, offset)
+        assert ledger._conn.execute("SELECT count(*) FROM committed_copies").fetchone()[0] == 0
+        ranges = ledger._conn.execute("SELECT first_offset, last_offset FROM deterministic_committed_ranges").fetchall()
+        assert ranges == [(0, 4)]
+        ledger.record_delivery(token, "events", 0, 10, [deterministic_copy_id("events", 0, 2)])
+        ledger.record_already_handled(
+            token,
+            "events",
+            0,
+            10,
+            deterministic_copy_id("events", 0, 2),
+            reason="committed-copy:events:0:2:events:0:2",
+        )
+        # The gap at 5 stops the checkpoint before the outcome at 10, so
+        # the deterministic range stays while the retained outcome needs it.
+        assert ledger.advance_checkpoint(token, "events", 0) == 5
+        ranges = ledger._conn.execute("SELECT first_offset, last_offset FROM deterministic_committed_ranges").fetchall()
+        assert ranges == [(0, 4)]
+        ledger.record_sparse_range(token, "events", 0, first_offset=5, last_offset=9, source_confirmed=True)
+        assert ledger.advance_checkpoint(token, "events", 0) == 11
+        assert ledger._conn.execute("SELECT count(*) FROM deterministic_committed_ranges").fetchone()[0] == 0
+        # A deterministic identity for an offset that was committed with a
+        # different copy identity is not credited by the compact range.
+        ledger.record_delivery(token, "events", 0, 11, ["uuid-5"])
+        _mark_committed(ledger, token, "events", 0, 11, "uuid-5")
+        ledger.record_delivery(token, "events", 0, 12, [deterministic_copy_id("events", 0, 11)])
+        with pytest.raises(ValueError, match="same stable copy identity"):
+            ledger.record_already_handled(
+                token,
+                "events",
+                0,
+                12,
+                deterministic_copy_id("events", 0, 11),
+                reason="committed-copy:events:0:11:events:0:11",
+            )
+        assert ledger.advance_checkpoint(token, "events", 0) == 12
+        assert ledger._conn.execute("SELECT count(*) FROM committed_copies").fetchone()[0] == 0
+        ledger.record_delivery(token, "events", 0, 13, [deterministic_copy_id("events", 0, 2)])
+        with pytest.raises(ValueError, match="same stable copy identity"):
+            ledger.record_already_handled(
+                token,
+                "events",
+                0,
+                13,
+                deterministic_copy_id("events", 0, 2),
+                reason="committed-copy:events:0:2:events:0:2",
             )
         ledger.close()
 
@@ -917,16 +985,16 @@ class TestCommitReconciliation:
         ledger = RecoveryLedger(tmp_path / "state.db")
         scope = _scope()
         token = ledger.acquire(scope, "w1")
-        ledger.record_delivery(token, "events", 0, 90, ["dup-copy"])
-        copy = _copy("events", 0, 90, "dup-copy")
+        copy_id = deterministic_copy_id("events", 0, 90)
+        ledger.record_delivery(token, "events", 0, 90, [copy_id])
+        copy = _copy("events", 0, 90, copy_id)
         original = ledger.begin_flush(token, [("events", 0, 90, 90)], planned_copies=[copy], exact=True)
         ledger.mark_committed(token, original, published_copies=[copy])
         ledger.record_sparse(token, "events", 0, range(91, 200), source_confirmed=True)
-        assert ledger.advance_checkpoint(token, "events", 0) == 200
         assert ledger.is_committed(scope, "events", 0, 90)
 
-        ledger.record_delivery(token, "events", 0, 200, ["dup-copy"])
-        ledger.record_already_handled(token, "events", 0, 200, "dup-copy", reason="committed-copy:events:0:90:dup-copy")
+        ledger.record_delivery(token, "events", 0, 200, [copy_id])
+        ledger.record_already_handled(token, "events", 0, 200, copy_id, reason=f"committed-copy:events:0:90:{copy_id}")
         ledger.record_delivery(token, "events", 0, 201, ["new-copy"])
         _mark_committed(ledger, token, "events", 0, 201, "new-copy")
         assert ledger.advance_checkpoint(token, "events", 0) == 202
@@ -1415,6 +1483,56 @@ class TestMainFlushRecoveryPath:
         assert ctrl.checkpoint("events", 0).committed_offset == 11
         ctrl.close()
 
+    def test_flush_keeps_attempt_pending_when_retry_refused_after_uncertain_submission(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope)
+
+        class LostResponse(RuntimeError):
+            pass
+
+        class Refused(RuntimeError):
+            pass
+
+        calls = 0
+
+        def write(batch, **kwargs):
+            nonlocal calls
+            calls += 1
+            sink.pre_submit = False
+            if calls == 1:
+                sink.definitive_refusal = False
+                raise LostResponse("commit response lost")
+            sink.definitive_refusal = True
+            raise Refused("retry refused")
+
+        sink.write = write
+        sink.is_retryable = lambda exc: isinstance(exc, LostResponse)
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        kafka = MagicMock()
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+            pytest.raises(Refused),
+        ):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                pa.table({"a": [1]}),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10)],
+            )
+        assert calls == 2
+        pending = ledger.pending_flushes(scope)
+        assert len(pending) == 1 and pending[0].state == "pending"
+        ctrl.close()
+
     def test_flush_does_not_abort_after_commit_was_submitted(self, tmp_path):
         scope = _scope()
         ledger = RecoveryLedger(tmp_path / "state.db")
@@ -1503,6 +1621,8 @@ class TestMainFlushRecoveryPath:
         assert len(sink.writes) == 1
         assert sink.writes[0][1]["commit_key"] is not None
         assert ctrl.checkpoint("events", 0).committed_offset == 11
+        assert ledger._conn.execute("SELECT count(*) FROM committed_copies").fetchone()[0] == 0
+        assert ledger._conn.execute("SELECT count(*) FROM deterministic_committed_ranges").fetchone()[0] == 0
         committed = kafka.commit.call_args.kwargs["offsets"]
         assert [(tp.topic, tp.partition, tp.offset) for tp in committed] == [("events", 0, 11)]
         ctrl.close()

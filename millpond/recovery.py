@@ -183,6 +183,11 @@ class PublishedCopy:
         return cls(str(topic), int(partition), int(offset), str(copy_id))
 
 
+def deterministic_copy_id(topic: str, partition: int, offset: int) -> str:
+    """The stable copy identity derived from a source position."""
+    return f"{topic}:{partition}:{offset}"
+
+
 @dataclass(frozen=True)
 class FlushAttempt:
     scope: DestinationScope
@@ -408,6 +413,14 @@ class RecoveryLedger:
                     copy_id TEXT NOT NULL,
                     flush_id TEXT NOT NULL,
                     PRIMARY KEY (scope_key, topic, partition_id, offset_value, copy_id)
+                );
+                CREATE TABLE IF NOT EXISTS deterministic_committed_ranges (
+                    scope_key TEXT NOT NULL,
+                    topic TEXT NOT NULL,
+                    partition_id INTEGER NOT NULL,
+                    first_offset INTEGER NOT NULL,
+                    last_offset INTEGER NOT NULL,
+                    PRIMARY KEY (scope_key, topic, partition_id, first_offset, last_offset)
                 );
                 CREATE TABLE IF NOT EXISTS sparse_ranges (
                     scope_key TEXT NOT NULL,
@@ -742,6 +755,45 @@ class RecoveryLedger:
             (scope_key, r.topic, r.partition, first, last, flush_id),
         )
 
+    def _merge_deterministic_range(
+        self,
+        conn: sqlite3.Connection,
+        scope_key: str,
+        topic: str,
+        partition: int,
+        first: int,
+        last: int,
+    ) -> None:
+        rows = conn.execute(
+            """
+            SELECT first_offset, last_offset FROM deterministic_committed_ranges
+            WHERE scope_key = ? AND topic = ? AND partition_id = ?
+              AND first_offset <= ? AND last_offset >= ?
+            """,
+            (scope_key, topic, partition, last + 1, first - 1),
+        ).fetchall()
+        merged_first, merged_last = first, last
+        for old_first, old_last in rows:
+            merged_first = min(merged_first, int(old_first))
+            merged_last = max(merged_last, int(old_last))
+        if rows:
+            conn.execute(
+                """
+                DELETE FROM deterministic_committed_ranges
+                WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                  AND first_offset >= ? AND last_offset <= ?
+                """,
+                (scope_key, topic, partition, merged_first, merged_last),
+            )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO deterministic_committed_ranges
+                (scope_key, topic, partition_id, first_offset, last_offset)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (scope_key, topic, partition, merged_first, merged_last),
+        )
+
     def _published_copy_in_ranges(self, attempt: FlushAttempt, copy: PublishedCopy) -> bool:
         return any(
             r.topic == copy.topic and r.partition == copy.partition and r.first <= copy.offset <= r.last
@@ -926,22 +978,26 @@ class RecoveryLedger:
                 self._merge_committed_interval(
                     conn, token.scope.key, OffsetRange(topic, partition, start, end), attempt.flush_id
                 )
+            deterministic: dict[tuple[str, int], set[int]] = {}
             for copy in published:
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO committed_copies
-                        (scope_key, topic, partition_id, offset_value, copy_id, flush_id)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        token.scope.key,
-                        copy.topic,
-                        copy.partition,
-                        copy.offset,
-                        copy.copy_id,
-                        attempt.flush_id,
-                    ),
-                )
+                if copy.copy_id == deterministic_copy_id(copy.topic, copy.partition, copy.offset):
+                    deterministic.setdefault((copy.topic, copy.partition), set()).add(copy.offset)
+                else:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO committed_copies
+                            (scope_key, topic, partition_id, offset_value, copy_id, flush_id)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            token.scope.key,
+                            copy.topic,
+                            copy.partition,
+                            copy.offset,
+                            copy.copy_id,
+                            attempt.flush_id,
+                        ),
+                    )
                 self._upsert_outcome(
                     conn,
                     token,
@@ -953,6 +1009,16 @@ class RecoveryLedger:
                     flush_id=attempt.flush_id,
                     now=now,
                 )
+            for (topic, partition), offsets in sorted(deterministic.items()):
+                ordered = sorted(offsets)
+                start = end = ordered[0]
+                for offset in ordered[1:]:
+                    if offset == end + 1:
+                        end = offset
+                        continue
+                    self._merge_deterministic_range(conn, token.scope.key, topic, partition, start, end)
+                    start = end = offset
+                self._merge_deterministic_range(conn, token.scope.key, topic, partition, start, end)
 
     def mark_unproven(self, token: OwnershipToken, attempt: FlushAttempt) -> None:
         """Resolve an attempt as unproven without crediting any copy.
@@ -1505,6 +1571,29 @@ class RecoveryLedger:
             out.extend(OffsetRange.from_wire(x) for x in json.loads(ranges_json))
         return out
 
+    @staticmethod
+    def _parse_committed_copy_reason(
+        topic: str,
+        partition: int,
+        reason: str | None,
+    ) -> tuple[int, str] | None:
+        if not reason:
+            return None
+        prefix = f"committed-copy:{topic}:{partition}:"
+        if not reason.startswith(prefix):
+            return None
+        rest = reason[len(prefix) :]
+        offset_text, sep, referenced_copy = rest.partition(":")
+        if not sep or not referenced_copy:
+            return None
+        try:
+            referenced_offset = int(offset_text)
+        except ValueError:
+            return None
+        if referenced_offset < 0:
+            return None
+        return referenced_offset, referenced_copy
+
     def _committed_copy_exists(
         self,
         conn: sqlite3.Connection,
@@ -1514,21 +1603,24 @@ class RecoveryLedger:
         reason: str | None,
         copy_id: str,
     ) -> bool:
-        if not reason:
+        parsed = self._parse_committed_copy_reason(topic, partition, reason)
+        if parsed is None:
             return False
-        prefix = f"committed-copy:{topic}:{partition}:"
-        if not reason.startswith(prefix):
+        referenced_offset, referenced_copy = parsed
+        if referenced_copy != copy_id:
             return False
-        rest = reason[len(prefix) :]
-        offset_text, sep, referenced_copy = rest.partition(":")
-        if not sep or not referenced_copy or referenced_copy != copy_id:
-            return False
-        try:
-            referenced_offset = int(offset_text)
-        except ValueError:
-            return False
-        if referenced_offset < 0:
-            return False
+        if copy_id == deterministic_copy_id(topic, partition, referenced_offset):
+            row = conn.execute(
+                """
+                SELECT 1 FROM deterministic_committed_ranges
+                WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                  AND first_offset <= ? AND last_offset >= ?
+                LIMIT 1
+                """,
+                (scope_key, topic, partition, referenced_offset, referenced_offset),
+            ).fetchone()
+            if row is not None:
+                return True
         row = conn.execute(
             """
             SELECT 1 FROM committed_copies
@@ -1632,10 +1724,12 @@ class RecoveryLedger:
     ) -> None:
         """Drop per-offset rows already covered by the checkpoint.
 
-        Committed intervals stay (merged) and non-expired exclusion rows
-        stay until their replay expiry; everything else below the
-        checkpoint is no longer needed to advance it and would otherwise
-        grow without bound.
+        Committed intervals stay (merged), deterministic copy proofs are
+        recorded as compact ranges, and non-expired exclusion rows stay
+        until their replay expiry. Deterministic and per-copy proofs below
+        the checkpoint are dropped unless a retained outcome still
+        references them, so proofs are bounded by the uncheckpointed
+        window plus outstanding references.
         """
         keep_sql = """
             SELECT offset_value FROM outcomes
@@ -1666,6 +1760,65 @@ class RecoveryLedger:
             """,
             (scope_key, topic, partition, committed_offset),
         )
+        conn.execute(
+            """
+            DELETE FROM committed_copies
+            WHERE scope_key = ? AND topic = ? AND partition_id = ? AND offset_value < ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM outcomes o
+                  WHERE o.scope_key = committed_copies.scope_key
+                    AND o.topic = committed_copies.topic
+                    AND o.partition_id = committed_copies.partition_id
+                    AND o.outcome = 'already_handled'
+                    AND o.reason = 'committed-copy:' || committed_copies.topic || ':'
+                        || committed_copies.partition_id || ':' || committed_copies.offset_value
+                        || ':' || committed_copies.copy_id
+              )
+            """,
+            (scope_key, topic, partition, committed_offset),
+        )
+        referenced_deterministic: set[int] = set()
+        for (reason,) in conn.execute(
+            """
+            SELECT reason FROM outcomes
+            WHERE scope_key = ? AND topic = ? AND partition_id = ?
+              AND outcome = 'already_handled' AND reason IS NOT NULL
+            """,
+            (scope_key, topic, partition),
+        ).fetchall():
+            parsed = self._parse_committed_copy_reason(topic, partition, reason)
+            if parsed is None:
+                continue
+            referenced_offset, referenced_copy = parsed
+            if referenced_copy == deterministic_copy_id(topic, partition, referenced_offset):
+                referenced_deterministic.add(referenced_offset)
+        if referenced_deterministic:
+            ranges = conn.execute(
+                """
+                SELECT first_offset, last_offset FROM deterministic_committed_ranges
+                WHERE scope_key = ? AND topic = ? AND partition_id = ? AND last_offset < ?
+                """,
+                (scope_key, topic, partition, committed_offset),
+            ).fetchall()
+            for first, last in ranges:
+                if any(int(first) <= offset <= int(last) for offset in referenced_deterministic):
+                    continue
+                conn.execute(
+                    """
+                    DELETE FROM deterministic_committed_ranges
+                    WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                      AND first_offset = ? AND last_offset = ?
+                    """,
+                    (scope_key, topic, partition, int(first), int(last)),
+                )
+        else:
+            conn.execute(
+                """
+                DELETE FROM deterministic_committed_ranges
+                WHERE scope_key = ? AND topic = ? AND partition_id = ? AND last_offset < ?
+                """,
+                (scope_key, topic, partition, committed_offset),
+            )
         rows = conn.execute(
             "SELECT flush_id, ranges_json FROM flushes WHERE scope_key = ? AND state != 'pending'",
             (scope_key,),
