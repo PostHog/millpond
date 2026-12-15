@@ -4992,7 +4992,7 @@ class TestStagedRecoveryLive:
             inner.close()
 
     def test_staged_recovery_restart_reconciles_pending_commit_with_real_copy_ids(self, hog_stack, client, tmp_path):
-        from millpond.recovery import PublishedCopy, RecoveryController
+        from millpond.recovery import RecoveryController
 
         cfg = _fresh(sort_by=None)
         topic = cfg.topic
@@ -5063,7 +5063,7 @@ class TestStagedRecoveryLive:
             restarted_inner.close()
 
     def test_staged_recovery_restart_does_not_credit_recreated_destination(self, hog_stack, client, tmp_path):
-        from millpond.recovery import PublishedCopy, RecoveryController
+        from millpond.recovery import RecoveryController
 
         cfg = _fresh(sort_by=None)
         topic = cfg.topic
@@ -5345,7 +5345,7 @@ class TestStagedRecoveryLive:
     ):
         from confluent_kafka import TopicPartition
 
-        from millpond.recovery import PublishedCopy, RecoveryController
+        from millpond.recovery import RecoveryController
 
         cfg = _fresh(sort_by=None)
         topic = cfg.topic

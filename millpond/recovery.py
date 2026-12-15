@@ -535,9 +535,7 @@ def _normalize_staged_plan(
             out.append(item)
         else:
             out.append(StagedPlanCopy.from_wire(item))
-    return tuple(
-        sorted(out, key=lambda c: (c.topic, c.partition, c.offset, c.team_id, c.source_id, c.copy_id))
-    )
+    return tuple(sorted(out, key=lambda c: (c.topic, c.partition, c.offset, c.team_id, c.source_id, c.copy_id)))
 
 
 def _normalize_already_handled_copies(
@@ -1282,9 +1280,7 @@ class RecoveryLedger:
             )
             stored_staged_plan = _normalize_staged_plan(json.loads(row[5] or "[]"))
             _validate_staged_plan_projection(stored_staged_plan, stored_plan)
-            _validate_already_handled_plan(
-                stored_handled, stored_plan, stored_ranges, staged_plan=stored_staged_plan
-            )
+            _validate_already_handled_plan(stored_handled, stored_plan, stored_ranges, staged_plan=stored_staged_plan)
             if state == "aborted":
                 raise ValueError(f"flush attempt {attempt.flush_id} was aborted")
             if state == "unproven":
