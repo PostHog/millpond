@@ -128,6 +128,40 @@ class TestLoad:
         with pytest.raises(RuntimeError, match="receipt-owned column"):
             load()
 
+    @pytest.mark.parametrize(
+        "typed",
+        [
+            "copy_id:uuid",
+            "source_id:uuid",
+            "team_id:varchar",
+            "COPY_ID:uuid",
+            "Source_ID:bigint",
+        ],
+    )
+    def test_staged_rejects_incompatible_identity_type_pins(self, monkeypatch, typed):
+        self._enable_hoglake(monkeypatch)
+        monkeypatch.setenv("REPLICA_COUNT", "1")
+        monkeypatch.setenv("POD_NAME", "millpond-events-0")
+        monkeypatch.setenv("MILLPOND_CLOCK_RECEIPTS_DSN", "postgresql://readonly/db")
+        monkeypatch.setenv("MILLPOND_RECOVERY_STATE_PATH", "/var/lib/millpond/recovery.db")
+        monkeypatch.setenv("MILLPOND_TYPED_COLUMNS", typed)
+        with pytest.raises(RuntimeError, match="staged identity column"):
+            load()
+
+    def test_staged_allows_compatible_identity_type_pins(self, monkeypatch):
+        self._enable_hoglake(monkeypatch)
+        monkeypatch.setenv("REPLICA_COUNT", "1")
+        monkeypatch.setenv("POD_NAME", "millpond-events-0")
+        monkeypatch.setenv("MILLPOND_CLOCK_RECEIPTS_DSN", "postgresql://readonly/db")
+        monkeypatch.setenv("MILLPOND_RECOVERY_STATE_PATH", "/var/lib/millpond/recovery.db")
+        monkeypatch.setenv("MILLPOND_TYPED_COLUMNS", "team_id:bigint,source_id:varchar,copy_id:varchar")
+        cfg = load()
+        assert cfg.typed_columns == (
+            ("team_id", "bigint"),
+            ("source_id", "varchar"),
+            ("copy_id", "varchar"),
+        )
+
     def test_http_port_default(self):
         # The health/metrics port lives on Config with every other knob —
         # server.start() no longer reads the environment behind config's back.
