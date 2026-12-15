@@ -207,8 +207,12 @@ _last_committed_offset = Gauge(
 # committed and consumption is paused until the sink accepts it. `reason`
 # is the sink's closed `hold_reason` (`hoglake_schema_change_refused` for a
 # new column the catalog credential may not add, `staging_evidence` while a
-# staged flush waits for receipt evidence). Lag keeps being sampled during a
-# hold, so the two read together: held, and how far behind.
+# staged flush waits for receipt evidence, `staging_conversion` for rejected
+# staged messages, `staging_generation` for a changed destination incarnation,
+# `hoglake_required_columns` when required columns cannot be preserved, and
+# `hoglake_staged_rows_skipped` when staged rows would be skipped). Lag keeps
+# being sampled during a hold, so the two read together: held, and how far
+# behind.
 _flush_held = Gauge(
     "millpond_flush_held",
     "1 while the pending flush is held (offsets uncommitted, consumption paused) until the sink accepts it",

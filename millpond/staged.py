@@ -5,6 +5,12 @@ Staged rows preserve the source record's immutable opaque ``source_id`` and
 ``inserted_at``, including an explicit null. Receipts are keyed by
 ``(team_id, target_generation, source_id, copy_id)``; matching never uses event
 UUIDs or the sink's flush-time ``_inserted_at``.
+
+Payloads above the canonical scan budgets (object members, containers, scalar
+array elements, numeric token length) or the projected Arrow batch budget are
+rejected as ``unsupported_payload``. Any staged rejection holds the whole flush
+under ``staging_conversion`` until the offending payload is removed or the
+budget is changed.
 """
 
 from __future__ import annotations
@@ -230,6 +236,10 @@ def _normalize_inserted_at(value: object) -> tuple[bool, datetime | None]:
         return False, None
 
 
+_JSON_WS = re.compile(rb"[ \t\r\n]*")
+_JSON_VALUE_DELIMITER = re.compile(rb"[ \t\r\n,}\]]")
+
+
 def _canonical_json_number(token: bytes) -> bytes:
     if len(token) > MAX_CANONICAL_NUMBER_BYTES:
         raise _CanonicalPayloadLimitError("JSON number token limit exceeded")
@@ -265,9 +275,7 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
         container_count += 1
 
     def skip_ws(index: int) -> int:
-        while index < len(raw) and raw[index] in b" \t\r\n":
-            index += 1
-        return index
+        return _JSON_WS.match(raw, index).end()
 
     def scan_into(index: int, target, *, top_level: bool = False) -> int:
         nonlocal scalar_array_elements
@@ -320,11 +328,10 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
         if raw.startswith(b"null", index):
             target.update(b"n")
             return index + 4
-        end = index
-        while end < len(raw) and raw[end] not in b" \t\r\n,]}":
-            end += 1
-            if end - index > MAX_CANONICAL_NUMBER_BYTES:
-                raise _CanonicalPayloadLimitError("JSON number token limit exceeded")
+        delimiter = _JSON_VALUE_DELIMITER.search(raw, index)
+        end = delimiter.start() if delimiter is not None else len(raw)
+        if end - index > MAX_CANONICAL_NUMBER_BYTES:
+            raise _CanonicalPayloadLimitError("JSON number token limit exceeded")
         token = raw[index:end]
         if not token:
             raise ValueError("missing JSON value")
