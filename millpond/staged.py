@@ -10,9 +10,10 @@ UUIDs or the sink's flush-time ``_inserted_at``.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -26,6 +27,7 @@ COPY_ID_COLUMN = "copy_id"
 TEAM_ID_COLUMN = "team_id"
 EVENT_UUID_COLUMN = "uuid"
 SOURCE_PAYLOAD_COLUMN = "_source_payload_digest"
+REJECTIONS_METADATA_KEY = b"millpond.staged_rejections"
 INSERTED_AT_COLUMN = "inserted_at"
 SOURCE_INSERTED_AT_VERSION_COLUMN = "_source_inserted_at_version"
 SINK_INSERTED_AT_COLUMN = "_inserted_at"
@@ -190,12 +192,27 @@ def _normalize_inserted_at(value: object) -> tuple[bool, datetime | None]:
         return False, None
 
 
+def _iter_list_children(items: list) -> Iterator[tuple[str, object]]:
+    for child in items:
+        yield "value", child
+
+
+def _iter_dict_children(items: dict, keys: list[str]) -> Iterator[tuple[str, object]]:
+    for key in keys:
+        yield "key", key
+        yield "value", items[key]
+
+
 def _canonical_source_payload(value: object) -> str:
     """Incremental type-tagged digest used to compare copies before lossy conversion."""
     digest = hashlib.sha256()
-    stack: list[tuple[str, object]] = [("value", value)]
+    stack: list[Iterator[tuple[str, object]]] = [iter([("value", value)])]
     while stack:
-        kind, item = stack.pop()
+        try:
+            kind, item = next(stack[-1])
+        except StopIteration:
+            stack.pop()
+            continue
         if kind == "key":
             if not isinstance(item, str):
                 raise TypeError("source payload object keys must be strings")
@@ -216,15 +233,13 @@ def _canonical_source_payload(value: object) -> str:
             digest.update(b"s" + len(encoded).to_bytes(8, "big") + encoded)
         elif isinstance(item, list):
             digest.update(b"l" + len(item).to_bytes(8, "big"))
-            stack.extend(("value", child) for child in reversed(item))
+            stack.append(_iter_list_children(item))
         elif isinstance(item, dict):
             if not all(isinstance(key, str) for key in item):
                 raise TypeError("source payload object keys must be strings")
-            items = sorted(item.items(), key=lambda pair: pair[0])
-            digest.update(b"d" + len(items).to_bytes(8, "big"))
-            for key, child in reversed(items):
-                stack.append(("value", child))
-                stack.append(("key", key))
+            keys = sorted(item)
+            digest.update(b"d" + len(keys).to_bytes(8, "big"))
+            stack.append(_iter_dict_children(item, keys))
         else:
             raise TypeError(f"unsupported source payload value type: {type(item).__name__}")
     return digest.hexdigest()
@@ -318,6 +333,11 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
             pa.field(SOURCE_PAYLOAD_COLUMN, pa.string(), nullable=False),
             pa.array(payloads, type=pa.string()),
         )
+        counts = Counter(reason for reason in rejections if reason is not None)
+        if counts:
+            metadata = dict(table.schema.metadata or {})
+            metadata[REJECTIONS_METADATA_KEY] = json.dumps(dict(sorted(counts.items())), separators=(",", ":")).encode()
+            table = table.replace_schema_metadata(metadata)
     return StagedConversion(table=table, rejections=tuple(rejections))
 
 
@@ -461,10 +481,13 @@ def join_receipts(
     for indices in groups.values():
         if len(indices) < 2:
             continue
-        source_payloads_match = payloads is None or len({payloads[i] for i in indices}) == 1
-        rows = table.take(indices)
-        first = rows.slice(0, 1)
-        if source_payloads_match and all(rows.slice(i, 1).equals(first) for i in range(1, len(indices))):
+        if payloads is not None and all(isinstance(payloads[i], str) and payloads[i] for i in indices):
+            identical = len({payloads[i] for i in indices}) == 1
+        else:
+            rows = table.take(indices)
+            first = rows.slice(0, 1)
+            identical = all(rows.slice(i, 1).equals(first) for i in range(1, len(indices)))
+        if identical:
             for index in indices[1:]:
                 ready_clock.pop(index)
                 ready_keys.pop(index)
@@ -503,6 +526,30 @@ class StagingEvidenceHeld(FlushHeld):
     errors_total_type = "staging_evidence"
 
 
+class StagingConversionHeld(FlushHeld):
+    """A staged conversion with rejected messages must be held before publication."""
+
+    hold_reason = "staging_conversion"
+    errors_total_type = "staging_conversion"
+
+
+def _rejection_summary_from_table(table: pa.Table) -> str | None:
+    metadata = table.schema.metadata or {}
+    raw = metadata.get(REJECTIONS_METADATA_KEY)
+    if raw is None:
+        return None
+    try:
+        counts = json.loads(raw)
+    except Exception:
+        return raw.decode("utf-8", errors="replace")
+    if isinstance(counts, dict) and all(
+        isinstance(reason, str) and isinstance(count, int) and not isinstance(count, bool)
+        for reason, count in counts.items()
+    ):
+        return ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
+    return raw.decode("utf-8", errors="replace")
+
+
 class StagedSink:
     """Sink wrapper that joins staged rows to receipts before publication.
 
@@ -537,7 +584,29 @@ class StagedSink:
         self._target_generation = target_generation
         self._receipt_lookup = receipt_lookup
 
-    def write(self, batch: pa.Table, **write_kwargs) -> int:
+    def write(self, batch: pa.Table | StagedConversion, **write_kwargs) -> int:
+        if isinstance(batch, StagedConversion):
+            counts = batch.rejection_counts()
+            if counts:
+                summary = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
+                raise StagingConversionHeld(
+                    f"holding flush of {len(batch.rejections)} message(s): {sum(counts.values())} rejected ({summary})"
+                )
+            batch = batch.table
+            if batch is None:
+                return 0
+        elif isinstance(batch, pa.Table):
+            summary = _rejection_summary_from_table(batch)
+            if summary is not None:
+                raise StagingConversionHeld(
+                    f"holding flush of {batch.num_rows} converted row(s): "
+                    f"staged conversion rejected messages ({summary})"
+                )
+        else:
+            raise TypeError("StagedSink.write requires a staged Arrow table or StagedConversion")
+        _validate_table(batch)
+        if batch.num_rows == 0:
+            return 0
         if self._require_columns_when_present is None:
             required = dict(self._required_columns)
             if EVENT_UUID_COLUMN in batch.column_names:

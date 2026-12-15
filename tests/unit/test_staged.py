@@ -292,10 +292,26 @@ class TestStagedConversion:
 
         assert result.rejections == (None, None)
         assert result.table is not None
+        assert staged.REJECTIONS_METADATA_KEY not in (result.table.schema.metadata or {})
         assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["deep", "s2"]
         normal = arrow_converter.convert(messages)
         assert normal is not None and normal.num_rows == 2
         assert result.table.drop_columns([staged.SOURCE_PAYLOAD_COLUMN]).equals(normal)
+
+    def test_wide_array_digest_memory_stays_bounded(self):
+        import tracemalloc
+
+        def peak(n):
+            value = list(range(n))
+            tracemalloc.start()
+            try:
+                staged._canonical_source_payload(value)
+                _, peak_bytes = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            return peak_bytes
+
+        assert peak(100_000) < 100_000
 
     def test_payload_beyond_conversion_limits_is_rejected_per_message(self):
         deep = _nested_message(300, source_id="deep", copy_id="c1")
@@ -313,6 +329,8 @@ class TestStagedConversion:
             assert result.table is not None
             assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["s2"]
             assert staged.SOURCE_PAYLOAD_COLUMN in result.table.column_names
+            metadata = result.table.schema.metadata or {}
+            assert metadata[staged.REJECTIONS_METADATA_KEY] == b'{"unsupported_payload":1}'
 
         all_bad = staged.convert([deep])
         assert all_bad.table is None
@@ -818,6 +836,82 @@ class TestStagedSink:
             sink.write(conversion.table)
 
         assert "conflicting_duplicates=2" in str(held.value)
+        assert inner.writes == []
+
+    def test_reordered_nested_object_keys_collapse_as_identical_copy(self):
+        conversion = staged.convert(
+            [
+                _message(source_id="s1", copy_id="c1", properties={"a": 1, "b": 2}),
+                _message(source_id="s1", copy_id="c1", properties={"b": 2, "a": 1}),
+            ]
+        )
+        assert conversion.table is not None
+        properties = conversion.table.column("properties").to_pylist()
+        assert properties[0] != properties[1]
+
+        result = join_receipts(
+            conversion.table,
+            [_receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)],
+            target_generation="events-v1",
+        )
+
+        assert result.blocked is None
+        assert result.ready is not None
+        assert result.ready.num_rows == 1
+        assert result.ready.column("properties").to_pylist() == [properties[0]]
+
+    def test_distinct_nested_json_strings_remain_conflicting(self):
+        conversion = staged.convert(
+            [
+                _message(source_id="s1", copy_id="c1", properties='{"a":1,"b":2}'),
+                _message(source_id="s1", copy_id="c1", properties='{"b":2,"a":1}'),
+            ]
+        )
+        assert conversion.table is not None
+
+        result = join_receipts(
+            conversion.table,
+            [_receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)],
+            target_generation="events-v1",
+        )
+
+        assert result.ready is None
+        assert result.blocked is not None
+        assert result.reasons == (staged.REASON_CONFLICTING_DUPLICATES,) * 2
+
+        mixed = staged.convert(
+            [
+                _message(source_id="s1", copy_id="c1", properties={"a": 1}),
+                _message(source_id="s1", copy_id="c1", properties='{"a":1}'),
+            ]
+        )
+        assert mixed.table is not None
+        mixed_result = join_receipts(
+            mixed.table,
+            [_receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)],
+            target_generation="events-v1",
+        )
+        assert mixed_result.ready is None
+        assert mixed_result.reasons == (staged.REASON_CONFLICTING_DUPLICATES,) * 2
+
+    def test_staged_sink_holds_mixed_conversion_before_inner_sink(self):
+        inner = _FakeSink()
+        receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)
+        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: [receipt])
+        conversion = staged.convert(
+            [
+                _message(source_id="s1", copy_id="c1"),
+                _nested_message(300, source_id="deep", copy_id="c2"),
+            ]
+        )
+        assert conversion.table is not None
+        assert staged.REJECTIONS_METADATA_KEY in conversion.table.schema.metadata
+
+        for candidate in (conversion.table, conversion):
+            with pytest.raises(staged.StagingConversionHeld) as held:
+                sink.write(candidate, kafka_offsets=(("events", 0, 0, 1),), trigger="size")
+            assert held.value.hold_reason == "staging_conversion"
+            assert "unsupported_payload=1" in str(held.value)
         assert inner.writes == []
 
     def test_copies_colliding_after_conversion_hold_across_batches(self):

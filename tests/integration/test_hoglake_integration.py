@@ -2800,6 +2800,46 @@ class TestStagedSink:
         assert rows["null-clock"]["inserted_at"] is None
         assert [row["_source_inserted_at_version"] for row in rows.values()] == [1, 1, 1]
 
+    def test_mixed_conversion_rejections_hold_before_publication_and_offset_commit(self, hog_stack, client):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        record = {
+            "uuid": "event-1",
+            "event": "pageview",
+            "team_id": 7,
+            "source_id": "s1",
+            "copy_id": "c1",
+        }
+        valid = orjson.dumps(record)
+        base = orjson.dumps({**record, "source_id": "deep", "copy_id": "c2"})
+        deep = base[:-1] + b',"x":' + b"[" * 300 + b"0" + b"]" * 300 + b"}"
+        conversion = staged.convert([valid, deep])
+        assert conversion.table is not None
+        assert staged.REJECTIONS_METADATA_KEY in conversion.table.schema.metadata
+        assert conversion.rejections == (None, staged.REASON_UNSUPPORTED_PAYLOAD)
+
+        receipt = staged.Receipt(7, "events-v1", "s1", "c1", datetime(2026, 3, 1, tzinfo=UTC), 1)
+        sink = staged.StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: [receipt])
+        kafka = MagicMock()
+        try:
+            with pytest.raises(staged.StagingConversionHeld) as held:
+                _flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    conversion.table,
+                    100,
+                    1,
+                    {("events_json", 0): (0, 1)},
+                    1.0,
+                )
+            assert held.value.hold_reason == "staging_conversion"
+            assert "unsupported_payload=1" in str(held.value)
+            kafka.commit.assert_not_called()
+            assert _snapshots(client, cfg) == []
+        finally:
+            inner.close()
+
     def test_required_evidence_columns_are_not_dropped_on_ddl_fallback(self, hog_stack, client, monkeypatch):
         cfg = _fresh()
         inner = HoglakeSink(cfg)
