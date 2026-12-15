@@ -948,15 +948,23 @@ class TestStagedMainWiring:
 
         monkeypatch.setattr(main_module.staged, "MAX_STAGED_DECODED_BYTES", 400)
 
+        def frame(value: bytes) -> bytes:
+            sink = pa.BufferOutputStream()
+            with pa.CompressedOutputStream(sink, "lz4") as out:
+                out.write(value)
+            return sink.getvalue().to_pybytes()
+
         def message(offset):
             return _StagedMessage(
                 "events_json",
                 0,
                 offset,
-                (
-                    f'{{"uuid":"u{offset}","event":"e-{"x" * 120}","team_id":7,'
-                    f'"source_id":"s{offset}","copy_id":"c{offset}"}}'
-                ).encode(),
+                frame(
+                    (
+                        f'{{"uuid":"u{offset}","event":"e-{"x" * 120}","team_id":7,'
+                        f'"source_id":"s{offset}","copy_id":"c{offset}"}}'
+                    ).encode()
+                ),
             )
 
         poll = [message(offset) for offset in range(6)]
@@ -1047,8 +1055,7 @@ class TestStagedMainWiring:
                 0,
                 offset,
                 (
-                    f'{{"uuid":"u{offset}","event":"e","team_id":7,'
-                    f'"source_id":"s{offset}","copy_id":"c{offset}"}}'
+                    f'{{"uuid":"u{offset}","event":"e","team_id":7,"source_id":"s{offset}","copy_id":"c{offset}"}}'
                 ).encode(),
             )
             for offset in range(6)
@@ -1107,8 +1114,7 @@ class TestStagedMainWiring:
                 0,
                 offset,
                 (
-                    f'{{"uuid":"u{offset}","event":"e","team_id":7,'
-                    f'"source_id":"s{offset}","copy_id":"c{offset}"}}'
+                    f'{{"uuid":"u{offset}","event":"e","team_id":7,"source_id":"s{offset}","copy_id":"c{offset}"}}'
                 ).encode(),
             )
             for offset in range(4)
@@ -1145,10 +1151,7 @@ class TestStagedMainWiring:
 
         assert [batch.num_rows for batch, _ in inner.writes] == [2, 2, 1]
         assert inner.writes[-1][0].column("event").to_pylist() == ["serviced"]
-        committed = [
-            [(tp.partition, tp.offset) for tp in offsets]
-            for offsets, _asynchronous in kafka.commits
-        ]
+        committed = [[(tp.partition, tp.offset) for tp in offsets] for offsets, _asynchronous in kafka.commits]
         assert committed == [[(0, 2)], [(0, 4)], [(0, 5)]]
         assert kafka.service_calls >= 1
 
@@ -1355,11 +1358,17 @@ class TestStagedMainWiring:
         from datetime import UTC, datetime
 
         monkeypatch.setattr(main_module.staged, "MAX_STAGED_CONVERSION_MEMORY_BYTES", 350_000)
+
         def message(source_id, suffix):
             return (
-                f'{{"uuid":"u{source_id}","event":"e","team_id":7,"source_id":"{source_id}",'
-                f'"copy_id":"c{source_id}","properties":{{"blob":"'
-            ).encode() + b"a" * 100_000 + suffix + b'"}}'
+                (
+                    f'{{"uuid":"u{source_id}","event":"e","team_id":7,"source_id":"{source_id}",'
+                    f'"copy_id":"c{source_id}","properties":{{"blob":"'
+                ).encode()
+                + b"a" * 100_000
+                + suffix
+                + b'"}}'
+            )
 
         literal = message("s1", "é".encode())
         escaped = message("s2", b"\\u00e9")
@@ -1420,8 +1429,7 @@ class TestStagedMainWiring:
                 0,
                 offset,
                 (
-                    f'{{"uuid":"u{offset}","event":"e","team_id":7,'
-                    f'"source_id":"s{offset}","copy_id":"c{offset}"}}'
+                    f'{{"uuid":"u{offset}","event":"e","team_id":7,"source_id":"s{offset}","copy_id":"c{offset}"}}'
                 ).encode(),
             )
             for offset in range(6)
