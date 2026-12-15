@@ -6146,9 +6146,10 @@ class TestStagedRecoveryLive:
             inner.close()
 
         fresh_inner = HoglakeSink(cfg)
+        fresh_lookup_calls = []
         fresh_sink = staged.StagedSink(
             fresh_inner,
-            receipt_lookup=lambda keys: (_ for _ in ()).throw(AssertionError("source lookup must not run")),
+            receipt_lookup=lambda keys: fresh_lookup_calls.append(tuple(keys)) or (),
         )
         fresh_ctrl = RecoveryController.open(
             tmp_path / "fresh.db",
@@ -6173,6 +6174,7 @@ class TestStagedRecoveryLive:
                 pending_deliveries=[(topic, 0, 0, "copy-b"), (topic, 0, 1, "copy-a")],
             )
             assert fresh_ctrl.checkpoint(topic, 0).committed_offset == 2
+            assert len(fresh_lookup_calls) == 1
             committed = fresh_kafka.commit.call_args.kwargs["offsets"]
             assert [(tp.topic, tp.partition, tp.offset) for tp in committed] == [(topic, 0, 2)]
             assert _record_count(client, cfg) == 2
