@@ -1151,7 +1151,29 @@ def _flush(
         problem = exactness(consolidated)
         if problem is not None:
             raise recovery_mod.UnsupportedRecoveryTransformError(problem)
-        recovery.record_deliveries(pending_deliveries)
+        deliveries_to_record = pending_deliveries
+        if pending_deliveries:
+            checkpoints: dict[tuple[str, int], tuple[int, int] | None] = {}
+            filtered_deliveries = []
+            for item in pending_deliveries:
+                topic, partition, offset = str(item[0]), int(item[1]), int(item[2])
+                key = (topic, partition)
+                if key not in checkpoints:
+                    checkpoint = recovery.checkpoint(topic, partition)
+                    if (
+                        checkpoint is not None
+                        and checkpoint.start_offset is not None
+                        and checkpoint.committed_offset > checkpoint.start_offset
+                    ):
+                        checkpoints[key] = (checkpoint.start_offset, checkpoint.committed_offset)
+                    else:
+                        checkpoints[key] = None
+                bounds = checkpoints[key]
+                if bounds is not None and bounds[0] <= offset < bounds[1]:
+                    continue
+                filtered_deliveries.append(item)
+            deliveries_to_record = filtered_deliveries
+        recovery.record_deliveries(deliveries_to_record)
         ranges = tuple((topic, partition, first, last) for (topic, partition), (first, last) in sorted(offsets.items()))
         # The exact payload copy set bound into the commit key before
         # submission.  Reconciliation credits only this frozen set.
@@ -1321,7 +1343,14 @@ def _flush(
             raise recovery_mod.UnsupportedRecoveryTransformError(
                 f"sink published {records_written} of {pending_records} rows; refusing to credit unproven copies"
             )
-        recovery.commit_flush(attempt, published_copies=published)
+        try:
+            recovery.commit_flush(attempt, published_copies=published)
+        except Exception as exc:
+            # The sink may already have cleared its prepared request after a
+            # successful append. Keep shutdown from reopening this attempt and
+            # sending a fresh append without a receipt check.
+            _mark_permanent_write_failure(exc)
+            raise
         recovery.advance_checkpoints(sorted(offsets))
         tp_offsets = []
         for topic, partition in sorted(offsets):

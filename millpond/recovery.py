@@ -1210,6 +1210,15 @@ class RecoveryLedger:
                 published = _normalize_published_copies(published_copies)
             published_ids = {(c.topic, c.partition, c.offset, c.copy_id) for c in published}
             plan_ids = {(c.topic, c.partition, c.offset, c.copy_id) for c in stored_plan}
+            range_deliveries = [
+                (topic, partition, offset, tuple(json.loads(copies_json)))
+                for topic, partition, offset, copies_json in self._deliveries_in_ranges(
+                    conn, token.scope.key, stored_ranges
+                )
+            ]
+            delivered_by_position: dict[tuple[str, int, int], set[str]] = {}
+            for topic, partition, offset, copies in range_deliveries:
+                delivered_by_position.setdefault((topic, partition, offset), set()).update(copies)
             for copy in published:
                 if (copy.topic, copy.partition, copy.offset, copy.copy_id) not in plan_ids:
                     raise UnsupportedRecoveryTransformError(
@@ -1220,25 +1229,16 @@ class RecoveryLedger:
                     r.first <= copy.offset <= r.last for r in ranges_by_partition.get((copy.topic, copy.partition), ())
                 ):
                     raise ValueError(f"published copy {copy!r} is outside flush attempt {attempt.flush_id} ranges")
-                delivery = conn.execute(
-                    """
-                    SELECT copies_json FROM deliveries
-                    WHERE scope_key = ? AND topic = ? AND partition_id = ?
-                      AND offset_value = ? AND kind = 'record'
-                    """,
-                    (token.scope.key, copy.topic, copy.partition, copy.offset),
-                ).fetchone()
-                if delivery is None or copy.copy_id not in json.loads(delivery[0]):
+                delivered = delivered_by_position.get((copy.topic, copy.partition, copy.offset))
+                if delivered is None or copy.copy_id not in delivered:
                     raise ValueError(f"published copy {copy!r} is not an expected copy of a delivered record")
             if published != stored_plan:
                 raise UnsupportedRecoveryTransformError(
                     f"published copies for flush {attempt.flush_id} do not match the exact submitted copy set "
                     "bound into its commit key; refusing to credit a subset"
                 )
-            for topic, partition, offset, copies_json in self._deliveries_in_ranges(
-                conn, token.scope.key, stored_ranges
-            ):
-                for copy_id in json.loads(copies_json):
+            for topic, partition, offset, copies in range_deliveries:
+                for copy_id in copies:
                     if (topic, partition, offset, copy_id) in published_ids:
                         continue
                     if self._has_non_commit_outcome(conn, token.scope.key, topic, partition, offset, copy_id, now):
