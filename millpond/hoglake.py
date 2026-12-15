@@ -2507,12 +2507,13 @@ class HoglakeSink:
     ) -> bool:
         """Confirm a staged receipt only when its stored snapshot evidence matches.
 
-        Receipt and snapshot reads are tried first. When the credential is
-        refused those routes (an append-only table token), verify instead
-        that the live table registers a file under the upload directory
-        derived from this commit key and evidence digest. The live table UUID
-        is rechecked after the final evidence read so a table recreated
-        during that read cannot advance offsets.
+        Receipt and snapshot reads prove the stored evidence. When the
+        credential is refused those routes (an append-only table token), return
+        False without reading table files: a first publication may proceed, but
+        recovery of an existing staged publication requires a credential that
+        can read commit receipts and snapshots. The live table UUID is
+        rechecked after the final evidence read so a table recreated during
+        that read cannot advance offsets.
         """
         current = staged_evidence_digest if staged_evidence_digest is not None else _staged_evidence_digest(batch)
         evidence_mismatch = (
@@ -2540,11 +2541,9 @@ class HoglakeSink:
             return False
         status = self._prepared_receipt_status(commit_key)
         if status == "forbidden":
-            upload_key = _staged_upload_key(commit_key, current)
-            if upload_key is None:
-                return False
-            if self._table_has_upload_key(upload_key, expected_table_uuid=live_uuid):
-                return True
+            # A first publication may proceed without receipt reads. If a
+            # receipt already exists, the reused-key refusal requires a
+            # credential that can read commit receipts to verify its evidence.
             return False
         if status == "absent":
             return False
@@ -2574,20 +2573,16 @@ class HoglakeSink:
             )
             self.reset_caches()
             return False
-        stored = self._published_evidence_digest(commit_key)
-        if stored is not None and stored != current:
+        evidence_status, stored, _manifest = self._published_evidence_details(commit_key)
+        if evidence_status == "forbidden":
+            raise HoglakeSinkError(
+                "staged recovery requires commit-receipt and snapshot evidence read permission: the destination "
+                "credential was refused the receipt or snapshot route. Append-only table tokens do not grant "
+                "those reads; use a credential permitted to read commit receipts for staged recovery.",
+                staged_evidence_changed=True,
+            )
+        if evidence_status != "ok" or stored is None or stored != current:
             raise HoglakeSinkError(evidence_mismatch, staged_evidence_changed=True)
-        if stored is None:
-            evidence_status, stored = self._published_evidence_status(commit_key)
-            if evidence_status == "forbidden":
-                upload_key = _staged_upload_key(commit_key, current)
-                if upload_key is None:
-                    return False
-                if self._table_has_upload_key(upload_key, expected_table_uuid=live_uuid):
-                    return True
-                raise HoglakeSinkError(evidence_mismatch, staged_evidence_changed=True)
-            if evidence_status != "ok" or stored is None or stored != current:
-                raise HoglakeSinkError(evidence_mismatch, staged_evidence_changed=True)
         after_uuid = self._live_destination_table_uuid()
         if after_uuid is None:
             raise HoglakeSinkError(
@@ -2704,8 +2699,9 @@ class HoglakeSink:
         A valid complete receipt confirms an earlier publication. A 404 is
         confirmed absence and allows the caller's evidence gate to decide
         whether a resend is allowed. A 403 means the credential cannot read
-        receipt routes; callers with staged evidence may verify through the
-        table's files instead. Any other error or a malformed 200 is unknown
+        receipt routes; staged recovery requires a credential that can read
+        receipts and snapshots, while a retained prepared payload may still be
+        resent byte-identically. Any other error or a malformed 200 is unknown
         and must fail closed without clearing prepared state.
         """
         path = f"/catalogs/{quote(self._cfg.hoglake_catalog, safe='')}/commit/receipts/{quote(key, safe='')}"
@@ -2821,24 +2817,10 @@ class HoglakeSink:
             return None
         status = self._prepared_receipt_status(key)
         if status == "forbidden":
-            digest = self._prepared_evidence_digest
-            if digest is None:
-                raise HoglakeSinkError(
-                    "staged publication requires commit-receipt read permission: the destination credential "
-                    "was refused GET /catalogs/<catalog>/commit/receipts/<key>. Append-only table tokens do "
-                    "not grant receipt reads; use a credential permitted to read commit receipts."
-                )
-            upload_key = _staged_upload_key(key, digest)
-            if upload_key is None or not self._table_has_upload_key(
-                upload_key,
-                expected_table_uuid=prepared_for,
-            ):
-                return None
-            rows = self._prepared_rows
-            self._observe_variant_rows()
-            self._book_skipped()
-            self._clear_prepared()
-            return rows
+            # The prepared payload is retained, so the caller can resend it
+            # byte-identically and let the server replay its own receipt
+            # without this process reading commit receipts or table files.
+            return None
         if status == "absent":
             return None
         if status == "malformed":
@@ -4811,8 +4793,7 @@ class HoglakeSink:
         Returns ``("ok", digest)`` when receipt and snapshot reads were
         allowed, ``("forbidden", None)`` when the credential cannot read the
         receipt or snapshot routes, and ``("unavailable", None)`` for a
-        transient or malformed response. Staged recovery requires receipt and
-        snapshot read permission.
+        transient or malformed response.
         """
         status, digest, _manifest = self._published_evidence_details(key)
         return status, digest

@@ -7706,9 +7706,7 @@ class TestAppendOnlyTableToken:
             {"name": "_source_inserted_at_version", "type": "int16", "field_id": 6, "ordinal": 6},
         ]
         server = _TabCallerHoglake(columns=columns)
-        conversion = staged.convert(
-            [b'{"uuid":"u1","event":"$pageview","team_id":1,"source_id":"s1","copy_id":"c1"}']
-        )
+        conversion = staged.convert([b'{"uuid":"u1","event":"$pageview","team_id":1,"source_id":"s1","copy_id":"c1"}'])
         assert conversion.table is not None
         clock = datetime(2026, 3, 1, tzinfo=UTC)
         inner = tab_server(
@@ -9038,15 +9036,19 @@ class TestStagedPreparedReconciliation:
             )
             == 1
         )
-        assert catalog.commit_prepared.call_args.args[0]["idempotency_key"] == planned_key
+        payload = catalog.commit_prepared.call_args.args[0]
+        assert payload["idempotency_key"] == planned_key
 
         client._request.side_effect = None
         client._request.return_value = {"operation_id": planned_key, "snapshot_id": 7, "schema_version": 1}
+        catalog.snapshots.return_value = [SimpleNamespace(snapshot_id=7, message=payload["message"])]
         with patch("millpond.hoglake.HoglakeClient", return_value=client):
             fresh_inner = hoglake.HoglakeSink(_cfg())
+        lookup_calls = []
         fresh_sink = staged.StagedSink(
             fresh_inner,
-            receipt_lookup=lambda keys: (_ for _ in ()).throw(AssertionError("source lookup")),
+            receipt_lookup=lambda keys: lookup_calls.append(tuple(keys))
+            or [staged.Receipt(7, TABLE_UUID, "s1", "c1", datetime(2026, 3, 1, tzinfo=UTC), 1)],
         )
         assert (
             fresh_sink.write(
@@ -9058,10 +9060,55 @@ class TestStagedPreparedReconciliation:
             )
             == 0
         )
+        assert lookup_calls
         assert fresh_sink.last_write_was_replay() is True
         assert table.prepare_append_tables.call_count == 1
         assert catalog.commit_prepared.call_count == 1
         assert ns.create_table.call_count == 0
+
+    def test_staged_explicit_commit_key_recovery_holds_on_changed_active_clock(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        scope = MagicMock(generation=TABLE_UUID, stream_identity=None)
+        offsets = (("events_json", 0, 0, 0),)
+        planned = [SimpleNamespace(topic="events_json", partition=0, offset=0, team_id=7, source_id="s1", copy_id="c1")]
+        original_clock = datetime(2026, 3, 1, tzinfo=UTC)
+        changed_clock = datetime(2026, 3, 2, tzinfo=UTC)
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [staged.Receipt(7, TABLE_UUID, "s1", "c1", original_clock, 1)],
+        )
+        planned_key = sink.commit_key(scope, offsets, planned_copies=planned)
+        assert planned_key is not None
+        assert (
+            sink.write(
+                conversion.table,
+                kafka_offsets=offsets,
+                commit_key=planned_key,
+                commit_plan=planned,
+            )
+            == 1
+        )
+        payload = catalog.commit_prepared.call_args.args[0]
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": planned_key, "snapshot_id": 7, "schema_version": 1}
+        catalog.snapshots.return_value = [SimpleNamespace(snapshot_id=7, message=payload["message"])]
+        with patch("millpond.hoglake.HoglakeClient", return_value=client):
+            fresh_inner = hoglake.HoglakeSink(_cfg())
+        fresh_sink = staged.StagedSink(
+            fresh_inner,
+            receipt_lookup=lambda keys: [staged.Receipt(7, TABLE_UUID, "s1", "c1", changed_clock, 1)],
+        )
+        with pytest.raises(staged.StagingEvidenceHeld, match="stored staged publication evidence does not match"):
+            fresh_sink.write(
+                conversion.table,
+                kafka_offsets=offsets,
+                commit_key=planned_key,
+                commit_plan=planned,
+                expected_table_uuid=TABLE_UUID,
+            )
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
 
     def test_staged_explicit_ordinary_commit_key_is_rejected_before_lookup(self):
         inner, _client, _catalog, _ns, _table = _sink(columns=self._columns())

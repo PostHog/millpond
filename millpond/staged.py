@@ -1428,18 +1428,29 @@ def staged_evidence_key_digest(key_fields: Sequence[object]) -> str:
 def staged_evidence_manifest(
     entries: Iterable[tuple[Sequence[object], int | None, datetime | None]],
 ) -> str | None:
-    """Compact key-hashed evidence manifest for small staged publications."""
-    rows = [
-        [
-            staged_evidence_key_digest(key_fields),
-            version,
-            _evidence_clock(clock).decode("ascii"),
-        ]
-        for key_fields, version, clock in entries
-    ]
-    rows.sort()
-    text = json.dumps(rows, separators=(",", ":"), ensure_ascii=True)
-    return text if len(text.encode("utf-8")) <= MAX_STAGED_EVIDENCE_MANIFEST_BYTES else None
+    """Compact key-hashed evidence manifest for small staged publications.
+
+    Rows are serialized as they are read and building stops at the byte cap, so
+    large publications do not allocate or sort a manifest they cannot store.
+    """
+    encoded_rows: list[str] = []
+    size = 2  # the enclosing JSON array brackets
+    for key_fields, version, clock in entries:
+        row = json.dumps(
+            [
+                staged_evidence_key_digest(key_fields),
+                version,
+                _evidence_clock(clock).decode("ascii"),
+            ],
+            separators=(",", ":"),
+            ensure_ascii=True,
+        )
+        size += len(row) + (1 if encoded_rows else 0)
+        if size > MAX_STAGED_EVIDENCE_MANIFEST_BYTES:
+            return None
+        encoded_rows.append(row)
+    encoded_rows.sort()
+    return "[" + ",".join(encoded_rows) + "]"
 
 
 def staged_evidence_entries_match_manifest(
@@ -1916,7 +1927,7 @@ class StagedSink:
         )
         staged_receipt_evidence_fn = sink_hook("reconcile_staged_receipt_with_evidence")
         partial_receipt_evidence_fn = sink_hook("reconcile_staged_receipt_with_partial_evidence")
-        defer_staged_receipt = bool(kafka_offsets) and callable(staged_receipt_evidence_fn) and commit_key is None
+        defer_staged_receipt = bool(kafka_offsets) and callable(staged_receipt_evidence_fn)
 
         def reconcile_prepared_now() -> int | None:
             if reconcile is None or not kafka_offsets or (staged_key_supported and staged_key is None):

@@ -2157,6 +2157,30 @@ class TestStagedEvidenceDigest:
         ]
         assert staged.plan_evidence_digest(self._plan(table, explicit_null)) != digest
 
+    def test_manifest_stops_reading_entries_at_size_limit(self):
+        def entries():
+            for index in range(1000):
+                if index >= 200:
+                    raise AssertionError("manifest builder read past the size cap")
+                yield (("7", "events-v1", f"s{index}", "c1"), 1, CLOCK_A)
+
+        assert staged.staged_evidence_manifest(entries()) is None
+        small = staged.staged_evidence_manifest(
+            [
+                (("7", "events-v1", "s1", "c1"), 1, CLOCK_A),
+                (("7", "events-v1", "s2", "c2"), 1, None),
+            ]
+        )
+        assert small is not None
+        assert len(small.encode("utf-8")) <= staged.MAX_STAGED_EVIDENCE_MANIFEST_BYTES
+        assert staged.staged_evidence_entries_match_manifest(
+            [
+                (("7", "events-v1", "s2", "c2"), 1, None),
+                (("7", "events-v1", "s1", "c1"), 1, CLOCK_A),
+            ],
+            small,
+        )
+
     def test_staged_sink_passes_canonical_digest_for_reordered_rows(self):
         class _EvidenceSink(_FakeSink):
             def __init__(self):
