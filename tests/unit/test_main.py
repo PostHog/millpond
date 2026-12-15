@@ -4,7 +4,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, create_autospec, patch
 
 import duckdb
 import pyarrow as pa
@@ -1528,7 +1528,11 @@ class TestStagedFlushBoundary:
         inner.require_columns = MagicMock()
         inner.require_columns_when_present = MagicMock()
         inner.prepare_staged_generation = MagicMock(return_value="gen-1")
-        inner.write.side_effect = lambda batch, **kwargs: batch.num_rows
+
+        def write(batch, *, expected_table_uuid=None, **kwargs):
+            return batch.num_rows
+
+        inner.write = create_autospec(write, side_effect=write)
         inner.write_retry_budget = lambda: (3, 0.0)
         inner.write_flush_deadline = lambda: None
 

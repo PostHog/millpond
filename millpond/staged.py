@@ -621,6 +621,9 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
         if raw_json is None:
             rejections.append(REASON_JSON_PARSE)
             continue
+        if decoded_bytes + len(raw_json) > MAX_STAGED_DECODED_BYTES:
+            rejections.append(REASON_UNSUPPORTED_PAYLOAD)
+            continue
         scan_failed = False
         allocations = 0
         try:
@@ -644,10 +647,7 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
             scan_failed = True
             payload = ""
             raw_uuid_token = None
-        if not scan_failed and (
-            decoded_bytes + len(raw_json) > MAX_STAGED_DECODED_BYTES
-            or json_allocations + allocations > MAX_STAGED_JSON_ALLOCATIONS
-        ):
+        if not scan_failed and json_allocations + allocations > MAX_STAGED_JSON_ALLOCATIONS:
             rejections.append(REASON_UNSUPPORTED_PAYLOAD)
             continue
         parsed = arrow_converter.parse_message_raw(raw_json)
@@ -1162,6 +1162,12 @@ class StagedSink:
             and not callable(getattr(self._sink, "prepare_staged_generation", None))
         )
 
+    def _resolves_generation_dynamically(self) -> bool:
+        return any(
+            callable(getattr(self._sink, name, None))
+            for name in ("prepare_pinned_generation", "prepare_staged_generation", "staged_generation")
+        )
+
     def _require_pinned_write_support(self) -> None:
         try:
             parameters = inspect.signature(self._sink.write).parameters
@@ -1199,8 +1205,9 @@ class StagedSink:
                 required[EVENT_UUID_COLUMN] = batch.schema.field(EVENT_UUID_COLUMN).type
             self._sink.require_columns(required)
         generation = self._resolve_generation(batch)
+        dynamic_generation = self._resolves_generation_dynamically()
         getter_only = self._getter_only_generation()
-        if getter_only:
+        if dynamic_generation:
             self._require_pinned_write_support()
         row_keys = _row_keys(batch, generation)
         keys = _unique_receipt_keys(row_keys)
@@ -1244,7 +1251,7 @@ class StagedSink:
                 staged_key = staged_key_fn(generation, kafka_offsets, tuple(identities))
             if staged_key is not None:
                 write_kwargs["commit_key"] = staged_key
-        if callable(staged_key_fn) or getter_only:
+        if callable(staged_key_fn) or dynamic_generation:
             write_kwargs["expected_table_uuid"] = generation
         try:
             return self._sink.write(published, **write_kwargs)

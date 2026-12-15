@@ -315,6 +315,23 @@ class TestStagedConversion:
         assert result.table is not None
         assert result.table.num_rows == 2
 
+    def test_decoded_byte_budget_is_checked_before_canonical_scan(self, monkeypatch):
+        monkeypatch.setattr(staged, "MAX_STAGED_DECODED_BYTES", 600)
+        messages = [_message(properties="x" * 150) for _ in range(3)]
+        original_scan = staged._scan_raw_source_payload
+        scanned = []
+
+        def counting_scan(raw, *, capture_key=None):
+            scanned.append(len(raw))
+            return original_scan(raw, capture_key=capture_key)
+
+        monkeypatch.setattr(staged, "_scan_raw_source_payload", counting_scan)
+
+        result = staged.convert(messages)
+
+        assert result.rejections == (None, None, staged.REASON_UNSUPPORTED_PAYLOAD)
+        assert len(scanned) == 2
+
     def test_raw_numeric_uuid_rounding_is_rejected_before_publication(self):
         result = staged.convert([b'{"uuid":9007199254740995.0,"team_id":7,"source_id":"s1","copy_id":"c1"}'])
 
@@ -1488,6 +1505,44 @@ class TestStagedSink:
         assert inner.reset_count == 1
         assert inner.closed is True
         assert sink.is_retryable(RuntimeError("x")) is False
+
+    def test_preparation_only_sink_must_support_pinned_publication(self):
+        class _PrepOnlySink(_FakeSink):
+            def prepare_staged_generation(self, schema):
+                return "events-v1"
+
+            def write(self, batch):
+                self.writes.append((batch, {}))
+                return batch.num_rows
+
+        inner = _PrepOnlySink()
+        lookup_calls = []
+        sink = StagedSink(
+            inner,
+            receipt_lookup=lambda keys: lookup_calls.append(tuple(keys)) or [_receipt()],
+        )
+        conversion = staged.convert([_message()])
+        assert conversion.table is not None
+
+        with pytest.raises(staged.StagingGenerationHeld, match="cannot pin publication"):
+            sink.write(conversion.table)
+
+        assert lookup_calls == []
+        assert inner.writes == []
+
+    def test_preparation_only_sink_receives_expected_generation_pin(self):
+        class _PrepSink(_FakeSink):
+            def prepare_staged_generation(self, schema):
+                return "events-v1"
+
+        inner = _PrepSink()
+        sink = StagedSink(inner, receipt_lookup=lambda keys: [_receipt()])
+        conversion = staged.convert([_message()])
+        assert conversion.table is not None
+
+        assert sink.write(conversion.table) == 1
+
+        assert inner.writes[0][1]["expected_table_uuid"] == "events-v1"
 
     def test_staged_sink_checks_getter_only_generation_against_configured_and_bound_pins(self):
         class _GetterOnlySink(_FakeSink):
