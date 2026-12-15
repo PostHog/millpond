@@ -225,15 +225,46 @@ def _staged_uuid_values_preserved(raw: pa.ChunkedArray, coerced: pa.ChunkedArray
 
 
 def _staged_conversion_chunk_length(values: list[bytes]) -> int:
-    """Longest prefix whose decoded JSON fits one staged conversion budget."""
-    budget = staged.MAX_STAGED_DECODED_BYTES
-    total = 0
+    """Longest prefix that fits one staged conversion budget.
+
+    Applies the decoded-byte, cumulative JSON-allocation, and projected
+    Arrow-field/cell limits together. The first message is always kept so
+    an individually oversized payload reaches conversion and holds instead
+    of retrying an empty chunk forever.
+    """
+    byte_budget = staged.MAX_STAGED_DECODED_BYTES
+    allocation_budget = staged.MAX_STAGED_JSON_ALLOCATIONS
+    field_budget = staged.MAX_STAGED_PROJECTED_FIELDS
+    cell_budget = staged.MAX_STAGED_PROJECTED_CELLS
+    total_bytes = 0
+    total_allocations = 0
+    fields: set[str] = set()
+    rows = 0
     for index, raw in enumerate(values):
         decoded = arrow_converter.decode_message_raw(raw)
-        size = len(decoded) if decoded is not None else 0
-        if index > 0 and total + size > budget:
+        if decoded is None:
+            size = 0
+            allocations = 0
+            message_fields: frozenset[str] = frozenset()
+        else:
+            size = len(decoded)
+            allocations, message_fields = staged._raw_payload_conversion_limits(decoded)
+        # Staged conversion appends the private source-payload digest
+        # column before the pending buffer checks its projection budget.
+        projected_fields = len(fields | message_fields) + 1
+        projected_cells = (rows + 1) * projected_fields
+        exceeds = (
+            total_bytes + size > byte_budget
+            or total_allocations + allocations > allocation_budget
+            or projected_fields > field_budget
+            or projected_cells > cell_budget
+        )
+        if index > 0 and exceeds:
             return index
-        total += size
+        total_bytes += size
+        total_allocations += allocations
+        rows += 1
+        fields.update(message_fields)
     return len(values)
 
 
@@ -1385,6 +1416,7 @@ def main():
     pending: list[pa.Table] = []
     staged_pending = staged.StagedConversionBuffer()
     staged_deferred: list[tuple[pa.Table, dict[tuple[str, int], tuple[int, int]]]] = []
+    staged_draining_deferred = False
     pending_bytes = 0
     pending_records = 0
     # (topic, partition) -> (first, last) offset held in the pending
@@ -1507,11 +1539,19 @@ def main():
                 # Held: the flush triggers already fired and stay fired;
                 # what decides the next attempt is the hold's clock.
                 remaining = held_wait
-            timeout = _consume_timeout(remaining)
-
-            batch_size = backpressure.compute_batch_size(pending_bytes, cfg.flush_size)
-            msgs = kafka.consume(num_messages=batch_size, timeout=timeout)
-            server.health.record_poll()
+            drain_deferred = (
+                staged_mode
+                and (bool(staged_deferred) or staged_draining_deferred)
+                and pending_records > 0
+                and not hold.blocks(time.monotonic())
+            )
+            if drain_deferred:
+                msgs = []
+            else:
+                timeout = _consume_timeout(remaining)
+                batch_size = backpressure.compute_batch_size(pending_bytes, cfg.flush_size)
+                msgs = kafka.consume(num_messages=batch_size, timeout=timeout)
+                server.health.record_poll()
 
             now = time.monotonic()
             if now - last_heartbeat >= _HEARTBEAT_INTERVAL_S:
@@ -1588,7 +1628,7 @@ def main():
             elapsed = time.monotonic() - last_flush
             size_triggered = pending_bytes >= cfg.flush_size
             time_triggered = elapsed >= cfg.flush_interval_s
-            projection_triggered = staged_mode and bool(staged_deferred)
+            projection_triggered = staged_mode and (bool(staged_deferred) or staged_draining_deferred)
             should_flush = (
                 pending_records > 0
                 and (size_triggered or time_triggered or projection_triggered)
@@ -1649,6 +1689,7 @@ def main():
                 metrics.pending_bytes.set(0)
                 last_flush = time.monotonic()
                 if staged_mode:
+                    promoted = False
                     while staged_deferred:
                         next_table, next_offsets = staged_deferred[0]
                         if staged_pending.would_exceed_projection(next_table):
@@ -1658,6 +1699,11 @@ def main():
                         _merge_offset_ranges(offsets, next_offsets)
                         pending_bytes += next_table.nbytes
                         pending_records += len(next_table)
+                        promoted = True
+                    if promoted:
+                        staged_draining_deferred = True
+                    elif not staged_deferred:
+                        staged_draining_deferred = False
                     metrics.pending_bytes.set(pending_bytes)
 
     except Exception as exc:

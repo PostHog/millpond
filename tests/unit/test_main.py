@@ -1092,6 +1092,111 @@ class TestStagedMainWiring:
         assert [(tp.partition, tp.offset) for tp in committed] == [(0, 3)]
         assert asynchronous is False
 
+    def test_main_splits_full_poll_over_json_allocation_budget(self, monkeypatch):
+        from datetime import UTC, datetime
+
+        monkeypatch.setattr(main_module.staged, "MAX_STAGED_JSON_ALLOCATIONS", 2500)
+
+        def message(offset):
+            values = ",".join("0" for _ in range(1200))
+            return _StagedMessage(
+                "events_json",
+                0,
+                offset,
+                (
+                    f'{{"uuid":"u{offset}","event":"e","team_id":7,'
+                    f'"source_id":"s{offset}","copy_id":"c{offset}","values":[{values}]}}'
+                ).encode(),
+            )
+
+        poll = [message(index) for index in range(4)]
+
+        def lookup(keys):
+            return [
+                staged.Receipt(
+                    int(key.team_id),
+                    key.target_generation,
+                    key.source_id,
+                    key.copy_id,
+                    datetime(2026, 3, 1, tzinfo=UTC),
+                    1,
+                )
+                for key in keys
+            ]
+
+        kafka, inner = _run_staged_main(
+            monkeypatch,
+            [poll],
+            shutdown_on_call=2,
+            flush_size=1,
+            receipt_lookup=lookup,
+        )
+
+        assert [batch.num_rows for batch, _ in inner.writes] == [4]
+        assert len(kafka.commits) == 1
+        committed, asynchronous = kafka.commits[0]
+        assert [(tp.partition, tp.offset) for tp in committed] == [(0, 4)]
+        assert asynchronous is False
+
+    def test_main_splits_projection_budget_and_drains_deferred_before_consuming(self, monkeypatch):
+        from datetime import UTC, datetime
+
+        monkeypatch.setattr(main_module.staged, "MAX_STAGED_PROJECTED_CELLS", 12)
+        events = []
+
+        class _OrderedKafka(_StagedKafka):
+            def consume(self, num_messages, timeout):
+                events.append(("consume", self.calls + 1))
+                return super().consume(num_messages, timeout)
+
+        class _OrderedSink(_RecordingSink):
+            def write(self, batch, *, expected_table_uuid=None, **kwargs):
+                events.append(("write", batch.num_rows))
+                return super().write(batch, expected_table_uuid=expected_table_uuid, **kwargs)
+
+        def make_kafka(shutdown):
+            return _OrderedKafka([poll], 2, shutdown)
+
+        poll = [
+            _StagedMessage(
+                "events_json",
+                0,
+                offset,
+                (
+                    f'{{"uuid":"u{offset}","event":"e","team_id":7,'
+                    f'"source_id":"s{offset}","copy_id":"c{offset}"}}'
+                ).encode(),
+            )
+            for offset in range(6)
+        ]
+
+        def lookup(keys):
+            return [
+                staged.Receipt(
+                    int(key.team_id),
+                    key.target_generation,
+                    key.source_id,
+                    key.copy_id,
+                    datetime(2026, 3, 1, tzinfo=UTC),
+                    1,
+                )
+                for key in keys
+            ]
+
+        kafka, inner = _run_staged_main(
+            monkeypatch,
+            [],
+            shutdown_on_call=0,
+            flush_size=1,
+            receipt_lookup=lookup,
+            kafka_factory=make_kafka,
+            inner_sink=_OrderedSink(),
+        )
+
+        assert [batch.num_rows for batch, _ in inner.writes] == [2, 2, 2]
+        assert events == [("consume", 1), ("write", 2), ("write", 2), ("write", 2), ("consume", 2)]
+        assert len(kafka.commits) == 3
+
     def test_main_split_poll_hold_does_not_publish_earlier_chunks(self, monkeypatch):
         from datetime import UTC, datetime
 

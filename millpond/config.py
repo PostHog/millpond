@@ -1758,11 +1758,18 @@ def load() -> Config:
             "_source_payload_digest",
             "_staged_rejections",
         }
+        staged_identity = {"team_id", "source_id", "copy_id"}
         for name, _ in column_defaults or ():
-            if name.casefold() in staged_owned:
+            folded = name.casefold()
+            if folded in staged_owned:
                 raise RuntimeError(
                     f"MILLPOND_COLUMN_DEFAULTS sets a default for {name!r}, a staged receipt-owned column; "
                     "staged mode derives receipt columns and refuses defaults for them"
+                )
+            if folded in staged_identity:
+                raise RuntimeError(
+                    f"MILLPOND_COLUMN_DEFAULTS sets a default for {name!r}, a staged identity column; "
+                    "staged mode requires canonical identity column names and refuses defaults for them"
                 )
         identity_types = {"team_id": "bigint", "source_id": "varchar", "copy_id": "varchar"}
         for name, type_name in typed_columns or ():

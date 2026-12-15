@@ -416,9 +416,7 @@ def _raw_payload_conversion_limits(raw: bytes) -> tuple[int, frozenset[str]]:
     """
     keys: list[str] = []
     try:
-        _, _, containers, object_members, scalar_elements = _scan_raw_source_payload(
-            raw, top_level_keys=keys
-        )
+        _, _, containers, object_members, scalar_elements = _scan_raw_source_payload(raw, top_level_keys=keys)
     except Exception:
         return 0, frozenset()
     return containers + object_members + scalar_elements, frozenset(keys)
