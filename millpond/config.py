@@ -1764,6 +1764,14 @@ def load() -> Config:
                     f"MILLPOND_COLUMN_DEFAULTS sets a default for {name!r}, a staged receipt-owned column; "
                     "staged mode derives receipt columns and refuses defaults for them"
                 )
+        identity_types = {"team_id": "bigint", "source_id": "varchar", "copy_id": "varchar"}
+        for name, type_name in typed_columns or ():
+            required = identity_types.get(name.casefold())
+            if required is not None and type_name != required:
+                raise RuntimeError(
+                    f"MILLPOND_TYPED_COLUMNS cannot pin staged identity column {name!r} to {type_name!r}; "
+                    f"staged mode requires {name.casefold()}:{required}"
+                )
     variant_columns = _load_variant_columns()
     if destination == "hoglake" and variant_columns is not None:
         # MILLPOND_VARIANT_COLUMNS is the DuckLake dual-write: a `_variant`

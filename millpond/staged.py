@@ -1466,6 +1466,7 @@ class StagedSink:
                     f"destination table generation is {live_generation!r}, but this staged flush is pinned "
                     f"to {pinned_generation!r}; refusing receipt lookup or publication"
                 )
+            self._accept_generation(live_generation)
         if commit_key is not None:
             if not staged_key_supported or not kafka_offsets:
                 raise StagingEvidenceHeld("explicit staged commit key requires a live staged sink with Kafka offsets")
@@ -1481,6 +1482,7 @@ class StagedSink:
                 raise StagingGenerationHeld(
                     "live destination table is missing; refusing to reconcile an explicit staged commit key"
                 )
+            self._accept_generation(live_generation)
             try:
                 plan_identities = _staged_copy_identities(commit_plan)
             except (TypeError, ValueError) as exc:
@@ -1517,6 +1519,7 @@ class StagedSink:
                     f"to {pinned_generation!r}; refusing receipt lookup or publication"
                 )
             if live_generation is not None:
+                self._accept_generation(live_generation)
                 _batch_row_keys, identities = decode_staged_rows(live_generation)
                 if identities is not None:
                     derived = staged_key_fn(
@@ -1555,6 +1558,7 @@ class StagedSink:
                     f"to {pinned_generation!r}; refusing receipt lookup or publication"
                 )
             if live_generation is not None:
+                self._accept_generation(live_generation)
                 if staged_key is not None and staged_receipt_fn(staged_key, expected_table_uuid=live_generation):
                     self._accept_generation(live_generation)
                     self._last_write_replayed = True

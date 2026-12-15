@@ -161,6 +161,10 @@ class _StagedConversionBuffer:
         self.values.append(value)
         self.deliveries.append((topic, partition, offset))
 
+    def drop_prefix(self, count: int) -> None:
+        del self.values[:count]
+        del self.deliveries[:count]
+
     def clear(self) -> None:
         self.values.clear()
         self.deliveries.clear()
@@ -220,37 +224,55 @@ def _staged_uuid_values_preserved(raw: pa.ChunkedArray, coerced: pa.ChunkedArray
     return True
 
 
+def _staged_conversion_chunk_length(values: list[bytes]) -> int:
+    """Longest prefix whose decoded JSON fits one staged conversion budget."""
+    budget = staged.MAX_STAGED_DECODED_BYTES
+    total = 0
+    for index, raw in enumerate(values):
+        decoded = arrow_converter.decode_message_raw(raw)
+        size = len(decoded) if decoded is not None else 0
+        if index > 0 and total + size > budget:
+            return index
+        total += size
+    return len(values)
+
+
 def _convert_staged_buffer(
     buffer: _StagedConversionBuffer,
     sink,
     cfg: config.Config,
     offsets: dict[tuple[str, int], tuple[int, int]],
 ) -> pa.Table | None:
-    """Convert buffered values; only on success merge deliveries and clear."""
-    table = _convert_staged_batch(buffer.values, sink)
+    """Convert one budget-sized buffered chunk; retain the rest on hold."""
+    if not buffer.values:
+        return None
+    count = _staged_conversion_chunk_length(buffer.values)
+    chunk_values = buffer.values[:count]
+    chunk_deliveries = buffer.deliveries[:count]
+    table = _convert_staged_batch(chunk_values, sink)
     if table is not None:
         raw_uuid = table.column(staged.EVENT_UUID_COLUMN) if staged.EVENT_UUID_COLUMN in table.column_names else None
         try:
             coerced = _coerce_staged_columns(table, cfg)
         except Exception as exc:
             raise staged.StagingConversionHeld(
-                f"holding staged conversion of {len(buffer.values)} message(s): {type(exc).__name__}"
+                f"holding staged conversion of {len(chunk_values)} message(s): {type(exc).__name__}"
             ) from exc
         if raw_uuid is not None:
             if staged.EVENT_UUID_COLUMN not in coerced.column_names:
                 raise staged.StagingConversionHeld(
-                    f"holding staged conversion of {len(buffer.values)} message(s): "
+                    f"holding staged conversion of {len(chunk_values)} message(s): "
                     "typed coercion would erase supplied uuid"
                 )
             coerced_uuid = coerced.column(staged.EVENT_UUID_COLUMN)
             if coerced_uuid.null_count > raw_uuid.null_count:
                 raise staged.StagingConversionHeld(
-                    f"holding staged conversion of {len(buffer.values)} message(s): "
+                    f"holding staged conversion of {len(chunk_values)} message(s): "
                     "typed coercion would erase supplied uuid"
                 )
             if not _staged_uuid_values_preserved(raw_uuid, coerced_uuid):
                 raise staged.StagingConversionHeld(
-                    f"holding staged conversion of {len(buffer.values)} message(s): "
+                    f"holding staged conversion of {len(chunk_values)} message(s): "
                     "typed coercion would change supplied uuid"
                 )
         table = coerced
@@ -258,10 +280,10 @@ def _convert_staged_buffer(
             staged.StagedSink.row_copy_ids(table)
         except (TypeError, ValueError) as exc:
             raise staged.StagingConversionHeld(
-                f"holding staged conversion of {len(buffer.values)} message(s): invalid copy_id"
+                f"holding staged conversion of {len(chunk_values)} message(s): invalid copy_id"
             ) from exc
-    _merge_offsets(offsets, buffer.deliveries)
-    buffer.clear()
+    _merge_offsets(offsets, chunk_deliveries)
+    buffer.drop_prefix(count)
     return table
 
 
@@ -1450,6 +1472,34 @@ def main():
             return resume
 
         hold = _FlushHold()
+
+        def drain_staged_conversion() -> bool:
+            """Convert buffered staged deliveries in budget-sized chunks.
+
+            Returns False when a chunk holds conversion; converted chunks stay
+            in the pending/deferred buffers with their offsets, and the raw
+            tail remains in staged_buffer for a later retry.
+            """
+            nonlocal last_lag_sample
+            while staged_buffer.held:
+                table_offsets: dict[tuple[str, int], tuple[int, int]] = {}
+                try:
+                    table = _convert_staged_buffer(staged_buffer, sink, cfg, table_offsets)
+                except sink_mod.FlushHeld as held:
+                    now = time.monotonic()
+                    hold.enter(kafka, held, now)
+                    if now - last_lag_sample >= _LAG_SAMPLE_INTERVAL_S:
+                        _update_lag_metrics(
+                            kafka,
+                            lag_admin,
+                            _staged_hold_lag_positions(offsets, staged_buffer.deliveries),
+                            cfg.auto_offset_reset,
+                        )
+                        last_lag_sample = now
+                    return False
+                accept_staged_table(table, table_offsets)
+            return True
+
         while not shutdown:
             remaining = cfg.flush_interval_s - (time.monotonic() - last_flush)
             held_wait = hold.wait_s(time.monotonic())
@@ -1474,21 +1524,7 @@ def main():
                 last_heartbeat = now
 
             if staged_mode and staged_buffer.held and not hold.blocks(now):
-                table_offsets: dict[tuple[str, int], tuple[int, int]] = {}
-                try:
-                    table = _convert_staged_buffer(staged_buffer, sink, cfg, table_offsets)
-                except sink_mod.FlushHeld as held:
-                    hold.enter(kafka, held, now)
-                    if now - last_lag_sample >= _LAG_SAMPLE_INTERVAL_S:
-                        _update_lag_metrics(
-                            kafka,
-                            lag_admin,
-                            _staged_hold_lag_positions(offsets, staged_buffer.deliveries),
-                            cfg.auto_offset_reset,
-                        )
-                        last_lag_sample = now
-                else:
-                    accept_staged_table(table, table_offsets)
+                if drain_staged_conversion():
                     hold.release(kafka, buffered_resume_offsets(), now)
 
             if msgs:
@@ -1515,23 +1551,8 @@ def main():
                         for value, delivery in zip(values, deliveries, strict=True):
                             staged_buffer.add(value, *delivery)
                         if not hold.blocks(time.monotonic()):
-                            table_offsets = {}
-                            try:
-                                table = _convert_staged_buffer(staged_buffer, sink, cfg, table_offsets)
-                            except sink_mod.FlushHeld as held:
-                                now = time.monotonic()
-                                hold.enter(kafka, held, now)
-                                if now - last_lag_sample >= _LAG_SAMPLE_INTERVAL_S:
-                                    _update_lag_metrics(
-                                        kafka,
-                                        lag_admin,
-                                        _staged_hold_lag_positions(offsets, staged_buffer.deliveries),
-                                        cfg.auto_offset_reset,
-                                    )
-                                    last_lag_sample = now
+                            if not drain_staged_conversion():
                                 continue
-                            else:
-                                accept_staged_table(table, table_offsets)
                     else:
                         skipped = 0
                         table = _convert_batch(values, sink)

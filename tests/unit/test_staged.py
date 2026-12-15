@@ -1578,6 +1578,51 @@ class TestStagedSink:
         assert len(lookup_calls) == 1
         assert len(inner.writes) == 1
 
+    def test_staged_sink_retains_first_generation_across_receipt_probe_replacement(self):
+        class _ReplacingSink(_FakeSink):
+            def __init__(self):
+                super().__init__("events-v1")
+                self.receipt_checks = 0
+
+            def live_staged_generation(self):
+                return self.generation
+
+            def staged_commit_key(self, table_uuid, kafka_offsets, identities, *, stream_identity=None):
+                return f"staged-{table_uuid}"
+
+            def reconcile_staged_receipt(self, commit_key, *, expected_table_uuid=None):
+                self.receipt_checks += 1
+                self.generation = "events-v2"
+                return False
+
+        inner = _ReplacingSink()
+        lookup_calls = []
+
+        def lookup(keys):
+            lookup_calls.append(tuple(keys))
+            return [
+                Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, CLOCK_A, 1) for key in keys
+            ]
+
+        sink = StagedSink(inner, receipt_lookup=lookup)
+        conversion = staged.convert([_message()])
+        assert conversion.table is not None
+        offsets = (("events", 0, 0, 0),)
+
+        with pytest.raises(staged.StagingGenerationHeld):
+            sink.write(conversion.table, kafka_offsets=offsets)
+
+        assert inner.receipt_checks == 1
+        assert lookup_calls == []
+        assert inner.writes == []
+
+        with pytest.raises(staged.StagingGenerationHeld):
+            sink.write(conversion.table, kafka_offsets=offsets)
+
+        assert inner.receipt_checks == 1
+        assert lookup_calls == []
+        assert inner.writes == []
+
     def test_staged_sink_replays_prepared_commit_before_receipt_lookup(self):
         class _ReplaySink(_FakeSink):
             def __init__(self):

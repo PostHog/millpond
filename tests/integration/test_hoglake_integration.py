@@ -4201,6 +4201,99 @@ class TestStagedSink:
         finally:
             inner.close()
 
+    def test_fresh_sink_retains_generation_a_after_replacement_during_receipt_probe(
+        self, hog_stack, client, monkeypatch
+    ):
+        cfg = _fresh()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+
+        def lookup(keys):
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
+        seed_inner = HoglakeSink(cfg)
+        seed_sink = staged.StagedSink(seed_inner, receipt_lookup=lookup)
+        seed = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-1",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                )
+            ]
+        )
+        assert seed.table is not None
+        try:
+            assert seed_sink.write(seed.table, kafka_offsets=(("events_json", 0, 0, 0),), trigger="size") == 1
+        finally:
+            seed_inner.close()
+
+        inner = HoglakeSink(cfg)
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        batch = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-2",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c2",
+                    }
+                )
+            ]
+        )
+        assert batch.table is not None
+        replacement = None
+        original_reconcile = inner.reconcile_staged_receipt
+
+        def replace_during_probe(commit_key, *, expected_table_uuid=None):
+            nonlocal replacement
+            old_info = _table(client, cfg).info(totals=False)
+            ns = client.catalog(cfg.hoglake_catalog).namespace(cfg.hoglake_namespace)
+            ns.table(cfg.hoglake_table).drop(**_EXTERNAL_DROP)
+            replacement = ns.create_table(cfg.hoglake_table, columns_to_arrow_schema(old_info.columns))
+            return original_reconcile(commit_key, expected_table_uuid=expected_table_uuid)
+
+        monkeypatch.setattr(inner, "reconcile_staged_receipt", replace_during_probe)
+        kafka = MagicMock()
+        offsets = (("events_json", 0, 1, 1),)
+        try:
+            with pytest.raises(staged.StagingGenerationHeld):
+                main_module._flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    batch.table,
+                    100,
+                    1,
+                    {("events_json", 0): (1, 1)},
+                    1.0,
+                )
+            kafka.commit.assert_not_called()
+            assert replacement is not None
+            with pytest.raises(staged.StagingGenerationHeld):
+                main_module._flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    batch.table,
+                    100,
+                    1,
+                    {("events_json", 0): (1, 1)},
+                    1.0,
+                )
+            kafka.commit.assert_not_called()
+        finally:
+            inner.close()
+        assert _record_count(client, cfg) == 0
+
     def test_initial_configured_generation_mismatch_holds_without_lookup_or_creation(self, hog_stack, client):
         cfg = _fresh()
         inner = HoglakeSink(cfg)

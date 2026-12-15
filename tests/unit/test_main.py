@@ -1047,6 +1047,102 @@ class TestStagedMainWiring:
         assert kafka.seeks == [2]
         assert kafka.commits == [[(0, 1)], [(0, 2)], [(0, 3)]]
 
+    def test_main_splits_full_poll_over_decoded_budget_and_publishes_all_rows(self, monkeypatch):
+        from datetime import UTC, datetime
+
+        monkeypatch.setattr(main_module.staged, "MAX_STAGED_DECODED_BYTES", 400)
+
+        def message(offset, event):
+            return _StagedMessage(
+                "events_json",
+                0,
+                offset,
+                (
+                    f'{{"uuid":"u{offset}","event":"{event}-{"x" * 120}","team_id":7,'
+                    f'"source_id":"s{offset}","copy_id":"c{offset}"}}'
+                ).encode(),
+            )
+
+        poll = [message(0, "a"), message(1, "b"), message(2, "c")]
+
+        def lookup(keys):
+            return [
+                staged.Receipt(
+                    int(key.team_id),
+                    key.target_generation,
+                    key.source_id,
+                    key.copy_id,
+                    datetime(2026, 3, 1, tzinfo=UTC),
+                    1,
+                )
+                for key in keys
+            ]
+
+        kafka, inner = _run_staged_main(
+            monkeypatch,
+            [poll],
+            shutdown_on_call=2,
+            flush_size=1,
+            receipt_lookup=lookup,
+        )
+
+        assert [batch.num_rows for batch, _ in inner.writes] == [3]
+        assert len(kafka.commits) == 1
+        committed, asynchronous = kafka.commits[0]
+        assert [(tp.partition, tp.offset) for tp in committed] == [(0, 3)]
+        assert asynchronous is False
+
+    def test_main_split_poll_hold_does_not_publish_earlier_chunks(self, monkeypatch):
+        from datetime import UTC, datetime
+
+        monkeypatch.setattr(main_module.staged, "MAX_STAGED_DECODED_BYTES", 400)
+
+        def message(offset, event):
+            return _StagedMessage(
+                "events_json",
+                0,
+                offset,
+                (
+                    f'{{"uuid":"u{offset}","event":"{event}-{"x" * 120}","team_id":7,'
+                    f'"source_id":"s{offset}","copy_id":"c{offset}"}}'
+                ).encode(),
+            )
+
+        poll = [
+            message(0, "a"),
+            _StagedMessage(
+                "events_json",
+                0,
+                1,
+                (f'{{"uuid":"u1","event":"b-{"x" * 180}","team_id":7,"source_id":"s1","copy_id":"c1"}}').encode(),
+            ),
+            _StagedMessage("events_json", 0, 2, b"not json"),
+        ]
+
+        def lookup(keys):
+            return [
+                staged.Receipt(
+                    int(key.team_id),
+                    key.target_generation,
+                    key.source_id,
+                    key.copy_id,
+                    datetime(2026, 3, 1, tzinfo=UTC),
+                    1,
+                )
+                for key in keys
+            ]
+
+        kafka, inner = _run_staged_main(
+            monkeypatch,
+            [poll],
+            shutdown_on_call=2,
+            flush_size=1,
+            receipt_lookup=lookup,
+        )
+
+        assert inner.writes == []
+        assert kafka.commits == []
+
     def test_main_clean_poll_then_fully_rejected_poll_skips_final_flush(self, monkeypatch, caplog):
         poll1 = [
             _StagedMessage(
