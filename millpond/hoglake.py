@@ -2737,12 +2737,15 @@ class HoglakeSink:
             # and the specs, and the totals are a count plus two sums
             # over every live file row of the table (~15M on prod-us).
             # This sink has never read one.
-            self._adopt_info(table.info(totals=False))
-            if expected_table_uuid is not None and self._live_info.table_uuid != expected_table_uuid:
+            refreshed_info = table.info(totals=False)
+            if expected_table_uuid is not None and (
+                self._table_uuid != expected_table_uuid or refreshed_info.table_uuid != expected_table_uuid
+            ):
                 raise _GenerationChangedError(
-                    f"destination table generation changed to {self._live_info.table_uuid}, but this flush pins "
+                    f"destination table generation changed to {refreshed_info.table_uuid}, but this flush pins "
                     f"{expected_table_uuid}; refusing to prepare under the predecessor's key"
                 )
+            self._adopt_info(refreshed_info)
             batch = self._null_fill_missing(batch)
             return self._prepare(table, batch, key, facts, **prepare_kwargs)
 
@@ -5383,10 +5386,12 @@ class HoglakeSink:
         peek saw before the writer did.
         """
         if self._live_info_is_fresh() and not self._write_handle_behind:
-            if expected_table_uuid is not None and self._live_info.table_uuid != expected_table_uuid:
+            if expected_table_uuid is not None and (
+                self._table_uuid != expected_table_uuid or self._live_info.table_uuid != expected_table_uuid
+            ):
                 raise _GenerationChangedError(
-                    f"destination table generation changed to {self._live_info.table_uuid}, but the recovery "
-                    f"ledger pins {expected_table_uuid}; refusing metadata changes on the replacement table"
+                    f"destination table generation is {self._live_info.table_uuid}, but this flush pins "
+                    f"{expected_table_uuid}; refusing to prepare"
                 )
             if reconcile and _spec_identity(self._live_info) != self._reconciled_specs:
                 # A FRESH SHAPE IS NOT NECESSARILY A RECONCILED ONE, and
@@ -5407,12 +5412,15 @@ class HoglakeSink:
                 # once per flush.
                 self._reconcile_specs(table, self._live_info)
             return self._live_info
-        info = self._adopt_info(table.info(totals=False))
-        if expected_table_uuid is not None and info.table_uuid != expected_table_uuid:
+        info = table.info(totals=False)
+        if expected_table_uuid is not None and (
+            self._table_uuid != expected_table_uuid or info.table_uuid != expected_table_uuid
+        ):
             raise _GenerationChangedError(
-                f"destination table generation changed to {info.table_uuid}, but the recovery ledger "
-                f"pins {expected_table_uuid}; refusing metadata changes on the replacement table"
+                f"destination table generation is {info.table_uuid}, but this flush pins "
+                f"{expected_table_uuid}; refusing to prepare"
             )
+        self._adopt_info(info)
         # Against the info just read, so this costs no second request —
         # and AFTER the adopt, because the comparison resolves config
         # column names through `self._live_columns`.

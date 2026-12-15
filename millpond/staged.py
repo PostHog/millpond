@@ -1314,6 +1314,17 @@ class StagedSink:
                         "refusing staged publication against a recreated destination"
                     )
                 return self._accept_generation(generation)
+            getter = getattr(self._sink, "staged_generation", None)
+            if callable(getter):
+                generation = getter()
+                if generation is None:
+                    raise StagingGenerationHeld("live destination table is missing; refusing staged publication")
+                if generation != expected_generation:
+                    raise StagingGenerationHeld(
+                        f"destination table generation changed from {expected_generation} to {generation}; "
+                        "refusing staged publication against a recreated destination"
+                    )
+                return self._accept_generation(generation)
             return self._accept_generation(expected_generation)
         prepare = getattr(self._sink, "prepare_staged_generation", None)
         if prepare is not None:
