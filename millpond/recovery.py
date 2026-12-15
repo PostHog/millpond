@@ -1556,6 +1556,15 @@ class RecoveryLedger:
                 validation_entries = published
                 expected_published_identity_ids = {_copy_delivery_key(entry) for entry in expected_published}
             published_ids = {_copy_delivery_key(copy) for copy in published}
+            range_deliveries = [
+                (topic, partition, offset, tuple(json.loads(copies_json)))
+                for topic, partition, offset, copies_json in self._deliveries_in_ranges(
+                    conn, token.scope.key, stored_ranges
+                )
+            ]
+            delivered_by_position: dict[tuple[str, int, int], set[str]] = {}
+            for topic, partition, offset, copies in range_deliveries:
+                delivered_by_position.setdefault((topic, partition, offset), set()).update(copies)
             for copy in validation_entries:
                 identity_key = _staged_plan_key(copy) if stored_staged_plan else _copy_delivery_key(copy)
                 if identity_key not in plan_identity_ids:
@@ -1567,15 +1576,8 @@ class RecoveryLedger:
                     r.first <= copy.offset <= r.last for r in ranges_by_partition.get((copy.topic, copy.partition), ())
                 ):
                     raise ValueError(f"published copy {copy!r} is outside flush attempt {attempt.flush_id} ranges")
-                delivery = conn.execute(
-                    """
-                    SELECT copies_json FROM deliveries
-                    WHERE scope_key = ? AND topic = ? AND partition_id = ?
-                      AND offset_value = ? AND kind = 'record'
-                    """,
-                    (token.scope.key, copy.topic, copy.partition, copy.offset),
-                ).fetchone()
-                if delivery is None or copy.copy_id not in json.loads(delivery[0]):
+                delivered = delivered_by_position.get((copy.topic, copy.partition, copy.offset))
+                if delivered is None or copy.copy_id not in delivered:
                     raise ValueError(f"published copy {copy!r} is not an expected copy of a delivered record")
             if published_identity_ids != expected_published_identity_ids:
                 raise UnsupportedRecoveryTransformError(
@@ -1616,24 +1618,15 @@ class RecoveryLedger:
                         f"already-handled duplicate {duplicate!r} references committed copy "
                         f"{committed!r} that was not published by flush {attempt.flush_id}"
                     )
-                delivery = conn.execute(
-                    """
-                    SELECT copies_json FROM deliveries
-                    WHERE scope_key = ? AND topic = ? AND partition_id = ?
-                      AND offset_value = ? AND kind = 'record'
-                    """,
-                    (token.scope.key, duplicate.topic, duplicate.partition, duplicate.offset),
-                ).fetchone()
-                if delivery is None or duplicate.copy_id not in json.loads(delivery[0]):
+                delivered = delivered_by_position.get((duplicate.topic, duplicate.partition, duplicate.offset))
+                if delivered is None or duplicate.copy_id not in delivered:
                     raise ValueError(
                         f"already-handled copy {duplicate!r} is not an expected copy of a delivered record"
                     )
                 handled_ids.add(duplicate_key)
                 handled_identity_ids.add(duplicate_identity_key)
-            for topic, partition, offset, copies_json in self._deliveries_in_ranges(
-                conn, token.scope.key, stored_ranges
-            ):
-                for copy_id in json.loads(copies_json):
+            for topic, partition, offset, copies in range_deliveries:
+                for copy_id in copies:
                     if (topic, partition, offset, copy_id) in published_ids:
                         continue
                     if (topic, partition, offset, copy_id) in handled_ids:
