@@ -52,6 +52,7 @@ REASON_INVALID_COPY_ID = "invalid_copy_id"
 REASON_MISSING_TEAM_ID = "missing_team_id"
 REASON_INVALID_TEAM_ID = "invalid_team_id"
 REASON_RESERVED_COLUMN = "reserved_column"
+REASON_INCOMPATIBLE_SCHEMA = "incompatible_schema"
 
 REASON_MISSING_RECEIPT = "missing_receipt"
 REASON_MISSING_PRESENCE = "missing_presence"
@@ -375,6 +376,8 @@ class StagedConversionBuffer:
     def __init__(self) -> None:
         self._tables: list[pa.Table] = []
         self._rejections: list[str | None] = []
+        self._schema_conflict = False
+        self._incompatible_rows = 0
 
     def add(self, conversion: StagedConversion) -> None:
         if not isinstance(conversion, StagedConversion):
@@ -383,17 +386,41 @@ class StagedConversionBuffer:
             self._tables.append(conversion.table)
         self._rejections.extend(conversion.rejections)
 
+    def clear(self) -> None:
+        self._tables.clear()
+        self._rejections.clear()
+        self._schema_conflict = False
+        self._incompatible_rows = 0
+
     def consolidate(self) -> StagedConversion:
-        if len(self._tables) == 1:
-            table = self._tables[0]
-        elif self._tables:
-            table = pa.concat_tables(self._tables, promote_options="default")
-        else:
-            table = None
-        counts = Counter(reason for reason in self._rejections if reason is not None)
+        table = None
+        if self._tables:
+            if self._schema_conflict:
+                self._incompatible_rows = sum(table.num_rows for table in self._tables)
+                table = self._tables[0]
+            elif len(self._tables) == 1:
+                table = self._tables[0]
+            else:
+                try:
+                    table = pa.concat_tables(self._tables, promote_options="default")
+                except (pa.ArrowException, ValueError):
+                    self._schema_conflict = True
+                    self._incompatible_rows = sum(table.num_rows for table in self._tables)
+                    table = self._tables[0]
+        rejections = self._effective_rejections()
+        counts = Counter(reason for reason in rejections if reason is not None)
         if table is not None and counts:
             table = _attach_rejection_marker(table, counts)
-        return StagedConversion(table=table, rejections=tuple(self._rejections))
+        return StagedConversion(table=table, rejections=rejections)
+
+    def _effective_rejections(self) -> tuple[str | None, ...]:
+        if not self._schema_conflict:
+            return tuple(self._rejections)
+        rejections = [reason if reason is not None else REASON_INCOMPATIBLE_SCHEMA for reason in self._rejections]
+        incompatible = sum(1 for reason in rejections if reason == REASON_INCOMPATIBLE_SCHEMA)
+        if incompatible < self._incompatible_rows:
+            rejections.extend([REASON_INCOMPATIBLE_SCHEMA] * (self._incompatible_rows - incompatible))
+        return tuple(rejections)
 
 
 def _coerce_receipt(raw: Receipt | Mapping[str, object]) -> Receipt | None:

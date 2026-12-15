@@ -2915,6 +2915,67 @@ class TestStagedSink:
         finally:
             inner.close()
 
+    def test_incompatible_schema_across_polls_holds_through_flush(self, hog_stack, client):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        buffer = staged.StagedConversionBuffer()
+        buffer.add(
+            staged.convert(
+                [
+                    orjson.dumps(
+                        {
+                            "uuid": "a",
+                            "event": "e",
+                            "team_id": 7,
+                            "source_id": "s1",
+                            "copy_id": "c1",
+                            "extra": 1,
+                        }
+                    )
+                ]
+            )
+        )
+        buffer.add(
+            staged.convert(
+                [
+                    orjson.dumps(
+                        {
+                            "uuid": "b",
+                            "event": "e",
+                            "team_id": 7,
+                            "source_id": "s2",
+                            "copy_id": "c2",
+                            "extra": True,
+                        }
+                    )
+                ]
+            )
+        )
+        consolidated = buffer.consolidate()
+        assert consolidated.table is not None
+        assert consolidated.rejection_counts() == {staged.REASON_INCOMPATIBLE_SCHEMA: 2}
+
+        sink = staged.StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        kafka = MagicMock()
+        try:
+            with pytest.raises(staged.StagingConversionHeld) as held:
+                _flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    consolidated.table,
+                    100,
+                    2,
+                    {("events_json", 0): (0, 1)},
+                    1.0,
+                )
+            assert held.value.hold_reason == "staging_conversion"
+            assert "incompatible_schema=2" in str(held.value)
+            kafka.commit.assert_not_called()
+            assert _snapshots(client, cfg) == []
+        finally:
+            inner.close()
+
     def test_staged_null_object_prefix_holds_through_flush_without_offset_commit(self, hog_stack, client):
         from pyhoglake import ops
 

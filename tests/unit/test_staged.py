@@ -391,6 +391,26 @@ class TestStagedConversion:
             sink.write(only)
         assert inner.writes == []
 
+    def test_conversion_buffer_holds_incompatible_schema_across_polls(self):
+        inner = _FakeSink()
+        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        buffer = staged.StagedConversionBuffer()
+        buffer.add(staged.convert([_message(source_id="s1", copy_id="c1", extra=1)]))
+        buffer.add(staged.convert([_message(source_id="s2", copy_id="c2", extra=True)]))
+
+        consolidated = buffer.consolidate()
+
+        assert consolidated.rejection_counts() == {staged.REASON_INCOMPATIBLE_SCHEMA: 2}
+        assert consolidated.table is not None
+        assert consolidated.table.column(staged.REJECTIONS_COLUMN).to_pylist() == ["incompatible_schema=2"]
+        assert (consolidated.table.schema.metadata or {})[staged.REJECTIONS_METADATA_KEY] == (
+            b'{"incompatible_schema":2}'
+        )
+        for candidate in (consolidated, consolidated.table):
+            with pytest.raises(staged.StagingConversionHeld, match="incompatible_schema=2"):
+                sink.write(candidate)
+        assert inner.writes == []
+
     def test_empty_input(self):
         result = staged.convert([])
 
