@@ -2825,6 +2825,7 @@ class TestRecoveryLedgerLive:
                     commit_key=key,
                     expected_table_uuid=scope.generation,
                     require_all_rows=True,
+                    on_commit_submit=lambda: ctrl.mark_submitted(attempt),
                 )
                 == 3
             )
@@ -2863,6 +2864,7 @@ class TestRecoveryLedgerLive:
             planned = [PublishedCopy(topic, 0, 20, f"{topic}:0:20"), PublishedCopy(topic, 0, 21, f"{topic}:0:21")]
             key = sink.commit_key(scope, ranges, planned_copies=planned)
             attempt = ctrl.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
+            ctrl.mark_submitted(attempt)
             # No commit reached the server: a real 404 cannot prove abort.
             assert sink.reconcile_commit(scope, attempt) == "unknown"
         finally:
@@ -2872,6 +2874,148 @@ class TestRecoveryLedgerLive:
         ledger = RecoveryLedger(state)
         assert len(ledger.pending_flushes(scope)) == 1
         ledger.close()
+
+    def test_restart_after_hard_stop_during_preparation_aborts_and_retries(self, hog_stack, client, tmp_path):
+        from millpond.recovery import PublishedCopy, RecoveryController
+
+        cfg = _fresh()
+        batch = _batch(2)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        sink = HoglakeSink(cfg)
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            ctrl.record_deliveries([(topic, 0, 0), (topic, 0, 1)])
+            scope = ctrl.ensure_bound(sink, batch.schema)
+            ranges = ((topic, 0, 0, 1),)
+            planned = [PublishedCopy(topic, 0, offset, f"{topic}:0:{offset}") for offset in (0, 1)]
+            key = sink.commit_key(scope, ranges, planned_copies=planned)
+            attempt = ctrl.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
+            assert attempt.state == "preparing"
+            # Hard stop during preparation: no catalog commit was submitted.
+            ctrl.close()
+            assert _record_count(client, cfg) == 0
+
+            replacement = HoglakeSink(cfg)
+            try:
+                ctrl2 = RecoveryController.open(state, replacement, "w2", reconcile_wait_s=0)
+                assert ctrl2.ledger.pending_flushes(scope) == []
+                retry = ctrl2.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
+                assert retry.state == "preparing"
+                assert (
+                    replacement.write(
+                        batch,
+                        kafka_offsets=ranges,
+                        commit_key=key,
+                        expected_table_uuid=scope.generation,
+                        require_all_rows=True,
+                        on_commit_submit=lambda: ctrl2.mark_submitted(retry),
+                    )
+                    == 2
+                )
+                ctrl2.commit_flush(retry, published_copies=planned)
+                assert ctrl2.advance_checkpoint(topic, 0) == 2
+                assert _record_count(client, cfg) == 2
+                ctrl2.close()
+            finally:
+                replacement.close()
+        finally:
+            sink.close()
+
+    def test_cold_start_tombstones_persist_before_table_bind_and_advance(self, hog_stack, client, tmp_path):
+        from millpond.recovery import RecoveryController
+
+        cfg = _fresh()
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        sink = HoglakeSink(cfg)
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            assert ctrl.scope is None
+            for offset in range(5):
+                ctrl.record_sparse_range(topic, 0, first_offset=offset, last_offset=offset, source_confirmed=True)
+            bootstrap_key = sink.recovery_bootstrap_key()
+            assert ctrl.ledger.bootstrap_sparse_ranges(bootstrap_key) == [(topic, 0, 0, 4)]
+            assert ctrl._buffered == []
+            ctrl.close()
+
+            replacement = HoglakeSink(cfg)
+            try:
+                ctrl2 = RecoveryController.open(state, replacement, "w2", reconcile_wait_s=0)
+                assert ctrl2.scope is None
+                ctrl2.record_sparse_range(topic, 0, first_offset=5, last_offset=5, source_confirmed=True)
+                assert ctrl2.ledger.bootstrap_sparse_ranges(bootstrap_key) == [(topic, 0, 0, 5)]
+                batch = _batch(1)
+                kafka = MagicMock()
+                _flush(
+                    replacement,
+                    cfg,
+                    kafka,
+                    batch,
+                    batch.nbytes,
+                    1,
+                    {(topic, 0): (0, 6)},
+                    1.0,
+                    "size",
+                    recovery=ctrl2,
+                    pending_deliveries=[(topic, 0, 6)],
+                )
+                assert ctrl2.checkpoint(topic, 0).committed_offset == 7
+                assert ctrl2.ledger.bootstrap_sparse_ranges(bootstrap_key) == []
+                assert _record_count(client, cfg) == 1
+                ctrl2.close()
+            finally:
+                replacement.close()
+        finally:
+            sink.close()
+
+    def test_flush_after_success_aborts_on_reserved_column_refusal(self, hog_stack, client, tmp_path):
+        from millpond.recovery import RecoveryController
+
+        cfg = _fresh()
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        sink = HoglakeSink(cfg)
+        ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+        kafka = MagicMock()
+        try:
+            good = _batch(1)
+            _flush(
+                sink,
+                cfg,
+                kafka,
+                good,
+                good.nbytes,
+                1,
+                {(topic, 0): (0, 0)},
+                1.0,
+                "size",
+                recovery=ctrl,
+                pending_deliveries=[(topic, 0, 0)],
+            )
+            assert ctrl.checkpoint(topic, 0).committed_offset == 1
+            bad = _batch(1, extra_cols={"_inserted_at": [datetime.now(UTC)]})
+            with pytest.raises(ValueError, match="Hoglake-reserved"):
+                _flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    bad,
+                    bad.nbytes,
+                    1,
+                    {(topic, 0): (1, 1)},
+                    1.0,
+                    "size",
+                    recovery=ctrl,
+                    pending_deliveries=[(topic, 0, 1)],
+                )
+            assert ctrl.ledger.pending_flushes(ctrl.scope) == []
+            assert ctrl.checkpoint(topic, 0).committed_offset == 1
+            assert sink.last_write_was_pre_submit() is True
+            assert _record_count(client, cfg) == 1
+        finally:
+            ctrl.close()
+            sink.close()
 
     def test_recreated_table_scope_does_not_credit_predecessor(self, hog_stack, client, tmp_path):
         from millpond.recovery import PublishedCopy, RecoveryController, RecoveryLedger
@@ -2889,7 +3033,15 @@ class TestRecoveryLedgerLive:
             planned = [PublishedCopy(topic, 0, offset, f"{topic}:0:{offset}") for offset in (30, 31, 32)]
             old_key = sink.commit_key(old_scope, ranges, planned_copies=planned)
             old_attempt = ctrl.begin_flush(ranges, commit_key=old_key, planned_copies=planned, exact=True)
-            assert sink.write(batch, kafka_offsets=ranges, commit_key=old_key) == 3
+            assert (
+                sink.write(
+                    batch,
+                    kafka_offsets=ranges,
+                    commit_key=old_key,
+                    on_commit_submit=lambda: ctrl.mark_submitted(old_attempt),
+                )
+                == 3
+            )
             assert _record_count(client, cfg) == 3
             # Crash after commit, before the ledger recorded it; then the
             # table is dropped and recreated under the same name.
@@ -2913,7 +3065,15 @@ class TestRecoveryLedgerLive:
                 new_attempt = new_ctrl.begin_flush(
                     new_ranges, commit_key=new_key, planned_copies=new_planned, exact=True
                 )
-                assert new_sink.write(batch, kafka_offsets=new_ranges, commit_key=new_key) == 3
+                assert (
+                    new_sink.write(
+                        batch,
+                        kafka_offsets=new_ranges,
+                        commit_key=new_key,
+                        on_commit_submit=lambda: new_ctrl.mark_submitted(new_attempt),
+                    )
+                    == 3
+                )
                 new_ctrl.commit_flush(new_attempt, published_copies=new_planned)
                 assert new_ctrl.advance_checkpoint(topic, 0) == 33
                 assert _record_count(client, cfg) == 3

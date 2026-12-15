@@ -24,6 +24,7 @@ from millpond.recovery import (
     RecoveryLedger,
     SealedSelection,
     UnsupportedRecoveryTransformError,
+    _derive_legacy_commit_key,
     derive_commit_key,
     deterministic_copy_id,
 )
@@ -63,6 +64,9 @@ class _FakeSink:
     def destination_scope(self):
         return self.scope
 
+    def recovery_bootstrap_key(self):
+        return "fake-bootstrap"
+
     def resolve_recovery_scope(self, batch_schema=None):
         return self.scope
 
@@ -99,6 +103,9 @@ class _FakeSink:
         if self.write_error is not None:
             raise self.write_error
         self.pre_submit = False
+        on_submit = kwargs.get("on_commit_submit")
+        if on_submit is not None:
+            on_submit()
         if self.write_rows is None:
             return len(batch)
         return self.write_rows
@@ -145,6 +152,7 @@ def _mark_committed(
 ) -> PublishedCopy:
     copy = _copy(topic, partition, offset, copy_id)
     attempt = ledger.begin_flush(token, [(topic, partition, offset, offset)], planned_copies=[copy], exact=True)
+    ledger.mark_submitted(token, attempt)
     ledger.mark_committed(token, attempt, published_copies=[copy])
     return copy
 
@@ -201,7 +209,7 @@ class TestOwnershipFencing:
         with pytest.raises(AlreadyCommittedError):
             ledger.begin_flush(token, [("events", 0, 10, 20)])
         allowed = ledger.begin_flush(token, [("events", 0, 11, 25)], planned_copies=[], exact=True)
-        assert allowed.state == "pending"
+        assert allowed.state == "preparing"
         ledger.close()
 
     def test_pending_flush_rejects_different_plan_key_or_exactness(self, tmp_path):
@@ -248,7 +256,7 @@ class TestOwnershipFencing:
             ledger.begin_flush(token, [("events", 0, 15, 25)], exact=True)
         # A disjoint range is still allowed.
         other = ledger.begin_flush(token, [("events", 0, 21, 30)], exact=True)
-        assert other.state == "pending"
+        assert other.state == "preparing"
         ledger.close()
 
 
@@ -330,6 +338,9 @@ class TestCheckpointRecovery:
             SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), expires_at=200.0)
         with pytest.raises(ValueError, match="expiry"):
             SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=10)
+        for bad_expiry in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError, match="finite expiry"):
+                SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=10, expires_at=bad_expiry)
         with pytest.raises(TypeError):
             SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=10, expires_at=200.0).matches(
                 team_id=7, copy_id="c1", source_clock_us=10
@@ -908,6 +919,8 @@ class TestCommitReconciliation:
         copy = _copy("events", 0, 10)
         key = derive_commit_key(scope, [("events", 0, 10, 10)], planned_copies=[copy])
         attempt = ctrl.begin_flush([("events", 0, 10, 10)], commit_key=key, planned_copies=[copy], exact=True)
+        assert attempt.state == "preparing"
+        ctrl.mark_submitted(attempt)
         assert sink.reconcile_calls == []
         ctrl.close()
 
@@ -922,6 +935,62 @@ class TestCommitReconciliation:
         assert sink2.writes == []
         ctrl2.close()
 
+    def test_hard_stop_during_preparation_aborts_without_receipt_lookup(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope)
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        ctrl.ensure_bound(sink)
+        ctrl.record_delivery("events", 0, 10)
+        copy = _copy("events", 0, 10)
+        attempt = ctrl.begin_flush([("events", 0, 10, 10)], planned_copies=[copy], exact=True)
+        assert attempt.state == "preparing"
+        # Simulate a hard stop during schema work/upload: no catalog call,
+        # no receipt, state still preparing.
+        ctrl.close()
+
+        sink2 = _FakeSink(scope, outcomes=["unknown"])
+        ctrl2 = RecoveryController.open(tmp_path / "state.db", sink2, "w2", reconcile_wait_s=0)
+        assert sink2.reconcile_calls == []
+        assert ctrl2.ledger.pending_flushes(scope) == []
+        retry = ctrl2.begin_flush([("events", 0, 10, 10)], planned_copies=[copy], exact=True)
+        assert retry.state == "preparing"
+        ctrl2.close()
+
+    def test_uncertain_attempt_cannot_be_locally_aborted(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(scope, "w1")
+        attempt = ledger.begin_flush(token, [("events", 0, 10, 10)], exact=True)
+        ledger.mark_submitted(token, attempt)
+        with pytest.raises(OutcomeConflictError, match="uncertain"):
+            ledger.mark_aborted(token, attempt)
+        assert ledger.pending_flushes(scope)[0].state == "uncertain"
+        ledger.mark_aborted(token, attempt, verified_not_committed=True)
+        assert ledger.pending_flushes(scope) == []
+        ledger.close()
+
+    def test_legacy_pending_commit_key_reconciles(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope, outcomes=["committed"])
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        ctrl.ensure_bound(sink)
+        ctrl.record_delivery("events", 0, 10)
+        copy = _copy("events", 0, 10)
+        ranges = [("events", 0, 10, 10)]
+        legacy_key = _derive_legacy_commit_key(scope, ranges, planned_copies=[copy])
+        attempt = ctrl.begin_flush(ranges, commit_key=legacy_key, planned_copies=[copy], exact=True)
+        ctrl.mark_submitted(attempt)
+        ctrl.close()
+
+        sink2 = _FakeSink(scope, outcomes=["committed"])
+        ctrl2 = RecoveryController.open(tmp_path / "state.db", sink2, "w2", reconcile_wait_s=0)
+        assert [a.flush_id for a in sink2.reconcile_calls] == [attempt.flush_id]
+        assert ctrl2.ledger.pending_flushes(scope) == []
+        assert ctrl2.checkpoint("events", 0).committed_offset == 11
+        ctrl2.close()
+
     def test_uncommitted_pending_aborts_and_retry_writes_once(self, tmp_path):
         scope = _scope()
         ledger = RecoveryLedger(tmp_path / "state.db")
@@ -931,7 +1000,8 @@ class TestCommitReconciliation:
         ctrl.record_delivery("events", 0, 10)
         copy = _copy("events", 0, 10)
         key = derive_commit_key(scope, [("events", 0, 10, 10)], planned_copies=[copy])
-        ctrl.begin_flush([("events", 0, 10, 10)], commit_key=key, planned_copies=[copy], exact=True)
+        attempt = ctrl.begin_flush([("events", 0, 10, 10)], commit_key=key, planned_copies=[copy], exact=True)
+        ctrl.mark_submitted(attempt)
         ctrl.close()
 
         sink2 = _FakeSink(scope, outcomes=["not_committed"])
@@ -951,7 +1021,8 @@ class TestCommitReconciliation:
         sink = _FakeSink(scope)
         ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
         ctrl.ensure_bound(sink)
-        ctrl.begin_flush([("events", 0, 1, 2)], commit_key="key-1")
+        attempt = ctrl.begin_flush([("events", 0, 1, 2)], commit_key="key-1")
+        ctrl.mark_submitted(attempt)
         ctrl.close()
 
         sink2 = _FakeSink(scope, outcomes=["unknown"])
@@ -964,7 +1035,8 @@ class TestCommitReconciliation:
         sink = _FakeSink(scope)
         ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
         ctrl.ensure_bound(sink)
-        ctrl.begin_flush([("events", 0, 1, 2)], commit_key="key-1")
+        attempt = ctrl.begin_flush([("events", 0, 1, 2)], commit_key="key-1")
+        ctrl.mark_submitted(attempt)
         ctrl.close()
 
         sink2 = _FakeSink(scope, outcomes=[RuntimeError("catalog down")])
@@ -977,7 +1049,8 @@ class TestCommitReconciliation:
         sink = _FakeSink(scope, outcomes=["committed"])
         ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
         ctrl.ensure_bound(sink)
-        ctrl.begin_flush([("events", 0, 1, 2)], commit_key="key-1")
+        attempt = ctrl.begin_flush([("events", 0, 1, 2)], commit_key="key-1")
+        ctrl.mark_submitted(attempt)
         ctrl.close()
 
         sink2 = _FakeSink(scope, outcomes=["committed"])
@@ -1327,7 +1400,14 @@ class TestHoglakeCommitReconciliation:
         sink._prepared = {"appends": [{"expected_table_uuid": "gen-1"}]}
         sink._prepared_offsets = (("events", 0, 10, 10),)
         sink._prepared_sends = 0
-        sink._commit_prepared = MagicMock(return_value=3)
+
+        def commit(*, on_commit_submit=None):
+            if on_commit_submit is not None:
+                on_commit_submit()
+            sink._last_write_pre_submit = False
+            return 3
+
+        sink._commit_prepared = MagicMock(side_effect=commit)
         batch = pa.table({"a": [1]})
         with pytest.raises(DestinationChangedError, match="prepared payload targets"):
             sink.write(
@@ -1344,7 +1424,7 @@ class TestHoglakeCommitReconciliation:
             )
             == 3
         )
-        sink._commit_prepared.assert_called_once_with()
+        sink._commit_prepared.assert_called_once_with(on_commit_submit=None)
         assert sink.last_write_was_pre_submit() is False
 
     def test_commit_key_matches_the_existing_flush_key(self):
@@ -1365,6 +1445,63 @@ class TestHoglakeCommitReconciliation:
         assert key_a != key_b
         assert key_a == derive_commit_key(scope, offsets, planned_copies=plan_a)
 
+    def test_commit_key_encoding_is_unambiguous_for_copy_ids_with_delimiters(self):
+        scope = _scope()
+        ranges = [("events", 0, 1, 2)]
+        single = PublishedCopy("events", 0, 1, "a\ncopy:events:0:2:b")
+        split = [PublishedCopy("events", 0, 1, "a"), PublishedCopy("events", 0, 2, "b")]
+        # The old newline-delimited encoding aliases these two plans.
+        assert _derive_legacy_commit_key(scope, ranges, planned_copies=[single]) == (
+            _derive_legacy_commit_key(scope, ranges, planned_copies=split)
+        )
+        assert derive_commit_key(scope, ranges, planned_copies=[single]) != derive_commit_key(
+            scope, ranges, planned_copies=split
+        )
+
+    def test_reserved_column_refusal_resets_outcome_flags_before_validation(self):
+        from millpond.hoglake import HoglakeSink
+
+        sink = object.__new__(HoglakeSink)
+        sink._last_write_replayed = True
+        sink._last_write_pre_submit = False
+        sink._last_write_definitively_refused = True
+        with pytest.raises(ValueError, match="Hoglake-reserved"):
+            sink.write(pa.table({"_inserted_at": [1]}))
+        assert sink.last_write_was_pre_submit() is True
+        assert sink.last_write_was_definitive_refusal() is False
+        assert sink.last_write_was_replay() is False
+
+    def test_commit_prepared_calls_submit_hook_before_catalog_request(self):
+        from millpond.hoglake import HoglakeSink
+
+        sink = object.__new__(HoglakeSink)
+        sink._prepared = {"appends": [{"files": []}]}
+        sink._prepared_rows = 1
+        sink._prepared_sends = 0
+        sink._last_write_pre_submit = True
+        sink._monotonic = lambda: 0.0
+        sink._table = None
+        sink._catalog = MagicMock()
+        sink._catalog.commit_prepared.side_effect = RuntimeError("catalog down")
+        seen = []
+
+        def on_submit():
+            seen.append(sink.last_write_was_pre_submit())
+
+        with pytest.raises(RuntimeError, match="catalog down"):
+            sink._commit_prepared(on_commit_submit=on_submit)
+        assert seen == [True]
+        assert sink.last_write_was_pre_submit() is False
+        sink._catalog.commit_prepared.assert_called_once()
+
+    def test_recovery_capability_must_be_advertised(self):
+        from millpond.hoglake import HoglakeSinkError
+
+        sink = self._sink(capabilities=())
+        with pytest.raises(HoglakeSinkError, match="idempotent-append-v1"):
+            sink.require_recovery_capabilities()
+        self._sink().require_recovery_capabilities()
+
 
 class TestRecoveryMessagePosition:
     def _msg(self, topic, partition, offset):
@@ -1381,6 +1518,15 @@ class TestRecoveryMessagePosition:
         recovery.record_sparse_range.assert_called_once_with(
             "events", 0, first_offset=10, last_offset=12, source_confirmed=True
         )
+        assert expected == {("events", 0): 14}
+
+    def test_gap_spans_can_be_collected_for_one_poll_batch(self):
+        recovery = MagicMock()
+        expected = {("events", 0): 10}
+        spans = []
+        assert _recovery_message_position(recovery, self._msg("events", 0, 13), expected, sparse_spans=spans) is True
+        assert spans == [("events", 0, 10, 12)]
+        recovery.record_sparse_range.assert_not_called()
         assert expected == {("events", 0): 14}
 
     def test_contiguous_position_records_no_sparse(self):
@@ -1442,7 +1588,7 @@ class TestMainFlushRecoveryPath:
         assert ledger.pending_flushes(scope) == []
         # The same range can be retried after the pre-submit failure.
         retry = ctrl.begin_flush([("events", 0, 10, 10)], planned_copies=[_copy("events", 0, 10)], exact=True)
-        assert retry.state == "pending"
+        assert retry.state == "preparing"
         ctrl.close()
 
     def test_flush_aborts_hold_after_prior_submitted_write_despite_stale_flag(self, tmp_path):
@@ -1468,6 +1614,7 @@ class TestMainFlushRecoveryPath:
                 pending_deliveries=[("events", 0, 10)],
             )
         assert ctrl.checkpoint("events", 0).committed_offset == 11
+
         # A held flush never submits anything, even if the sink still
         # exposes the previous successful write's submitted flag.
         def hold_after_success(batch, **kwargs):
@@ -1507,6 +1654,9 @@ class TestMainFlushRecoveryPath:
 
         def refuse(batch, **kwargs):
             sink.pre_submit = False
+            on_submit = kwargs.get("on_commit_submit")
+            if on_submit is not None:
+                on_submit()
             sink.definitive_refusal = True
             raise Refused("server rejected the commit")
 
@@ -1575,6 +1725,9 @@ class TestMainFlushRecoveryPath:
             nonlocal calls
             calls += 1
             sink.pre_submit = False
+            on_submit = kwargs.get("on_commit_submit")
+            if on_submit is not None:
+                on_submit()
             if calls == 1:
                 sink.definitive_refusal = False
                 raise LostResponse("commit response lost")
@@ -1605,7 +1758,7 @@ class TestMainFlushRecoveryPath:
             )
         assert calls == 2
         pending = ledger.pending_flushes(scope)
-        assert len(pending) == 1 and pending[0].state == "pending"
+        assert len(pending) == 1 and pending[0].state == "uncertain"
         ctrl.close()
 
     def test_flush_does_not_abort_after_commit_was_submitted(self, tmp_path):
@@ -1618,6 +1771,9 @@ class TestMainFlushRecoveryPath:
 
         def fail_after_submit(batch, **kwargs):
             sink.pre_submit = False
+            on_submit = kwargs.get("on_commit_submit")
+            if on_submit is not None:
+                on_submit()
             raise SubmittedFailure("lost response")
 
         sink.write = fail_after_submit
@@ -1725,3 +1881,44 @@ class TestMainFlushRecoveryPath:
         assert ctrl.checkpoint("events", 0).committed_offset == 11
         assert ledger.is_committed(scope, "events", 0, 10)
         ctrl.close()
+
+
+class TestBootstrapSparseEvidence:
+    def test_unbound_sparse_spans_are_coalesced_persisted_and_migrated(self, tmp_path):
+        state = tmp_path / "state.db"
+        sink = _FakeSink(None)
+        ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+        for offset in range(100):
+            ctrl.record_sparse_range("events", 0, first_offset=offset, last_offset=offset, source_confirmed=True)
+        assert ctrl.token is None
+        assert ctrl._buffered == []
+        assert ctrl.ledger.bootstrap_sparse_ranges("fake-bootstrap") == [("events", 0, 0, 99)]
+        ctrl.close()
+
+        sink2 = _FakeSink(None)
+        ctrl2 = RecoveryController.open(state, sink2, "w2", reconcile_wait_s=0)
+        ctrl2.record_sparse_range("events", 0, first_offset=100, last_offset=100, source_confirmed=True)
+        assert ctrl2.ledger.bootstrap_sparse_ranges("fake-bootstrap") == [("events", 0, 0, 100)]
+        sink2.scope = _scope()
+        scope = ctrl2.ensure_bound(sink2)
+        assert ctrl2.ledger.bootstrap_sparse_ranges("fake-bootstrap") == []
+        assert ctrl2.ledger.checkpoint(scope, "events", 0).committed_offset == 0
+        assert ctrl2.advance_checkpoint("events", 0) == 101
+        ctrl2.close()
+
+    def test_batched_sparse_ranges_use_one_transaction(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        statements = []
+        ledger._conn.set_trace_callback(statements.append)
+        ledger.record_sparse_ranges(
+            token,
+            [("events", 0, 5, 5), ("events", 0, 6, 7), ("events", 0, 9, 10), ("events", 1, 1, 1)],
+            source_confirmed=True,
+        )
+        ledger._conn.set_trace_callback(None)
+        assert sum(1 for stmt in statements if stmt.strip().upper().startswith("BEGIN")) == 1
+        assert ledger._conn.execute(
+            "SELECT partition_id, first_offset, last_offset FROM sparse_ranges ORDER BY partition_id, first_offset"
+        ).fetchall() == [(0, 5, 7), (0, 9, 10), (1, 1, 1)]
+        ledger.close()

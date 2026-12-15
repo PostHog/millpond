@@ -415,6 +415,21 @@ class TestRecoveryLedgerRestartE2E:
             finally:
                 consumer.close()
 
+        def bootstrap_sparse_rows() -> list[tuple[str, int, int, int]]:
+            if not state.exists():
+                return []
+            try:
+                conn = sqlite3.connect(f"file:{state}?mode=ro", uri=True)
+                try:
+                    return conn.execute(
+                        "SELECT topic, partition_id, first_offset, last_offset "
+                        "FROM bootstrap_sparse_ranges ORDER BY topic, partition_id, first_offset"
+                    ).fetchall()
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                return []
+
         env = _millpond_env(
             KAFKA_TOPIC=topic,
             POD_NAME="millpond-hog-e2e-recovery-0",
@@ -435,7 +450,7 @@ class TestRecoveryLedgerRestartE2E:
         )
         log_path = tmp_path / "millpond-recovery.log"
 
-        def run_until(expected_rows: int, expected_checkpoint: int) -> None:
+        def run_until(expected_rows: int, expected_checkpoint: int, *, after_start=None) -> None:
             proc = subprocess.Popen(
                 [sys.executable, "-m", "millpond.main"],
                 cwd=str(REPO_ROOT),
@@ -444,6 +459,8 @@ class TestRecoveryLedgerRestartE2E:
                 stderr=subprocess.STDOUT,
             )
             try:
+                if after_start is not None:
+                    after_start(proc)
                 deadline = time.monotonic() + 120
                 while time.monotonic() < deadline:
                     if proc.poll() is not None:
@@ -472,13 +489,29 @@ class TestRecoveryLedgerRestartE2E:
                     proc.kill()
 
         try:
-            # A tombstone inside the first batch is ignored by conversion;
-            # the ledger must record it as source-confirmed sparse so the
-            # checkpoint can still advance over every offset.
-            produce(10, 0, tombstone_first=True)
-            run_until(10, 11)
+            # A tombstone that arrives before the destination table exists
+            # must be persisted durably before any row binds the scope.
+            produce(0, 0, tombstone_first=True)
+
+            def produce_rows_after_bootstrap_persisted(proc) -> None:
+                deadline = time.monotonic() + 120
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        pytest.fail(f"millpond exited early ({proc.returncode}); log:\n{log_path.read_text()[-6000:]}")
+                    if bootstrap_sparse_rows() == [(topic, 0, 0, 0)]:
+                        break
+                    time.sleep(0.5)
+                else:
+                    pytest.fail(
+                        f"timed out waiting for durable cold-start tombstone; "
+                        f"bootstrap={bootstrap_sparse_rows()}; log:\n{log_path.read_text()[-6000:]}"
+                    )
+                produce(10, 1)
+
+            run_until(10, 11, after_start=produce_rows_after_bootstrap_persisted)
             assert _count_in(client, catalog, namespace, table) == 10
             assert kafka_committed_offset() == 11
+            assert bootstrap_sparse_rows() == []
 
             # A tombstone-only poll has no Hoglake append. The sparse
             # prefix must still advance the ledger and commit to Kafka.

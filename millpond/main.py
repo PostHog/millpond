@@ -1094,6 +1094,12 @@ def _flush(
     if recovery is not None:
         write_kwargs["expected_table_uuid"] = recovery.scope.generation
         write_kwargs["require_all_rows"] = True
+        if attempt is not None:
+
+            def mark_submitted(_attempt=attempt):
+                recovery.mark_submitted(_attempt)
+
+            write_kwargs["on_commit_submit"] = mark_submitted
     uncertain_submission = False
 
     def note_write_failure(_exc):
@@ -1136,7 +1142,7 @@ def _flush(
                 )
             ):
                 try:
-                    recovery.abort_flush(attempt)
+                    recovery.abort_flush(attempt, verified_not_committed=bool(definitive))
                 except Exception:
                     log.warning(
                         "Could not abort recovery attempt %s after a pre-submit failure",
@@ -1243,7 +1249,13 @@ def _update_lag_metrics(kafka, admin, tp_offsets, auto_offset_reset):
         metrics.consumer_lag.labels(partition=str(partition)).set(max(0, high - position))
 
 
-def _recovery_message_position(recovery, msg, expected_offsets: dict[tuple[str, int], int]) -> bool:
+def _recovery_message_position(
+    recovery,
+    msg,
+    expected_offsets: dict[tuple[str, int], int],
+    *,
+    sparse_spans: list[tuple[str, int, int, int]] | None = None,
+) -> bool:
     """Validate a delivered record's offset and record source-confirmed gaps."""
     topic = msg.topic()
     partition = msg.partition()
@@ -1268,13 +1280,16 @@ def _recovery_message_position(recovery, msg, expected_offsets: dict[tuple[str, 
         # The broker's fetch position was validated and it returned the
         # next visible record at `offset`; the intervening positions have
         # no deliverable record (transaction marker or compaction gap).
-        recovery.record_sparse_range(
-            topic,
-            partition,
-            first_offset=expected,
-            last_offset=offset - 1,
-            source_confirmed=True,
-        )
+        if sparse_spans is not None:
+            sparse_spans.append((topic, partition, expected, offset - 1))
+        else:
+            recovery.record_sparse_range(
+                topic,
+                partition,
+                first_offset=expected,
+                last_offset=offset - 1,
+                source_confirmed=True,
+            )
         sparse = True
     expected_offsets[key] = offset + 1
     return sparse
@@ -1482,6 +1497,9 @@ def main():
         sink = sink_mod.make_sink(cfg, stream_identity=stream_identity)
         log.info("Sink ready: destination=%s table=%s", cfg.destination, cfg.table_label)
         if cfg.recovery_state_path:
+            require_capabilities = getattr(sink, "require_recovery_capabilities", None)
+            if require_capabilities is not None:
+                require_capabilities()
             recovery = recovery_mod.RecoveryController.open(
                 cfg.recovery_state_path,
                 sink,
@@ -1554,6 +1572,7 @@ def main():
 
             if msgs:
                 values = []
+                sparse_spans: list[tuple[str, int, int, int]] = []
                 for msg in msgs:
                     if msg.error():
                         metrics.errors_total.labels(type="kafka").inc()
@@ -1566,7 +1585,7 @@ def main():
                         continue
                     metrics.records_consumed_total.labels(partition=str(msg.partition())).inc()
                     if recovery is not None:
-                        if _recovery_message_position(recovery, msg, expected_offsets):
+                        if _recovery_message_position(recovery, msg, expected_offsets, sparse_spans=sparse_spans):
                             sparse_progress.add((msg.topic(), msg.partition()))
                     if msg.value() is not None:
                         values.append(msg.value())
@@ -1577,14 +1596,10 @@ def main():
                         if recovery is not None:
                             pending_deliveries.append((msg.topic(), msg.partition(), offset))
                     elif recovery is not None:
-                        recovery.record_sparse_range(
-                            msg.topic(),
-                            msg.partition(),
-                            first_offset=msg.offset(),
-                            last_offset=msg.offset(),
-                            source_confirmed=True,
-                        )
+                        sparse_spans.append((msg.topic(), msg.partition(), msg.offset(), msg.offset()))
                         sparse_progress.add((msg.topic(), msg.partition()))
+                if recovery is not None and sparse_spans:
+                    recovery.record_sparse_ranges(sparse_spans, source_confirmed=True)
 
                 if values:
                     table = _convert_batch(values, sink)

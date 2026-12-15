@@ -67,6 +67,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import sqlite3
 import time
 import uuid
@@ -81,6 +82,9 @@ log = logging.getLogger(__name__)
 _COMMIT_NAMESPACE = uuid.UUID("7b0f6f3e-4c4a-5a25-9d2f-1a8f3c6b9e21")
 _SQLITE_INT64_MAX = (1 << 63) - 1
 _VALID_OUTCOMES = frozenset({"committed", "already_handled", "outside_selection", "excluded", "rejected"})
+STATE_PREPARING = "preparing"
+STATE_UNCERTAIN = "uncertain"
+_OPEN_FLUSH_STATES = (STATE_PREPARING, STATE_UNCERTAIN)
 
 
 class FencedError(RuntimeError):
@@ -245,6 +249,12 @@ class SealedSelection:
                 raise ValueError("a temporary sealed selection requires a source-clock cutoff")
             if self.expires_at is None:
                 raise ValueError("a temporary sealed selection requires an expiry")
+            if (
+                isinstance(self.expires_at, bool)
+                or not isinstance(self.expires_at, (int, float))
+                or not math.isfinite(self.expires_at)
+            ):
+                raise ValueError("a temporary sealed selection requires a finite expiry")
             if self.cutoff_us < 0:
                 raise ValueError("a temporary sealed selection cutoff must be non-negative")
 
@@ -285,19 +295,17 @@ def _normalize_ranges(ranges: Iterable[OffsetRange | Sequence[Any]]) -> tuple[Of
     return tuple(sorted(out, key=lambda r: (r.topic, r.partition, r.first, r.last)))
 
 
-def derive_commit_key(
+def _derive_legacy_commit_key(
     scope: DestinationScope,
     ranges: Iterable[OffsetRange | Sequence[Any]],
     *,
     planned_copies: Iterable[PublishedCopy | Sequence[Any]] | None = None,
 ) -> str:
-    """Deterministic commit key scoped to destination and exact ranges.
+    """The original newline-delimited key encoding, kept for pending attempts.
 
-    When ``planned_copies`` is supplied the key also binds the recovery
-    publication plan: a receipt under this key can only belong to a
-    commit whose exact range endpoints and expected copies match this
-    plan.  A legacy filtered writer's receipt uses a different key
-    namespace and cannot satisfy it.
+    Pending attempts written by older writers carry this key and may still
+    have a matching receipt on the destination, so reconciliation accepts
+    it alongside the canonical encoding below.
     """
     normalized = _normalize_ranges(ranges)
     lines = [
@@ -310,6 +318,51 @@ def derive_commit_key(
         lines.extend(f"copy:{c.topic}:{c.partition}:{c.offset}:{c.copy_id}" for c in copies)
     name = "\n".join(lines)
     return str(uuid.uuid5(_COMMIT_NAMESPACE, name))
+
+
+def derive_commit_key(
+    scope: DestinationScope,
+    ranges: Iterable[OffsetRange | Sequence[Any]],
+    *,
+    planned_copies: Iterable[PublishedCopy | Sequence[Any]] | None = None,
+) -> str:
+    """Deterministic commit key scoped to destination and exact ranges.
+
+    When ``planned_copies`` is supplied the key also binds the recovery
+    publication plan: a receipt under this key can only belong to a
+    commit whose exact range endpoints and expected copies match this
+    plan.  The plan is encoded as canonical JSON so arbitrary copy IDs
+    (including delimiters and newlines) cannot alias another plan.  A
+    legacy filtered writer's receipt uses a different key namespace and
+    cannot satisfy it.
+    """
+    normalized = _normalize_ranges(ranges)
+    if planned_copies is None:
+        return _derive_legacy_commit_key(scope, normalized)
+    copies = _normalize_published_copies(planned_copies)
+    payload = {
+        "version": 2,
+        "scope": scope.key,
+        "ranges": [r.to_wire() for r in normalized],
+        "planned_copies": [c.to_wire() for c in copies],
+    }
+    name = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return str(uuid.uuid5(_COMMIT_NAMESPACE, name))
+
+
+def commit_key_matches_plan(
+    scope: DestinationScope,
+    ranges: Iterable[OffsetRange | Sequence[Any]],
+    planned_copies: Iterable[PublishedCopy | Sequence[Any]] | None,
+    commit_key: str | None,
+) -> bool:
+    """Whether ``commit_key`` names this exact plan under a supported encoding."""
+    if commit_key is None:
+        return False
+    expected = derive_commit_key(scope, ranges, planned_copies=planned_copies)
+    if commit_key == expected:
+        return True
+    return commit_key == _derive_legacy_commit_key(scope, ranges, planned_copies=planned_copies)
 
 
 def _flush_key(scope_key: str, ranges: tuple[OffsetRange, ...]) -> str:
@@ -352,6 +405,26 @@ def _offset_spans(offsets: Iterable[int]) -> list[tuple[int, int]]:
         else:
             spans.append((value, value))
     return spans
+
+
+def _coalesce_sparse_spans(spans: Iterable[Sequence[Any]]) -> tuple[tuple[str, int, int, int], ...]:
+    """Validate and merge adjacent/overlapping sparse spans per partition."""
+    parsed: list[tuple[str, int, int, int]] = []
+    for span in spans:
+        if len(span) != 4:
+            raise ValueError(f"invalid sparse span {span!r}")
+        topic, partition, first, last = span
+        offset_range = OffsetRange(str(topic), int(partition), int(first), int(last))
+        parsed.append((offset_range.topic, offset_range.partition, offset_range.first, offset_range.last))
+    parsed.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    merged: list[tuple[str, int, int, int]] = []
+    for topic, partition, first, last in parsed:
+        if merged and merged[-1][0] == topic and merged[-1][1] == partition and first <= merged[-1][3] + 1:
+            previous = merged[-1]
+            merged[-1] = (previous[0], previous[1], previous[2], max(previous[3], last))
+        else:
+            merged.append((topic, partition, first, last))
+    return tuple(merged)
 
 
 class RecoveryLedger:
@@ -464,8 +537,19 @@ class RecoveryLedger:
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (scope_key, topic, partition_id)
                 );
+                CREATE TABLE IF NOT EXISTS bootstrap_sparse_ranges (
+                    bootstrap_key TEXT NOT NULL,
+                    topic TEXT NOT NULL,
+                    partition_id INTEGER NOT NULL,
+                    first_offset INTEGER NOT NULL,
+                    last_offset INTEGER NOT NULL,
+                    PRIMARY KEY (bootstrap_key, topic, partition_id, first_offset, last_offset)
+                );
                 """
         )
+        # Rows written before preparation and uncertain submission were
+        # separate states are uncertain: a commit request may have been sent.
+        self._conn.execute("UPDATE flushes SET state = 'uncertain' WHERE state = 'pending'")
 
     @contextmanager
     def _tx(self):
@@ -528,10 +612,10 @@ class RecoveryLedger:
             SELECT flush_id, ranges_json, commit_key, state, generation,
                    planned_copies_json, exact
             FROM flushes
-            WHERE scope_key = ? AND state = 'pending'
+            WHERE scope_key = ? AND state IN (?, ?)
             ORDER BY created_at, flush_id
             """,
-            (scope.key,),
+            (scope.key, STATE_PREPARING, STATE_UNCERTAIN),
         ).fetchall()
         return [self._attempt_from_row(scope, row) for row in rows]
 
@@ -622,11 +706,11 @@ class RecoveryLedger:
             ).fetchone()
             if existing is not None:
                 state = existing[3]
-                if state == "pending":
+                if state in _OPEN_FLUSH_STATES:
                     stored_planned = _normalize_published_copies(json.loads(existing[5] or "[]"))
                     if existing[2] != commit_key or bool(existing[6]) != bool(exact) or stored_planned != planned:
                         raise OutcomeConflictError(
-                            f"pending flush range {normalized!r} has a different commit key, exactness "
+                            f"open flush range {normalized!r} has a different commit key, exactness "
                             "or publication plan; refusing to reuse it"
                         )
                     return self._attempt_from_row(token.scope, existing)
@@ -653,7 +737,7 @@ class RecoveryLedger:
                 conn.execute(
                     """
                     UPDATE flushes
-                    SET generation = ?, owner_id = ?, commit_key = ?, state = 'pending',
+                    SET generation = ?, owner_id = ?, commit_key = ?, state = ?,
                         planned_copies_json = ?, exact = ?, created_at = ?, resolved_at = NULL
                     WHERE flush_id = ?
                     """,
@@ -661,6 +745,7 @@ class RecoveryLedger:
                         token.generation,
                         token.owner_id,
                         commit_key,
+                        STATE_PREPARING,
                         json.dumps([c.to_wire() for c in planned]),
                         int(exact),
                         now,
@@ -672,7 +757,7 @@ class RecoveryLedger:
                     flush_id=flush_id,
                     ranges=normalized,
                     commit_key=commit_key,
-                    state="pending",
+                    state=STATE_PREPARING,
                     generation=token.generation,
                     planned_copies=planned,
                     exact=exact,
@@ -693,7 +778,7 @@ class RecoveryLedger:
                 INSERT INTO flushes
                     (flush_id, scope_key, flush_key, generation, owner_id, ranges_json,
                      planned_copies_json, exact, commit_key, state, created_at, resolved_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                 """,
                 (
                     flush_id,
@@ -705,6 +790,7 @@ class RecoveryLedger:
                     json.dumps([c.to_wire() for c in planned]),
                     int(exact),
                     commit_key,
+                    STATE_PREPARING,
                     now,
                 ),
             )
@@ -713,7 +799,7 @@ class RecoveryLedger:
                 flush_id=flush_id,
                 ranges=normalized,
                 commit_key=commit_key,
-                state="pending",
+                state=STATE_PREPARING,
                 generation=token.generation,
                 planned_copies=planned,
                 exact=exact,
@@ -902,6 +988,8 @@ class RecoveryLedger:
                 )
             if state == "committed":
                 return
+            if state not in _OPEN_FLUSH_STATES:
+                raise ValueError(f"flush attempt {attempt.flush_id} has invalid state {state!r}")
             published_ids = {(c.topic, c.partition, c.offset, c.copy_id) for c in published}
             plan_ids = {(c.topic, c.partition, c.offset, c.copy_id) for c in stored_plan}
             for copy in published:
@@ -1021,6 +1109,32 @@ class RecoveryLedger:
                     start = end = offset
                 self._merge_deterministic_range(conn, token.scope.key, topic, partition, start, end)
 
+    def mark_submitted(self, token: OwnershipToken, attempt: FlushAttempt) -> None:
+        """Record that the catalog commit call is about to be issued.
+
+        This durable transition separates a hard stop during preparation
+        (``preparing``: no commit request exists, so a replacement may abort
+        and retry) from an uncertain submission (``uncertain``: a request may
+        have reached the catalog and must be reconciled against its receipt).
+        """
+        with self._tx() as conn:
+            self._require_owner(conn, token)
+            row = conn.execute(
+                "SELECT state FROM flushes WHERE flush_id = ? AND scope_key = ?",
+                (attempt.flush_id, token.scope.key),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"unknown flush attempt {attempt.flush_id}")
+            state = row[0]
+            if state == STATE_UNCERTAIN:
+                return
+            if state != STATE_PREPARING:
+                raise ValueError(f"flush attempt {attempt.flush_id} is already {state}")
+            conn.execute(
+                "UPDATE flushes SET state = ? WHERE flush_id = ?",
+                (STATE_UNCERTAIN, attempt.flush_id),
+            )
+
     def mark_unproven(self, token: OwnershipToken, attempt: FlushAttempt) -> None:
         """Resolve an attempt as unproven without crediting any copy.
 
@@ -1042,12 +1156,20 @@ class RecoveryLedger:
                 raise ValueError(f"flush attempt {attempt.flush_id} is already {row[0]}")
             if row[0] == "unproven":
                 return
+            if row[0] not in _OPEN_FLUSH_STATES:
+                raise ValueError(f"flush attempt {attempt.flush_id} has invalid state {row[0]!r}")
             conn.execute(
                 "UPDATE flushes SET state = 'unproven', resolved_at = ? WHERE flush_id = ?",
                 (now, attempt.flush_id),
             )
 
-    def mark_aborted(self, token: OwnershipToken, attempt: FlushAttempt) -> None:
+    def mark_aborted(
+        self,
+        token: OwnershipToken,
+        attempt: FlushAttempt,
+        *,
+        verified_not_committed: bool = False,
+    ) -> None:
         now = self._now()
         with self._tx() as conn:
             self._require_owner(conn, token)
@@ -1061,6 +1183,11 @@ class RecoveryLedger:
                 raise ValueError(f"flush attempt {attempt.flush_id} is already committed")
             if row[0] == "aborted":
                 return
+            if row[0] == STATE_UNCERTAIN and not verified_not_committed:
+                raise OutcomeConflictError(
+                    f"flush attempt {attempt.flush_id} is uncertain; only a definitive "
+                    "reconciliation outcome may abort it"
+                )
             conn.execute(
                 "UPDATE flushes SET state = 'aborted', resolved_at = ? WHERE flush_id = ?",
                 (now, attempt.flush_id),
@@ -1257,6 +1384,95 @@ class RecoveryLedger:
         with self._tx() as conn:
             self._require_owner(conn, token)
             self._record_sparse_range_row(conn, token, topic, partition, first_offset, last_offset, now)
+
+    def record_sparse_ranges(
+        self,
+        token: OwnershipToken,
+        spans: Iterable[Sequence[Any]],
+        *,
+        source_confirmed: bool,
+    ) -> None:
+        if not source_confirmed:
+            raise ValueError("sparse positions require explicit source confirmation")
+        merged = _coalesce_sparse_spans(spans)
+        if not merged:
+            return
+        now = self._now()
+        with self._tx() as conn:
+            self._require_owner(conn, token)
+            for topic, partition, first, last in merged:
+                self._record_sparse_range_row(conn, token, topic, partition, first, last, now)
+
+    def record_bootstrap_sparse(
+        self,
+        bootstrap_key: str,
+        spans: Iterable[Sequence[Any]],
+        *,
+        source_confirmed: bool,
+    ) -> None:
+        """Persist coalesced sparse evidence before a destination scope exists."""
+        if not source_confirmed:
+            raise ValueError("sparse positions require explicit source confirmation")
+        key = str(bootstrap_key)
+        if not key:
+            raise ValueError("bootstrap sparse evidence requires a destination bootstrap key")
+        incoming = _coalesce_sparse_spans(spans)
+        if not incoming:
+            return
+        with self._tx() as conn:
+            existing = conn.execute(
+                """
+                SELECT topic, partition_id, first_offset, last_offset
+                FROM bootstrap_sparse_ranges
+                WHERE bootstrap_key = ?
+                """,
+                (key,),
+            ).fetchall()
+            merged = _coalesce_sparse_spans([*existing, *incoming])
+            conn.execute("DELETE FROM bootstrap_sparse_ranges WHERE bootstrap_key = ?", (key,))
+            for topic, partition, first, last in merged:
+                conn.execute(
+                    """
+                    INSERT INTO bootstrap_sparse_ranges
+                        (bootstrap_key, topic, partition_id, first_offset, last_offset)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (key, topic, partition, first, last),
+                )
+
+    def bootstrap_sparse_ranges(self, bootstrap_key: str) -> list[tuple[str, int, int, int]]:
+        rows = self._conn.execute(
+            """
+            SELECT topic, partition_id, first_offset, last_offset
+            FROM bootstrap_sparse_ranges
+            WHERE bootstrap_key = ?
+            ORDER BY topic, partition_id, first_offset, last_offset
+            """,
+            (str(bootstrap_key),),
+        ).fetchall()
+        return [(str(r[0]), int(r[1]), int(r[2]), int(r[3])) for r in rows]
+
+    def consume_bootstrap_sparse(self, token: OwnershipToken, bootstrap_key: str) -> int:
+        """Atomically attach persisted bootstrap sparse evidence to a bound scope."""
+        key = str(bootstrap_key)
+        now = self._now()
+        with self._tx() as conn:
+            self._require_owner(conn, token)
+            rows = conn.execute(
+                """
+                SELECT topic, partition_id, first_offset, last_offset
+                FROM bootstrap_sparse_ranges
+                WHERE bootstrap_key = ?
+                ORDER BY topic, partition_id, first_offset, last_offset
+                """,
+                (key,),
+            ).fetchall()
+            if not rows:
+                return 0
+            for topic, partition, first, last in rows:
+                self._record_sparse_range_row(conn, token, str(topic), int(partition), int(first), int(last), now)
+            conn.execute("DELETE FROM bootstrap_sparse_ranges WHERE bootstrap_key = ?", (key,))
+            return len(rows)
 
     def record_sparse(
         self,
@@ -1571,8 +1787,8 @@ class RecoveryLedger:
 
     def _pending_ranges(self, conn: sqlite3.Connection, scope_key: str) -> list[OffsetRange]:
         rows = conn.execute(
-            "SELECT ranges_json FROM flushes WHERE scope_key = ? AND state = 'pending'",
-            (scope_key,),
+            "SELECT ranges_json FROM flushes WHERE scope_key = ? AND state IN (?, ?)",
+            (scope_key, STATE_PREPARING, STATE_UNCERTAIN),
         ).fetchall()
         out: list[OffsetRange] = []
         for (ranges_json,) in rows:
@@ -1827,8 +2043,8 @@ class RecoveryLedger:
                 (scope_key, topic, partition, committed_offset),
             )
         rows = conn.execute(
-            "SELECT flush_id, ranges_json FROM flushes WHERE scope_key = ? AND state != 'pending'",
-            (scope_key,),
+            "SELECT flush_id, ranges_json FROM flushes WHERE scope_key = ? AND state NOT IN (?, ?)",
+            (scope_key, STATE_PREPARING, STATE_UNCERTAIN),
         ).fetchall()
         for flush_id, ranges_json in rows:
             ranges = [OffsetRange.from_wire(x) for x in json.loads(ranges_json)]
@@ -2086,6 +2302,16 @@ class RecoveryController:
             controller._bind(scope)
         return controller
 
+    def _bootstrap_key(self) -> str | None:
+        method = getattr(self.sink, "recovery_bootstrap_key", None)
+        if callable(method):
+            key = method()
+            if isinstance(key, str) and key:
+                return key
+        if self.stream_identity:
+            return f"stream:{self.stream_identity}"
+        return None
+
     def _bind(self, scope: DestinationScope) -> None:
         scope = self._normalize_scope(scope)
         assert scope is not None
@@ -2096,6 +2322,9 @@ class RecoveryController:
         buffered, self._buffered = self._buffered, []
         for action in buffered:
             action()
+        bootstrap_key = self._bootstrap_key()
+        if bootstrap_key is not None:
+            self.ledger.consume_bootstrap_sparse(token, bootstrap_key)
 
     def ensure_bound(self, sink: Any, batch_schema: Any = None) -> DestinationScope:
         if self.token is not None and self.scope is not None:
@@ -2130,6 +2359,12 @@ class RecoveryController:
                 return
             unresolved = False
             for attempt in pending:
+                if attempt.state == STATE_PREPARING:
+                    # A hard stop during schema work, encoding or upload
+                    # never reached the catalog call, so no receipt can
+                    # exist for this attempt. It is safe to retry.
+                    self.ledger.mark_aborted(self.token, attempt)
+                    continue
                 reconcile = getattr(self.sink, "reconcile_commit", None)
                 if reconcile is None:
                     outcome = "unknown"
@@ -2149,8 +2384,12 @@ class RecoveryController:
                             f"pending flush {attempt.flush_id} is not an exact row-preserving attempt; "
                             "refusing to credit its deliveries"
                         )
-                    expected_key = derive_commit_key(self.scope, attempt.ranges, planned_copies=attempt.planned_copies)
-                    if attempt.commit_key != expected_key:
+                    if not commit_key_matches_plan(
+                        self.scope,
+                        attempt.ranges,
+                        attempt.planned_copies,
+                        attempt.commit_key,
+                    ):
                         raise UnsupportedRecoveryTransformError(
                             f"pending flush {attempt.flush_id} has a commit key that is not bound to its "
                             "recovery publication plan; refusing to credit a reused receipt"
@@ -2159,7 +2398,7 @@ class RecoveryController:
                     for topic, partition in sorted({(r.topic, r.partition) for r in attempt.ranges}):
                         self.ledger.advance_checkpoint(self.token, topic, partition)
                 elif outcome == "not_committed":
-                    self.ledger.mark_aborted(self.token, attempt)
+                    self.ledger.mark_aborted(self.token, attempt, verified_not_committed=True)
                 else:
                     unresolved = True
             if not unresolved:
@@ -2198,10 +2437,15 @@ class RecoveryController:
             raise RuntimeError("recovery controller is not bound to a destination scope")
         self.ledger.mark_committed(self.token, attempt, published_copies=published_copies)
 
-    def abort_flush(self, attempt: FlushAttempt) -> None:
+    def mark_submitted(self, attempt: FlushAttempt) -> None:
         if self.token is None:
             raise RuntimeError("recovery controller is not bound to a destination scope")
-        self.ledger.mark_aborted(self.token, attempt)
+        self.ledger.mark_submitted(self.token, attempt)
+
+    def abort_flush(self, attempt: FlushAttempt, *, verified_not_committed: bool = False) -> None:
+        if self.token is None:
+            raise RuntimeError("recovery controller is not bound to a destination scope")
+        self.ledger.mark_aborted(self.token, attempt, verified_not_committed=verified_not_committed)
 
     def mark_unproven(self, attempt: FlushAttempt) -> None:
         if self.token is None:
@@ -2241,6 +2485,32 @@ class RecoveryController:
             return
         self.ledger.record_deliveries(self.token, batch)
 
+    def record_sparse_ranges(
+        self,
+        spans: Iterable[Sequence[Any]],
+        *,
+        source_confirmed: bool,
+    ) -> None:
+        if not source_confirmed:
+            raise ValueError("sparse positions require explicit source confirmation")
+        merged = _coalesce_sparse_spans(spans)
+        if not merged:
+            return
+        if self.token is None:
+            bootstrap_key = self._bootstrap_key()
+            if bootstrap_key is None:
+                raise RuntimeError(
+                    "cannot persist sparse evidence before a destination scope binds without a "
+                    "destination bootstrap identity"
+                )
+            self.ledger.record_bootstrap_sparse(
+                bootstrap_key,
+                merged,
+                source_confirmed=True,
+            )
+            return
+        self.ledger.record_sparse_ranges(self.token, merged, source_confirmed=True)
+
     def record_sparse_range(
         self,
         topic: str,
@@ -2250,23 +2520,8 @@ class RecoveryController:
         last_offset: int,
         source_confirmed: bool,
     ) -> None:
-        if self.token is None:
-            self._buffered.append(
-                lambda: self.record_sparse_range(
-                    topic,
-                    partition,
-                    first_offset=first_offset,
-                    last_offset=last_offset,
-                    source_confirmed=source_confirmed,
-                )  # noqa: B023
-            )
-            return
-        self.ledger.record_sparse_range(
-            self.token,
-            topic,
-            partition,
-            first_offset=first_offset,
-            last_offset=last_offset,
+        self.record_sparse_ranges(
+            [(topic, partition, first_offset, last_offset)],
             source_confirmed=source_confirmed,
         )
 
@@ -2278,13 +2533,10 @@ class RecoveryController:
         *,
         source_confirmed: bool,
     ) -> None:
-        frozen: Iterable[int] = offsets if isinstance(offsets, range) else tuple(offsets)
-        if self.token is None:
-            self._buffered.append(
-                lambda: self.record_sparse(topic, partition, frozen, source_confirmed=source_confirmed)  # noqa: B023
-            )
-            return
-        self.ledger.record_sparse(self.token, topic, partition, frozen, source_confirmed=source_confirmed)
+        if not source_confirmed:
+            raise ValueError("sparse positions require explicit source confirmation")
+        spans = [(topic, partition, first, last) for first, last in _offset_spans(offsets)]
+        self.record_sparse_ranges(spans, source_confirmed=True)
 
     def record_fetch_positions(
         self,

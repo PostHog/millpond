@@ -73,13 +73,15 @@ matters at 3am:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import random
 import threading
 import time
 import uuid
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
@@ -127,6 +129,7 @@ from millpond.config import hoglake_flush_deadline as config_hoglake_flush_deadl
 from millpond.recovery import (
     DestinationChangedError,
     DestinationScope,
+    FencedError,
     UnsupportedRecoveryTransformError,
     derive_commit_key,
 )
@@ -971,7 +974,7 @@ def is_retryable(exc: BaseException) -> bool:
     # This sink's own refusals, first: they carry their own verdict.
     if isinstance(exc, HoglakeSinkError):
         return exc.retryable
-    if isinstance(exc, DestinationChangedError | UnsupportedRecoveryTransformError):
+    if isinstance(exc, DestinationChangedError | UnsupportedRecoveryTransformError | FencedError):
         return False
     # Retryable subclasses first — both are 409s, and the generic 4xx
     # rule below would otherwise swallow them.
@@ -2051,6 +2054,7 @@ class HoglakeSink:
         commit_key: str | None = None,
         expected_table_uuid: str | None = None,
         require_all_rows: bool = False,
+        on_commit_submit: Callable[[], None] | None = None,
     ) -> int:
         """Publish `batch` as ONE idempotent commit.
 
@@ -2075,10 +2079,10 @@ class HoglakeSink:
         this process published nothing and `records_written_total` must
         not claim otherwise.
         """
-        check_reserved_collision(batch.schema, RESERVED_COLUMNS, "Hoglake")
         self._last_write_replayed = False
         self._last_write_pre_submit = True
         self._last_write_definitively_refused = False
+        check_reserved_collision(batch.schema, RESERVED_COLUMNS, "Hoglake")
         # The batch AS HANDED IN, before the unwritable columns go and
         # before `_inserted_at` is stamped on, so a poison producer key
         # cannot quietly shrink the size an operator reconciles with.
@@ -2138,8 +2142,7 @@ class HoglakeSink:
                         f"prepared payload targets table_uuid {prepared_for}, but the recovery ledger "
                         f"pins generation {expected_table_uuid}; refusing to replay the predecessor's key"
                     )
-            self._last_write_pre_submit = False
-            return self._commit_prepared()
+            return self._commit_prepared(on_commit_submit=on_commit_submit)
         # Anything still held at this point belongs to a flush that never
         # resolved and never will — a different offset range, or an
         # anonymous batch, which has no identity to replay under. Its
@@ -2196,8 +2199,7 @@ class HoglakeSink:
         # payload and must not be in `records_written_total`.
         self._prepared_offsets = identity
         self._prepared_sends = 0
-        self._last_write_pre_submit = False
-        return self._commit_prepared()
+        return self._commit_prepared(on_commit_submit=on_commit_submit)
 
     def _prepare_with_self_heal(
         self,
@@ -2406,6 +2408,28 @@ class HoglakeSink:
             stream=cfg.topic,
             stream_identity=self._stream_identity,
         )
+
+    def recovery_bootstrap_key(self) -> str:
+        """Stable identity for durable sparse evidence recorded before the table exists."""
+        cfg = self._cfg
+        identity = [
+            cfg.hoglake_catalog,
+            cfg.hoglake_namespace,
+            cfg.hoglake_table,
+            cfg.topic,
+            self._stream_identity,
+        ]
+        raw = json.dumps(identity, separators=(",", ":"), ensure_ascii=True)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def require_recovery_capabilities(self) -> None:
+        """Refuse recovery mode when the catalog cannot serve commit receipts."""
+        caps = tuple(getattr(getattr(self._catalog, "info", None), "capabilities", ()) or ())
+        if "idempotent-append-v1" not in caps:
+            raise HoglakeSinkError(
+                "writer recovery requires the destination catalog to advertise "
+                "idempotent-append-v1 so uncertain commits can be reconciled from durable receipts"
+            )
 
     def resolve_recovery_scope(self, batch_schema: pa.Schema) -> DestinationScope | None:
         """Resolve the existing table's scope for a recovery-bound writer.
@@ -3463,7 +3487,7 @@ class HoglakeSink:
         except Exception as e:  # noqa: BLE001 - a log line, never a failure
             return f"row {row} of its partition group (uuid not located: {e})"
 
-    def _commit_prepared(self) -> int:
+    def _commit_prepared(self, *, on_commit_submit: Callable[[], None] | None = None) -> int:
         """Publish the prepared request, or recognize that it is already
         published.
 
@@ -3491,6 +3515,9 @@ class HoglakeSink:
         files = payload["appends"][0]["files"]
         self._prepared_sends += 1
         replayed = self._prepared_sends > 1
+        if on_commit_submit is not None:
+            on_commit_submit()
+        self._last_write_pre_submit = False
         # For `hoglake_commit_seconds`: the server's registration round
         # trip, observed only when it answered 200. Semantics on the
         # metric in metrics.py.
