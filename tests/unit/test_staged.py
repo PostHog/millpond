@@ -458,6 +458,33 @@ class TestStagedConversion:
         with pytest.raises(ValueError, match="member limit"):
             staged._canonical_raw_source_payload(raw)
 
+    def test_container_budget_counts_empty_objects_and_preserves_scalar_arrays(self, monkeypatch):
+        monkeypatch.setattr(staged, "MAX_CANONICAL_CONTAINERS", 4)
+        assert len(staged._canonical_raw_source_payload(b'{"a":[{},{}]}')) == 64
+        with pytest.raises(ValueError, match="container limit"):
+            staged._canonical_raw_source_payload(b'{"a":[{},{},{}]}')
+
+        monkeypatch.setattr(staged, "MAX_CANONICAL_CONTAINERS", 2)
+        raw = b'{"a":[' + b",".join(b"1" for _ in range(1000)) + b"]}"
+        assert len(staged._canonical_raw_source_payload(raw)) == 64
+
+    def test_large_payload_scan_failure_does_not_materialize_json(self, monkeypatch):
+        from millpond import arrow_converter
+
+        raw = (
+            b'{"uuid":"\\ud800","team_id":7,"source_id":"s1","copy_id":"c1","properties":[' + b"{}," * 30_000 + b"{}]}"
+        )
+        assert len(raw) > staged.MAX_SCAN_FAILURE_PARSE_BYTES
+
+        def fail_parse(_raw):
+            raise AssertionError("large scan failure must not materialize JSON")
+
+        monkeypatch.setattr(arrow_converter, "parse_message_raw", fail_parse)
+        result = staged.convert([raw])
+
+        assert result.table is None
+        assert result.rejections == (staged.REASON_UNSUPPORTED_PAYLOAD,)
+
     def test_payload_beyond_conversion_limits_is_rejected_per_message(self):
         deep = _nested_message(300, source_id="deep", copy_id="c1")
         valid = _message(uuid="b", source_id="s2", copy_id="c2")
