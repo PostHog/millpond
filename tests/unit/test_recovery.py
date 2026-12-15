@@ -1445,6 +1445,58 @@ class TestMainFlushRecoveryPath:
         assert retry.state == "pending"
         ctrl.close()
 
+    def test_flush_aborts_hold_after_prior_submitted_write_despite_stale_flag(self, tmp_path):
+        from millpond.sink import FlushHeld
+
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope)
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        kafka = MagicMock()
+        table = pa.table({"a": [1]})
+        with patch("millpond.main.time"), patch("millpond.main.server"), patch("millpond.main.metrics"):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                table,
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10)],
+            )
+        assert ctrl.checkpoint("events", 0).committed_offset == 11
+        # A held flush never submits anything, even if the sink still
+        # exposes the previous successful write's submitted flag.
+        def hold_after_success(batch, **kwargs):
+            assert sink.pre_submit is False
+            raise FlushHeld("hold")
+
+        sink.write = hold_after_success
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+            pytest.raises(FlushHeld),
+        ):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                table,
+                10,
+                1,
+                {("events", 0): (11, 11)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 11)],
+            )
+        assert ledger.pending_flushes(scope) == []
+        assert ctrl.checkpoint("events", 0).committed_offset == 11
+        ctrl.close()
+
     def test_flush_aborts_pending_attempt_on_definitive_refusal(self, tmp_path):
         scope = _scope()
         ledger = RecoveryLedger(tmp_path / "state.db")

@@ -1100,6 +1100,12 @@ def _flush(
         nonlocal uncertain_submission
         if uncertain_submission:
             return
+        if isinstance(_exc, sink_mod.FlushHeld):
+            # A held flush is defined to be refused before publication;
+            # a wrapper may still expose the wrapped sink's previous
+            # submitted flag, which must not turn a hold into an
+            # uncertain submission.
+            return
         pre_submit = getattr(sink, "last_write_was_pre_submit", lambda: True)()
         definitive = getattr(sink, "last_write_was_definitive_refusal", lambda: False)()
         if not pre_submit and not definitive:
