@@ -1329,16 +1329,16 @@ class RecoveryLedger:
         with self._tx() as conn:
             self._require_owner(conn, token)
             row = conn.execute(
-                "SELECT state, ranges_json, planned_copies_json, commit_key FROM flushes "
+                "SELECT state, exact, ranges_json, planned_copies_json, commit_key FROM flushes "
                 "WHERE flush_id = ? AND scope_key = ?",
                 (attempt.flush_id, token.scope.key),
             ).fetchone()
             if row is None:
                 raise ValueError(f"unknown flush attempt {attempt.flush_id}")
-            state = row[0]
-            ranges = tuple(OffsetRange.from_wire(x) for x in json.loads(row[1]))
-            planned = _normalize_published_copies(json.loads(row[2] or "[]"))
-            stored_key = row[3]
+            state, exact = row[0], bool(row[1])
+            ranges = tuple(OffsetRange.from_wire(x) for x in json.loads(row[2]))
+            planned = _normalize_published_copies(json.loads(row[3] or "[]"))
+            stored_key = row[4]
             if (
                 _normalize_ranges(attempt.ranges) != ranges
                 or _normalize_published_copies(attempt.planned_copies) != planned
@@ -1347,6 +1347,11 @@ class RecoveryLedger:
                 raise OutcomeConflictError(
                     f"flush attempt {attempt.flush_id} callback does not match the stored submission plan; "
                     "refusing to mark a superseded or different attempt"
+                )
+            if not exact:
+                raise UnsupportedRecoveryTransformError(
+                    f"flush attempt {attempt.flush_id} was not recorded as an exact row-preserving flush; "
+                    "refusing to submit"
                 )
             if state == STATE_UNCERTAIN:
                 return
@@ -1358,32 +1363,14 @@ class RecoveryLedger:
                     f"flush attempt {attempt.flush_id} commit key does not bind its exact submitted copy set; "
                     "refusing to submit"
                 )
-            planned_ids = {(c.topic, c.partition, c.offset, c.copy_id) for c in planned}
+            planned_by_id = {(c.topic, c.partition, c.offset, c.copy_id): c for c in planned}
+            unmatched = set(planned_by_id)
             now = self._now()
-            for copy in planned:
-                if not any(
-                    r.topic == copy.topic and r.partition == copy.partition and r.first <= copy.offset <= r.last
-                    for r in ranges
-                ):
-                    raise UnsupportedRecoveryTransformError(
-                        f"planned copy {copy!r} is outside the flush attempt ranges; refusing to submit"
-                    )
-                delivery = conn.execute(
-                    """
-                    SELECT copies_json FROM deliveries
-                    WHERE scope_key = ? AND topic = ? AND partition_id = ?
-                      AND offset_value = ? AND kind = 'record'
-                    """,
-                    (token.scope.key, copy.topic, copy.partition, copy.offset),
-                ).fetchone()
-                if delivery is None or copy.copy_id not in json.loads(delivery[0]):
-                    raise UnsupportedRecoveryTransformError(
-                        f"planned copy {copy!r} is not an expected delivered copy inside the flush ranges; "
-                        "refusing to submit"
-                    )
             for topic, partition, offset, copies_json in self._deliveries_in_ranges(conn, token.scope.key, ranges):
                 for copy_id in json.loads(copies_json):
-                    if (topic, partition, offset, copy_id) in planned_ids:
+                    key = (topic, partition, offset, copy_id)
+                    if key in planned_by_id:
+                        unmatched.discard(key)
                         continue
                     if self._has_non_commit_outcome(conn, token.scope.key, topic, partition, offset, copy_id, now):
                         continue
@@ -1395,6 +1382,12 @@ class RecoveryLedger:
                         f"delivery {topic}:{partition}:{offset} copy {copy_id!r} is omitted from the exact "
                         "submitted copy set and has no verified non-commit outcome; refusing to submit"
                     )
+            if unmatched:
+                copy = next(c for key, c in planned_by_id.items() if key in unmatched)
+                raise UnsupportedRecoveryTransformError(
+                    f"planned copy {copy!r} is not an expected delivered copy inside the flush ranges; "
+                    "refusing to submit"
+                )
             for competing_state in (STATE_PREPARING, STATE_UNCERTAIN, "unproven"):
                 overlap = self._state_overlap(
                     conn,
@@ -2434,13 +2427,21 @@ class RecoveryLedger:
             (scope_key, topic, partition, scope_key, topic, partition, committed_offset, now, now),
         )
         conn.execute(
-            """
+            f"""
             DELETE FROM outcomes
             WHERE scope_key = ? AND topic = ? AND partition_id = ?
-              AND offset_value < ? AND outcome = 'excluded'
-              AND expires_at IS NOT NULL AND expires_at <= ?
+              AND offset_value IN ({expired})
+              AND NOT EXISTS (
+                  SELECT 1 FROM outcomes o
+                  WHERE o.scope_key = outcomes.scope_key
+                    AND o.topic = outcomes.topic
+                    AND o.partition_id = outcomes.partition_id
+                    AND o.offset_value = outcomes.offset_value
+                    AND o.outcome = 'excluded'
+                    AND (o.expires_at IS NULL OR o.expires_at > ?)
+              )
             """,
-            (scope_key, topic, partition, committed_offset, now),
+            (scope_key, topic, partition, scope_key, topic, partition, committed_offset, now, now),
         )
         conn.execute(
             """

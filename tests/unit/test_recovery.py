@@ -1146,6 +1146,36 @@ class TestCheckpointRecovery:
         assert ledger._conn.execute("SELECT count(*) FROM deliveries").fetchone()[0] == 0
         ledger.close()
 
+    def test_expired_exclusion_prunes_sibling_outcomes_and_referenced_proof(self, tmp_path):
+        clock = _Clock(100.0)
+        ledger = RecoveryLedger(tmp_path / "state.db", now=clock)
+        token = ledger.acquire(_scope(), "w1")
+        ledger.record_delivery(token, "events", 0, 1, ["dup"])
+        _mark_committed(ledger, token, "events", 0, 1, "dup")
+        ledger.record_delivery(token, "events", 0, 0, ["c1", "c2", "dup"])
+        selection = SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=50, expires_at=200.0)
+        ledger.record_verified_exclusion(
+            token, "events", 0, 0, "c1", selection, team_id=7, source_clock_us=50, source_clock_present=True
+        )
+        ledger.record_already_handled(token, "events", 0, 0, "dup", reason="committed-copy:events:0:1:dup")
+        c2 = _copy("events", 0, 0, "c2")
+        ranges = [("events", 0, 0, 0)]
+        key = derive_commit_key(token.scope, ranges, planned_copies=[c2])
+        attempt = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=[c2], exact=True)
+        ledger.mark_submitted(token, attempt)
+        ledger.mark_committed(token, attempt, published_copies=[c2])
+        assert ledger.advance_checkpoint(token, "events", 0) == 2
+        assert ledger._conn.execute("SELECT count(*) FROM outcomes WHERE offset_value = 0").fetchone()[0] == 3
+        assert ledger._conn.execute("SELECT offset_value, copy_id FROM committed_copies").fetchall() == [(1, "dup")]
+        clock.value = 201.0
+        ledger.record_delivery(token, "events", 0, 2, ["c3"])
+        _mark_committed(ledger, token, "events", 0, 2, "c3")
+        assert ledger.advance_checkpoint(token, "events", 0) == 3
+        assert ledger._conn.execute("SELECT count(*) FROM deliveries WHERE offset_value = 0").fetchone()[0] == 0
+        assert ledger._conn.execute("SELECT count(*) FROM outcomes WHERE offset_value = 0").fetchone()[0] == 0
+        assert ledger._conn.execute("SELECT count(*) FROM committed_copies").fetchone()[0] == 0
+        ledger.close()
+
 
 class TestVerifiedExclusions:
     def test_sealed_selection_matches_team_copy_and_cutoff(self):
@@ -1701,6 +1731,12 @@ class TestPublishedCopyCredit:
         ledger.record_delivery(token, "events", 0, 10)
         attempt = ledger.begin_flush(token, [("events", 0, 10, 10)])
         with pytest.raises(UnsupportedRecoveryTransformError, match="exact row-preserving"):
+            ledger.mark_submitted(token, attempt)
+        assert (
+            ledger._conn.execute("SELECT state FROM flushes WHERE flush_id = ?", (attempt.flush_id,)).fetchone()[0]
+            == "preparing"
+        )
+        with pytest.raises(UnsupportedRecoveryTransformError, match="exact row-preserving"):
             ledger.mark_committed(token, attempt, published_copies=[_copy("events", 0, 10)])
         ledger.close()
 
@@ -1943,7 +1979,7 @@ class TestCommitReconciliation:
         ctrl.ensure_bound(sink)
         ranges = [("events", 0, 1, 2)]
         key = derive_commit_key(scope, ranges, planned_copies=[])
-        attempt = ctrl.begin_flush(ranges, commit_key=key)
+        attempt = ctrl.begin_flush(ranges, commit_key=key, exact=True)
         ctrl.mark_submitted(attempt)
         ctrl.close()
 
@@ -1959,7 +1995,7 @@ class TestCommitReconciliation:
         ctrl.ensure_bound(sink)
         ranges = [("events", 0, 1, 2)]
         key = derive_commit_key(scope, ranges, planned_copies=[])
-        attempt = ctrl.begin_flush(ranges, commit_key=key)
+        attempt = ctrl.begin_flush(ranges, commit_key=key, exact=True)
         ctrl.mark_submitted(attempt)
         ctrl.close()
 
@@ -1967,7 +2003,7 @@ class TestCommitReconciliation:
         with pytest.raises(ReconciliationPending):
             RecoveryController.open(tmp_path / "state.db", sink2, "w2", reconcile_wait_s=0)
 
-    def test_non_exact_pending_blocks_reconciliation(self, tmp_path):
+    def test_non_exact_attempt_refuses_submission_and_reconciliation(self, tmp_path):
         scope = _scope()
         ledger = RecoveryLedger(tmp_path / "state.db")
         sink = _FakeSink(scope, outcomes=["committed"])
@@ -1976,7 +2012,16 @@ class TestCommitReconciliation:
         ranges = [("events", 0, 1, 2)]
         key = derive_commit_key(scope, ranges, planned_copies=[])
         attempt = ctrl.begin_flush(ranges, commit_key=key)
-        ctrl.mark_submitted(attempt)
+        with pytest.raises(UnsupportedRecoveryTransformError, match="exact row-preserving"):
+            ctrl.mark_submitted(attempt)
+        assert (
+            ledger._conn.execute("SELECT state FROM flushes WHERE flush_id = ?", (attempt.flush_id,)).fetchone()[0]
+            == "preparing"
+        )
+        # A non-exact uncertain row written by an older version still fails
+        # closed at reconciliation instead of crediting a receipt.
+        with ledger._tx() as conn:
+            conn.execute("UPDATE flushes SET state = 'uncertain' WHERE flush_id = ?", (attempt.flush_id,))
         ctrl.close()
 
         sink2 = _FakeSink(scope, outcomes=["committed"])
