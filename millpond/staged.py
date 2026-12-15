@@ -703,12 +703,24 @@ class StagedConversionBuffer:
             elif len(self._tables) == 1:
                 table = self._tables[0]
             else:
-                try:
-                    table = pa.concat_tables(self._tables, promote_options="default")
-                except (pa.ArrowException, ValueError):
+                union_names: set[str] = set()
+                for buffered in self._tables:
+                    union_names.update(buffered.column_names)
+                total_rows = sum(buffered.num_rows for buffered in self._tables)
+                if (
+                    len(union_names) > MAX_STAGED_PROJECTED_FIELDS
+                    or total_rows * len(union_names) > MAX_STAGED_PROJECTED_CELLS
+                ):
                     self._schema_conflict = True
-                    self._incompatible_rows = sum(table.num_rows for table in self._tables)
+                    self._incompatible_rows = total_rows
                     table = self._tables[0]
+                else:
+                    try:
+                        table = pa.concat_tables(self._tables, promote_options="default")
+                    except (pa.ArrowException, ValueError):
+                        self._schema_conflict = True
+                        self._incompatible_rows = total_rows
+                        table = self._tables[0]
         rejections = self._effective_rejections()
         counts = Counter(reason for reason in rejections if reason is not None)
         if table is not None and counts:
@@ -1355,13 +1367,33 @@ class StagedSink:
             if plan_full_identities != list(batch_identities):
                 raise StagingEvidenceHeld("explicit staged commit key copy plan does not match the staged rows")
             staged_key_generation = live_generation
+        if staged_key is None and staged_key_supported and kafka_offsets:
+            if live_generation is None:
+                live_generation = live_generation_fn()
+            if expected_uuid is not None and live_generation != expected_uuid:
+                raise StagingGenerationHeld(
+                    f"destination table generation is {live_generation!r}, but this staged flush is pinned "
+                    f"to {expected_uuid!r}; refusing receipt lookup or publication"
+                )
+            if live_generation is not None:
+                _batch_row_keys, identities = decode_staged_rows(live_generation)
+                if identities is not None:
+                    derived = staged_key_fn(
+                        live_generation,
+                        kafka_offsets,
+                        identities,
+                        stream_identity=stream_identity,
+                    )
+                    if derived is not None:
+                        staged_key = derived
+                        staged_key_generation = live_generation
         reconcile = getattr(self._sink, "reconcile_prepared", None)
-        if reconcile is not None and kafka_offsets:
+        if reconcile is not None and kafka_offsets and (not staged_key_supported or staged_key is not None):
             reconcile_kwargs = {}
             if expected_uuid is not None:
                 reconcile_kwargs["expected_table_uuid"] = expected_uuid
-            if commit_key is not None:
-                reconcile_kwargs["commit_key"] = commit_key
+            if staged_key is not None:
+                reconcile_kwargs["commit_key"] = staged_key
             self._inner_write_attempted = True
             replayed = reconcile(kafka_offsets, **reconcile_kwargs) if reconcile_kwargs else reconcile(kafka_offsets)
             if replayed is not None:
@@ -1378,25 +1410,9 @@ class StagedSink:
                     f"to {expected_uuid!r}; refusing receipt lookup or publication"
                 )
             if live_generation is not None:
-                if staged_key is not None:
-                    if staged_receipt_fn(staged_key, expected_table_uuid=live_generation):
-                        self._last_write_replayed = True
-                        return 0
-                else:
-                    _batch_row_keys, identities = decode_staged_rows(live_generation)
-                    if identities is not None:
-                        derived = staged_key_fn(
-                            live_generation,
-                            kafka_offsets,
-                            identities,
-                            stream_identity=stream_identity,
-                        )
-                        if derived is not None:
-                            staged_key = derived
-                            staged_key_generation = live_generation
-                            if staged_receipt_fn(staged_key, expected_table_uuid=live_generation):
-                                self._last_write_replayed = True
-                                return 0
+                if staged_key is not None and staged_receipt_fn(staged_key, expected_table_uuid=live_generation):
+                    self._last_write_replayed = True
+                    return 0
             elif staged_key is not None:
                 raise StagingGenerationHeld(
                     "live destination table is missing; refusing to reconcile an explicit staged commit key"

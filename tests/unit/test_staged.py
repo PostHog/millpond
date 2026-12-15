@@ -655,6 +655,30 @@ class TestStagedConversion:
             sink.write(only)
         assert inner.writes == []
 
+    def test_conversion_buffer_holds_combined_projection_over_budget(self):
+        first = staged.convert(
+            [
+                orjson.dumps(
+                    {"uuid": "a", "team_id": 7, "source_id": "s1", "copy_id": "c1", **{f"a{i}": i for i in range(6000)}}
+                )
+            ]
+        )
+        second = staged.convert(
+            [
+                orjson.dumps(
+                    {"uuid": "b", "team_id": 7, "source_id": "s2", "copy_id": "c2", **{f"b{i}": i for i in range(6000)}}
+                )
+            ]
+        )
+        assert first.table is not None and second.table is not None
+        buffer = staged.StagedConversionBuffer()
+        buffer.add(first)
+        buffer.add(second)
+        consolidated = buffer.consolidate()
+        assert consolidated.table is not None
+        assert consolidated.rejection_counts() == {staged.REASON_INCOMPATIBLE_SCHEMA: 2}
+        assert consolidated.table.column(staged.REJECTIONS_COLUMN).to_pylist() == ["incompatible_schema=2"] * 1
+
     def test_conversion_buffer_holds_incompatible_schema_across_polls(self):
         inner = _FakeSink()
         sink = StagedSink(inner, receipt_lookup=lambda keys: ())
