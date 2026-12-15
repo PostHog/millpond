@@ -1204,11 +1204,11 @@ class StagedSink:
             if EVENT_UUID_COLUMN in batch.column_names:
                 required[EVENT_UUID_COLUMN] = batch.schema.field(EVENT_UUID_COLUMN).type
             self._sink.require_columns(required)
-        generation = self._resolve_generation(batch)
         dynamic_generation = self._resolves_generation_dynamically()
-        getter_only = self._getter_only_generation()
         if dynamic_generation:
             self._require_pinned_write_support()
+        generation = self._resolve_generation(batch)
+        getter_only = self._getter_only_generation()
         row_keys = _row_keys(batch, generation)
         keys = _unique_receipt_keys(row_keys)
         plan = _plan_receipt_join(

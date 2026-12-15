@@ -1507,8 +1507,11 @@ class TestStagedSink:
         assert sink.is_retryable(RuntimeError("x")) is False
 
     def test_preparation_only_sink_must_support_pinned_publication(self):
+        prepared = []
+
         class _PrepOnlySink(_FakeSink):
             def prepare_staged_generation(self, schema):
+                prepared.append(schema)
                 return "events-v1"
 
             def write(self, batch):
@@ -1527,6 +1530,7 @@ class TestStagedSink:
         with pytest.raises(staged.StagingGenerationHeld, match="cannot pin publication"):
             sink.write(conversion.table)
 
+        assert prepared == []
         assert lookup_calls == []
         assert inner.writes == []
 
