@@ -4392,7 +4392,7 @@ class TestStagedSink:
 
         assert state["dropped"] is True
         assert state["posts"] == 1
-        assert len(lookup_calls) == 1
+        assert len(lookup_calls) == 2
         assert _record_count(client, cfg) == 1
 
     def test_lost_commit_response_then_recreated_table_holds_without_commit(self, hog_stack, client):
@@ -4719,9 +4719,10 @@ class TestStagedSink:
         assert len(_snapshots(client, cfg)) == 1
 
         fresh_inner = HoglakeSink(cfg)
+        fresh_lookup_calls = []
         fresh_sink = staged.StagedSink(
             fresh_inner,
-            receipt_lookup=lambda keys: (_ for _ in ()).throw(AssertionError("source lookup must not run")),
+            receipt_lookup=lambda keys: fresh_lookup_calls.append(tuple(keys)) or (),
         )
         kafka = MagicMock()
         try:
@@ -4738,6 +4739,7 @@ class TestStagedSink:
         finally:
             fresh_inner.close()
         kafka.commit.assert_called_once()
+        assert len(fresh_lookup_calls) == 1
         assert _record_count(client, cfg) == 1
         assert len(_snapshots(client, cfg)) == 1
 

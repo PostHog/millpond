@@ -8413,7 +8413,7 @@ class TestStagedPreparedReconciliation:
 
         assert sink.write(conversion.table, kafka_offsets=offsets) == 1
 
-        assert len(lookup_calls) == 1
+        assert len(lookup_calls) == 2
         assert table.prepare_append_tables.call_count == 1
         assert catalog.commit_prepared.call_count == 1
         assert inner._prepared is None
@@ -8624,7 +8624,7 @@ class TestStagedPreparedReconciliation:
         with pytest.raises(hoglake.HoglakeSinkError, match="could not confirm commit receipt"):
             sink.write(conversion.table, kafka_offsets=offsets)
 
-        assert len(lookup_calls) == 1
+        assert len(lookup_calls) == 2
         assert catalog.commit_prepared.call_count == 1
         assert table.prepare_append_tables.call_count == 1
         assert inner._prepared is not None
@@ -8674,7 +8674,7 @@ class TestStagedPreparedReconciliation:
         with pytest.raises(hoglake.HoglakeSinkError, match="malformed commit receipt"):
             sink.write(conversion.table, kafka_offsets=offsets)
 
-        assert len(lookup_calls) == 1
+        assert len(lookup_calls) == 2
         assert catalog.commit_prepared.call_count == 1
         assert table.prepare_append_tables.call_count == 1
         assert inner._prepared is not None
@@ -8703,7 +8703,7 @@ class TestStagedPreparedReconciliation:
         fresh_sink = staged.StagedSink(fresh_inner, receipt_lookup=lookup)
 
         assert fresh_sink.write(conversion.table, kafka_offsets=offsets) == 0
-        assert len(lookup_calls) == 1
+        assert len(lookup_calls) == 2
         assert table.prepare_append_tables.call_count == 1
         assert catalog.commit_prepared.call_count == 1
         assert fresh_sink.last_write_was_replay() is True
@@ -9039,7 +9039,7 @@ class TestStagedPreparedReconciliation:
             )
 
         kafka.commit.assert_not_called()
-        assert len(lookup_calls) == 1
+        assert len(lookup_calls) == 2
         assert catalog.commit_prepared.call_count == 1
         assert inner._prepared is not None
 

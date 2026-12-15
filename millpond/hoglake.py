@@ -2451,6 +2451,25 @@ class HoglakeSink:
             retryable=True,
         )
 
+    def reconcile_staged_receipt_with_evidence(
+        self,
+        commit_key: str,
+        batch: pa.Table,
+        *,
+        expected_table_uuid: str | None = None,
+    ) -> bool:
+        """Confirm a staged receipt only when its stored snapshot evidence matches ``batch``."""
+        if not self.reconcile_staged_receipt(commit_key, expected_table_uuid=expected_table_uuid):
+            return False
+        stored = self._published_evidence_digest(commit_key)
+        current = _staged_evidence_digest(batch)
+        if stored is None or current is None or stored != current:
+            raise HoglakeSinkError(
+                "stored staged publication evidence does not match this receipt evidence; refusing to advance offsets",
+                staged_evidence_changed=True,
+            )
+        return True
+
     def _prepared_receipt_status(self, key: str) -> str:
         """Read-only receipt state: confirmed, absent, malformed or unknown.
 
@@ -2482,6 +2501,17 @@ class HoglakeSink:
             return "confirmed"
         log.warning("Malformed commit receipt for idempotency key %s; refusing to confirm", key)
         return "malformed"
+
+    def prepared_evidence_digest(self) -> str | None:
+        """Evidence digest of a retained staged prepared payload, if any."""
+        if self._prepared is None:
+            return None
+        return self._prepared_evidence_digest
+
+    def prepared_evidence_matches(self, batch: pa.Table) -> bool:
+        """Whether ``batch`` carries the receipt evidence the prepared payload was built from."""
+        digest = _staged_evidence_digest(batch)
+        return digest is not None and digest == self._prepared_evidence_digest
 
     def reconcile_prepared(
         self,

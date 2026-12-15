@@ -129,6 +129,25 @@ class TestLoad:
             load()
 
     @pytest.mark.parametrize(
+        ("typed", "defaults"),
+        [
+            ("COPY_ID:varchar", "COPY_ID=fallback"),
+            ("TEAM_ID:bigint", "TEAM_ID=7"),
+            ("source_id:varchar", "source_id=fallback"),
+        ],
+    )
+    def test_staged_rejects_identity_column_defaults_case_insensitively(self, monkeypatch, typed, defaults):
+        self._enable_hoglake(monkeypatch)
+        monkeypatch.setenv("REPLICA_COUNT", "1")
+        monkeypatch.setenv("POD_NAME", "millpond-events-0")
+        monkeypatch.setenv("MILLPOND_CLOCK_RECEIPTS_DSN", "postgresql://readonly/db")
+        monkeypatch.setenv("MILLPOND_RECOVERY_STATE_PATH", "/var/lib/millpond/recovery.db")
+        monkeypatch.setenv("MILLPOND_TYPED_COLUMNS", typed)
+        monkeypatch.setenv("MILLPOND_COLUMN_DEFAULTS", defaults)
+        with pytest.raises(RuntimeError, match="staged identity column"):
+            load()
+
+    @pytest.mark.parametrize(
         "typed",
         [
             "copy_id:uuid",
