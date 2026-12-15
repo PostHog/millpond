@@ -7935,9 +7935,13 @@ class TestRequiredColumns:
         ]
         s, client, catalog, ns, table = _sink(columns=columns)
         s.require_columns(self._TYPES)
-        first = self._evidence_batch()
-        second = first.set_column(
-            first.schema.get_field_index("inserted_at"),
+        first = self._evidence_batch().set_column(
+            self._evidence_batch().schema.get_field_index("inserted_at"),
+            pa.field("inserted_at", pa.timestamp("us", tz="UTC"), nullable=True),
+            pa.array([None], type=pa.timestamp("us", tz="UTC")),
+        )
+        second = self._evidence_batch().set_column(
+            self._evidence_batch().schema.get_field_index("inserted_at"),
             pa.field("inserted_at", pa.timestamp("us", tz="UTC"), nullable=True),
             pa.array([datetime(2026, 1, 2, tzinfo=UTC)], type=pa.timestamp("us", tz="UTC")),
         )
@@ -7954,12 +7958,46 @@ class TestRequiredColumns:
             s.write(second, kafka_offsets=offsets, commit_key="staged-key")
 
         assert held.value.staged_evidence_changed is True
-        assert s._prepared is None
+        assert s._prepared is not None
         assert table.prepare_append_tables.call_count == 1
         assert catalog.commit_prepared.call_count == 1
 
-        assert s.write(second, kafka_offsets=offsets, commit_key="staged-key") == 1
-        assert table.prepare_append_tables.call_count == 2
+        with pytest.raises(hoglake.HoglakeSinkError) as held:
+            s.write(second, kafka_offsets=offsets, commit_key="staged-key")
+        assert held.value.staged_evidence_changed is True
+        assert s._prepared is not None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+
+        assert s.write(first, kafka_offsets=offsets, commit_key="staged-key") == 1
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 2
+
+    @patch("millpond.hoglake.metrics")
+    def test_ordinary_inserted_at_replay_does_not_use_staged_evidence_guard(self, mock_metrics):
+        columns = [*_EVENTS_COLUMNS, _col("inserted_at", "timestamptz", 6, 6)]
+        s, client, catalog, ns, table = _sink(columns=columns)
+        first = pa.table(
+            {
+                "uuid": ["a"],
+                "inserted_at": pa.array([datetime(2026, 1, 1, tzinfo=UTC)], type=pa.timestamp("us", tz="UTC")),
+            }
+        )
+        second = pa.table(
+            {
+                "uuid": ["a"],
+                "inserted_at": pa.array([datetime(2026, 1, 2, tzinfo=UTC)], type=pa.timestamp("us", tz="UTC")),
+            }
+        )
+        offsets = (("events", 0, 0, 0),)
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("lost"), MagicMock()]
+
+        with pytest.raises(httpx.ReadTimeout):
+            s.write(first, kafka_offsets=offsets)
+        assert s._prepared_evidence_digest is None
+        s.reset_caches()
+        assert s.write(second, kafka_offsets=offsets) == 1
+        assert table.prepare_append_tables.call_count == 1
         assert catalog.commit_prepared.call_count == 2
 
     @patch("millpond.hoglake.metrics")
@@ -8341,7 +8379,7 @@ class TestStagedPreparedReconciliation:
 
         assert sink.write(conversion.table, kafka_offsets=offsets) == 1
 
-        assert len(lookup_calls) == 1
+        assert len(lookup_calls) == 2
         assert table.prepare_append_tables.call_count == 1
         assert catalog.commit_prepared.call_count == 1
         assert inner._prepared is None
@@ -8552,7 +8590,7 @@ class TestStagedPreparedReconciliation:
         with pytest.raises(hoglake.HoglakeSinkError, match="could not confirm commit receipt"):
             sink.write(conversion.table, kafka_offsets=offsets)
 
-        assert len(lookup_calls) == 1
+        assert len(lookup_calls) == 2
         assert catalog.commit_prepared.call_count == 1
         assert table.prepare_append_tables.call_count == 1
         assert inner._prepared is not None
@@ -8602,7 +8640,7 @@ class TestStagedPreparedReconciliation:
         with pytest.raises(hoglake.HoglakeSinkError, match="malformed commit receipt"):
             sink.write(conversion.table, kafka_offsets=offsets)
 
-        assert len(lookup_calls) == 1
+        assert len(lookup_calls) == 2
         assert catalog.commit_prepared.call_count == 1
         assert table.prepare_append_tables.call_count == 1
         assert inner._prepared is not None
@@ -8631,7 +8669,7 @@ class TestStagedPreparedReconciliation:
         fresh_sink = staged.StagedSink(fresh_inner, receipt_lookup=lookup)
 
         assert fresh_sink.write(conversion.table, kafka_offsets=offsets) == 0
-        assert len(lookup_calls) == 1
+        assert len(lookup_calls) == 2
         assert table.prepare_append_tables.call_count == 1
         assert catalog.commit_prepared.call_count == 1
         assert fresh_sink.last_write_was_replay() is True
@@ -8917,7 +8955,7 @@ class TestStagedPreparedReconciliation:
             )
 
         kafka.commit.assert_not_called()
-        assert len(lookup_calls) == 1
+        assert len(lookup_calls) == 2
         assert catalog.commit_prepared.call_count == 1
         assert inner._prepared is not None
 

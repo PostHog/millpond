@@ -408,6 +408,21 @@ def _scan_raw_source_payload(
     return digest.hexdigest(), captured, container_count, total_object_members, scalar_array_elements
 
 
+def _raw_payload_conversion_memory(raw: bytes) -> int:
+    """Memory accounting for one decoded JSON payload, matching ``convert``.
+
+    Uses the parsed string widths so equivalent literal and escaped JSON
+    encodings receive the same budget decision.
+    """
+    try:
+        parsed = orjson.loads(raw)
+    except Exception:
+        return 0
+    if not isinstance(parsed, dict):
+        return 0
+    return _conversion_memory_bytes(parsed, len(raw))
+
+
 def _raw_payload_conversion_limits(raw: bytes) -> tuple[int, frozenset[str]]:
     """Allocation count and top-level fields for chunk planning.
 
@@ -774,14 +789,6 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
         if not scan_failed and json_allocations + allocations > MAX_STAGED_JSON_ALLOCATIONS:
             rejections.append(REASON_UNSUPPORTED_PAYLOAD)
             continue
-        if not scan_failed and not raw_json.isascii():
-            # A non-ASCII string costs up to four bytes per code point in
-            # CPython, and flattening nested values creates a second copy
-            # while the parsed objects live. Reject the obviously over-budget
-            # case before materializing those two representations.
-            if conversion_memory_bytes + 9 * len(raw_json) > MAX_STAGED_CONVERSION_MEMORY_BYTES:
-                rejections.append(REASON_UNSUPPORTED_PAYLOAD)
-                continue
         parsed = arrow_converter.parse_message_raw(raw_json)
         if parsed is None:
             rejections.append(REASON_JSON_PARSE)
@@ -1674,8 +1681,27 @@ class StagedSink:
                     if derived is not None:
                         staged_key = derived
                         staged_key_generation = live_generation
-        reconcile = getattr(self._sink, "reconcile_prepared", None)
-        if reconcile is not None and kafka_offsets and (not staged_key_supported or staged_key is not None):
+
+        def sink_hook(name):
+            if name in getattr(self._sink, "__dict__", {}) or callable(getattr(type(self._sink), name, None)):
+                return getattr(self._sink, name)
+            return None
+
+        reconcile = sink_hook("reconcile_prepared")
+        prepared_evidence_digest_fn = sink_hook("prepared_evidence_digest")
+        prepared_evidence_matches_fn = sink_hook("prepared_evidence_matches")
+        defer_prepared_reconcile = (
+            bool(kafka_offsets)
+            and callable(prepared_evidence_digest_fn)
+            and callable(prepared_evidence_matches_fn)
+            and prepared_evidence_digest_fn() is not None
+        )
+        staged_receipt_evidence_fn = sink_hook("reconcile_staged_receipt_with_evidence")
+        defer_staged_receipt = bool(kafka_offsets) and callable(staged_receipt_evidence_fn) and commit_key is None
+
+        def reconcile_prepared_now() -> int | None:
+            if reconcile is None or not kafka_offsets or (staged_key_supported and staged_key is None):
+                return None
             reconcile_kwargs = {}
             if pinned_generation is not None:
                 reconcile_kwargs["expected_table_uuid"] = pinned_generation
@@ -1688,11 +1714,31 @@ class StagedSink:
                     self._accept_generation(live_generation)
                 elif pinned_generation is not None:
                     self._accept_generation(pinned_generation)
-                self._inner_write_attempted = False
                 self._last_write_replayed = True
-                return replayed
             self._inner_write_attempted = False
-        if staged_key_supported and kafka_offsets:
+            return replayed
+
+        def check_live_generation_after_reconcile() -> None:
+            if not callable(live_generation_fn):
+                return
+            current_live = live_generation_fn()
+            expected_live = (
+                pinned_generation if pinned_generation is not None else (self._generation or self._target_generation)
+            )
+            if current_live is None:
+                raise StagingGenerationHeld("live destination table is missing; refusing staged publication")
+            if expected_live is not None and current_live != expected_live:
+                raise StagingGenerationHeld(
+                    f"destination table generation changed from {expected_live} to {current_live}; "
+                    "refusing staged publication against a recreated destination"
+                )
+            self._accept_generation(current_live)
+
+        if not defer_prepared_reconcile:
+            replayed = reconcile_prepared_now()
+            if replayed is not None:
+                return replayed
+        if staged_key_supported and kafka_offsets and not defer_prepared_reconcile:
             if live_generation is None:
                 live_generation = live_generation_fn()
             if pinned_generation is not None and live_generation != pinned_generation:
@@ -1703,9 +1749,10 @@ class StagedSink:
             if live_generation is not None:
                 self._accept_generation(live_generation)
                 if staged_key is not None and staged_receipt_fn(staged_key, expected_table_uuid=live_generation):
-                    self._accept_generation(live_generation)
-                    self._last_write_replayed = True
-                    return 0
+                    if not defer_staged_receipt:
+                        self._accept_generation(live_generation)
+                        self._last_write_replayed = True
+                        return 0
             elif staged_key is not None:
                 raise StagingGenerationHeld(
                     "live destination table is missing; refusing to reconcile an explicit staged commit key"
@@ -1748,10 +1795,30 @@ class StagedSink:
                 row_keys=row_keys,
             )
         except TimeoutError as exc:
+            if defer_prepared_reconcile:
+                replayed = reconcile_prepared_now()
+                if replayed is not None:
+                    return replayed
+                check_live_generation_after_reconcile()
+            if defer_staged_receipt and staged_key is not None and kafka_offsets:
+                if staged_receipt_fn(staged_key, expected_table_uuid=generation):
+                    self._accept_generation(generation)
+                    self._last_write_replayed = True
+                    return 0
             raise StagingEvidenceHeld(
                 f"holding flush of {batch.num_rows} row(s): receipt lookup timed out ({exc})"
             ) from None
         if plan.blocked_reason:
+            if defer_prepared_reconcile:
+                replayed = reconcile_prepared_now()
+                if replayed is not None:
+                    return replayed
+                check_live_generation_after_reconcile()
+            if defer_staged_receipt and staged_key is not None and kafka_offsets:
+                if staged_receipt_fn(staged_key, expected_table_uuid=generation):
+                    self._accept_generation(generation)
+                    self._last_write_replayed = True
+                    return 0
             counts = Counter(plan.blocked_reason.values())
             summary = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
             raise StagingEvidenceHeld(
@@ -1771,6 +1838,23 @@ class StagedSink:
                     f"destination table generation changed from {generation} to {live_generation!r}; "
                     "refusing staged publication"
                 )
+        if defer_prepared_reconcile:
+            if not prepared_evidence_matches_fn(published):
+                raise StagingEvidenceHeld("holding flush: receipt evidence conflicts with the prepared staged payload")
+            replayed = reconcile_prepared_now()
+            if replayed is not None:
+                return replayed
+            check_live_generation_after_reconcile()
+        elif defer_staged_receipt and staged_key is not None and kafka_offsets:
+            try:
+                if staged_receipt_evidence_fn(staged_key, published, expected_table_uuid=generation):
+                    self._accept_generation(generation)
+                    self._last_write_replayed = True
+                    return 0
+            except Exception as exc:
+                if getattr(exc, "staged_evidence_changed", False):
+                    raise StagingEvidenceHeld(str(exc)) from None
+                raise
         inner_write_kwargs = dict(write_kwargs)
         if staged_key is not None and callable(staged_key_fn):
             inner_write_kwargs["commit_key"] = staged_key

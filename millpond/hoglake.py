@@ -1645,6 +1645,7 @@ class _FlushFacts:
     kafka_offsets: tuple[tuple[str, int, int, int], ...] = ()
     arrow_bytes: int = 0
     trigger: str | None = None
+    staged_evidence: str | None = None
 
 
 def _message_token(value) -> str:
@@ -1720,6 +1721,7 @@ def format_commit_message(
     stats: str,
     kafka_offsets: Sequence[tuple[str, int, int, int]] = (),
     limit: int = _MESSAGE_OFFSETS_LIMIT,
+    staged_evidence: str | None = None,
 ) -> str:
     """The text of a snapshot's `message`: what the flush was, then where
     it came from in Kafka.
@@ -1775,7 +1777,10 @@ def format_commit_message(
     by_topic: dict[str, list[tuple[int, int, int]]] = {}
     for topic, partition, first, last in kafka_offsets or ():
         by_topic.setdefault(topic, []).append((partition, first, last))
-    return "\n".join([summary, *(_offsets_line(topic, sorted(by_topic[topic]), limit) for topic in sorted(by_topic))])
+    lines = [summary, *(_offsets_line(topic, sorted(by_topic[topic]), limit) for topic in sorted(by_topic))]
+    if staged_evidence is not None:
+        lines.append(f"staged_evidence={staged_evidence}")
+    return "\n".join(lines)
 
 
 def codec_token(compression: str | None, level: int | None) -> str:
@@ -1902,17 +1907,17 @@ def _staged_evidence_digest(batch: pa.Table) -> str | None:
     for name in present:
         field = batch.schema.field(name)
         column = batch.column(name)
-        if isinstance(column, pa.ChunkedArray):
-            column = column.combine_chunks()
         digest.update(name.encode("utf-8"))
         digest.update(str(field.type).encode("utf-8"))
-        digest.update(len(column).to_bytes(8, "big"))
-        for buffer in column.buffers():
-            if buffer is None:
-                digest.update(b"none")
-            else:
-                digest.update(buffer.size.to_bytes(8, "big"))
-                digest.update(buffer.to_pybytes())
+        chunks = column.chunks if isinstance(column, pa.ChunkedArray) else [column]
+        for chunk in chunks:
+            digest.update(len(chunk).to_bytes(8, "big"))
+            for buffer in chunk.buffers():
+                if buffer is None:
+                    digest.update(b"none")
+                else:
+                    digest.update(buffer.size.to_bytes(8, "big"))
+                    digest.update(memoryview(buffer))
     return digest.hexdigest()
 
 
@@ -2358,6 +2363,25 @@ class HoglakeSink:
             retryable=True,
         )
 
+    def reconcile_staged_receipt_with_evidence(
+        self,
+        commit_key: str,
+        batch: pa.Table,
+        *,
+        expected_table_uuid: str | None = None,
+    ) -> bool:
+        """Confirm a staged receipt only when its stored snapshot evidence matches ``batch``."""
+        if not self.reconcile_staged_receipt(commit_key, expected_table_uuid=expected_table_uuid):
+            return False
+        stored = self._published_evidence_digest(commit_key)
+        current = _staged_evidence_digest(batch)
+        if stored is None or current is None or stored != current:
+            raise HoglakeSinkError(
+                "stored staged publication evidence does not match this receipt evidence; refusing to advance offsets",
+                staged_evidence_changed=True,
+            )
+        return True
+
     def _prepared_receipt_status(self, key: str) -> str:
         """Read-only receipt state: confirmed, absent, malformed or unknown.
 
@@ -2389,6 +2413,17 @@ class HoglakeSink:
             return "confirmed"
         log.warning("Malformed commit receipt for idempotency key %s; refusing to confirm", key)
         return "malformed"
+
+    def prepared_evidence_digest(self) -> str | None:
+        """Evidence digest of a retained staged prepared payload, if any."""
+        if self._prepared is None:
+            return None
+        return self._prepared_evidence_digest
+
+    def prepared_evidence_matches(self, batch: pa.Table) -> bool:
+        """Whether ``batch`` carries the receipt evidence the prepared payload was built from."""
+        digest = _staged_evidence_digest(batch)
+        return digest is not None and digest == self._prepared_evidence_digest
 
     def reconcile_prepared(
         self,
@@ -2553,7 +2588,7 @@ class HoglakeSink:
             # a 422 the retry loop could never clear.
             return 0
 
-        evidence_digest = _staged_evidence_digest(batch)
+        evidence_digest = _staged_evidence_digest(batch) if commit_key is not None else None
         identity = tuple(kafka_offsets) if kafka_offsets else None
         if identity is not None and self._prepared is not None and self._prepared_offsets == identity:
             # A retry of a flush whose registration is already uploaded.
@@ -2574,11 +2609,7 @@ class HoglakeSink:
                         generation_changed=True,
                     )
             if commit_key is None or self._prepared.get("idempotency_key") == commit_key:
-                if evidence_digest != self._prepared_evidence_digest:
-                    self._discard_prepared(
-                        "receipt evidence changed since the prepared payload was built",
-                        reason="staged_evidence_changed",
-                    )
+                if commit_key is not None and evidence_digest != self._prepared_evidence_digest:
                     raise HoglakeSinkError(
                         "prepared staged payload was built from different receipt evidence than this retry; "
                         "refusing to replay it",
@@ -2607,7 +2638,12 @@ class HoglakeSink:
         # `_evolve_and_align` holds the flush while any change it was held
         # for is not live; past it, every one is in the table.
         self._held_schema.clear()
-        facts = _FlushFacts(kafka_offsets=identity or (), arrow_bytes=arrow_bytes, trigger=trigger)
+        facts = _FlushFacts(
+            kafka_offsets=identity or (),
+            arrow_bytes=arrow_bytes,
+            trigger=trigger,
+            staged_evidence=evidence_digest,
+        )
         # Timed as a whole, both prepares of the self-heal below included
         # and whether or not it raises: this is what one attempt's local
         # work costs for THIS batch, and `write_flush_deadline` reserves
@@ -3352,6 +3388,7 @@ class HoglakeSink:
             codec=self._codec,
             stats=self._stats,
             kafka_offsets=facts.kafka_offsets,
+            staged_evidence=facts.staged_evidence,
         )
         # Timed around the pyhoglake call alone, for
         # `hoglake_prepare_seconds` — both outcomes, under `result`; the
@@ -4063,6 +4100,36 @@ class HoglakeSink:
             retryable=False,
         )
 
+    def _published_evidence_digest(self, key: str) -> str | None:
+        """The staged evidence digest recorded on the snapshot a commit receipt names."""
+        from urllib.parse import quote
+
+        path = f"/catalogs/{quote(self._cfg.hoglake_catalog, safe='')}/commit/receipts/{quote(key, safe='')}"
+        try:
+            receipt = self._client._request("GET", path)
+        except Exception:
+            return None
+        if not isinstance(receipt, Mapping):
+            return None
+        snapshot_id = receipt.get("snapshot_id")
+        if type(snapshot_id) is not int or snapshot_id < 0:
+            return None
+        try:
+            snapshots = self._catalog.snapshots(before=snapshot_id + 1, limit=1)
+            snapshot = next(iter(snapshots), None)
+        except Exception:
+            return None
+        if snapshot is None or getattr(snapshot, "snapshot_id", None) != snapshot_id:
+            return None
+        message = getattr(snapshot, "message", None)
+        if not isinstance(message, str):
+            return None
+        prefix = "staged_evidence="
+        for line in message.splitlines():
+            if line.startswith(prefix):
+                return line[len(prefix) :]
+        return None
+
     def _accept_already_published(self, payload: dict, files: list) -> int:
         """The receipt exists and our request is not the one it was
         written for. Decide whether that means the rows are in the lake.
@@ -4137,6 +4204,18 @@ class HoglakeSink:
         offsets advance over whichever publication landed first, and the
         warning below names the key so it can be traced.
         """
+        if self._prepared_evidence_digest is not None:
+            stored_evidence = self._published_evidence_digest(payload["idempotency_key"])
+            if stored_evidence != self._prepared_evidence_digest:
+                self._discard_prepared(
+                    "stored staged publication evidence does not match this registration",
+                    reason="staged_evidence_changed",
+                )
+                raise HoglakeSinkError(
+                    "stored staged publication evidence does not match this retry; "
+                    "refusing to acknowledge the existing receipt",
+                    staged_evidence_changed=True,
+                )
         log.warning(
             "Kafka offsets for this flush were already published to %s.%s under a different "
             "registration (idempotency key %s); this process publishes nothing and orphans %d "

@@ -236,8 +236,10 @@ def _staged_conversion_chunk_length(values: list[bytes]) -> int:
     allocation_budget = staged.MAX_STAGED_JSON_ALLOCATIONS
     field_budget = staged.MAX_STAGED_PROJECTED_FIELDS
     cell_budget = staged.MAX_STAGED_PROJECTED_CELLS
+    memory_budget = staged.MAX_STAGED_CONVERSION_MEMORY_BYTES
     total_bytes = 0
     total_allocations = 0
+    total_memory = 0
     fields: set[str] = set()
     rows = 0
     for index, raw in enumerate(values):
@@ -246,9 +248,11 @@ def _staged_conversion_chunk_length(values: list[bytes]) -> int:
             size = 0
             allocations = 0
             message_fields: frozenset[str] = frozenset()
+            memory_exact = 0
         else:
             size = len(decoded)
             allocations, message_fields = staged._raw_payload_conversion_limits(decoded)
+            memory_exact = staged._raw_payload_conversion_memory(decoded)
         # Staged conversion appends the private source-payload digest
         # column before the pending buffer checks its projection budget.
         projected_fields = len(fields | message_fields) + 1
@@ -258,11 +262,13 @@ def _staged_conversion_chunk_length(values: list[bytes]) -> int:
             or total_allocations + allocations > allocation_budget
             or projected_fields > field_budget
             or projected_cells > cell_budget
+            or total_memory + memory_exact > memory_budget
         )
         if index > 0 and exceeds:
             return index
         total_bytes += size
         total_allocations += allocations
+        total_memory += memory_exact
         rows += 1
         fields.update(message_fields)
     return len(values)
@@ -1503,6 +1509,26 @@ def main():
             _merge_offsets(resume, staged_buffer.deliveries)
             return resume
 
+        def staged_retained_bytes() -> int:
+            return pending_bytes + sum(table.nbytes for table, _ in staged_deferred)
+
+        def service_staged_kafka() -> None:
+            """Keep Kafka serviced between bounded flushes without a full poll.
+
+            Fetches at most one message so liveness advances and any message
+            returned is retained in the staged buffer until its own flush.
+            """
+            service_msgs = kafka.consume(num_messages=1, timeout=0.0)
+            server.health.record_poll()
+            for msg in service_msgs:
+                if msg.error():
+                    metrics.errors_total.labels(type="kafka").inc()
+                    log.warning("Kafka error: %s", msg.error())
+                    continue
+                metrics.records_consumed_total.labels(partition=str(msg.partition())).inc()
+                if msg.value() is not None:
+                    staged_buffer.add(msg.value(), msg.topic(), msg.partition(), msg.offset())
+
         hold = _FlushHold()
 
         def drain_staged_conversion() -> bool:
@@ -1510,10 +1536,14 @@ def main():
 
             Returns False when a chunk holds conversion; converted chunks stay
             in the pending/deferred buffers with their offsets, and the raw
-            tail remains in staged_buffer for a later retry.
+            tail remains in staged_buffer for a later retry. Stops converting
+            once retained Arrow bytes reach the flush target so one poll
+            cannot expand past the byte budget in a single drain.
             """
             nonlocal last_lag_sample
             while staged_buffer.held:
+                if (pending_records > 0 or staged_deferred) and staged_retained_bytes() >= cfg.flush_size:
+                    break
                 table_offsets: dict[tuple[str, int], tuple[int, int]] = {}
                 try:
                     table = _convert_staged_buffer(staged_buffer, sink, cfg, table_offsets)
@@ -1533,19 +1563,28 @@ def main():
             return True
 
         while not shutdown:
+            now = time.monotonic()
+            if staged_mode and staged_buffer.held and not hold.blocks(now):
+                if drain_staged_conversion():
+                    hold.release(kafka, buffered_resume_offsets(), now)
             remaining = cfg.flush_interval_s - (time.monotonic() - last_flush)
             held_wait = hold.wait_s(time.monotonic())
             if held_wait is not None:
                 # Held: the flush triggers already fired and stay fired;
                 # what decides the next attempt is the hold's clock.
                 remaining = held_wait
-            drain_deferred = (
+            staged_backlog = (
                 staged_mode
-                and (bool(staged_deferred) or staged_draining_deferred)
-                and pending_records > 0
                 and not hold.blocks(time.monotonic())
+                and (
+                    staged_buffer.held
+                    or bool(staged_deferred)
+                    or staged_draining_deferred
+                    or (pending_records > 0 and pending_bytes >= cfg.flush_size)
+                )
             )
-            if drain_deferred:
+            if staged_backlog:
+                service_staged_kafka()
                 msgs = []
             else:
                 timeout = _consume_timeout(remaining)
@@ -1612,7 +1651,7 @@ def main():
                         if skipped > 0:
                             metrics.records_skipped_total.labels(reason="json_parse").inc(skipped)
 
-            if staged_mode and staged_buffer.held:
+            if staged_mode and staged_buffer.held and hold.active:
                 now = time.monotonic()
                 if now - last_lag_sample >= _LAG_SAMPLE_INTERVAL_S:
                     _update_lag_metrics(
