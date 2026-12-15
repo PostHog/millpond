@@ -293,6 +293,66 @@ class TestStagedConversion:
             sink.write(result)
         assert inner.writes == []
 
+    def test_raw_numeric_uuid_rounding_is_rejected_before_publication(self):
+        result = staged.convert([b'{"uuid":9007199254740995.0,"team_id":7,"source_id":"s1","copy_id":"c1"}'])
+
+        assert result.table is None
+        assert result.rejections == (staged.REASON_UNSUPPORTED_PAYLOAD,)
+
+    def test_canonical_payload_distinguishes_signed_zero(self):
+        positive = staged._canonical_raw_source_payload(
+            b'{"team_id":7,"source_id":"s1","copy_id":"c1","properties":0.0}'
+        )
+        negative = staged._canonical_raw_source_payload(
+            b'{"team_id":7,"source_id":"s1","copy_id":"c1","properties":-0.0}'
+        )
+
+        assert positive != negative
+
+    def test_signed_zero_duplicate_copies_block_as_conflicting(self):
+        conversion = staged.convert(
+            [
+                b'{"uuid":"a","team_id":7,"source_id":"s1","copy_id":"c1","properties":0.0}',
+                b'{"uuid":"a","team_id":7,"source_id":"s1","copy_id":"c1","properties":-0.0}',
+            ]
+        )
+        assert conversion.table is not None
+
+        result = join_receipts(
+            conversion.table,
+            [_receipt(source_id="s1", copy_id="c1")],
+            target_generation="events-v1",
+        )
+
+        assert result.ready is None
+        assert result.reasons == (staged.REASON_CONFLICTING_DUPLICATES,) * 2
+
+    def test_nested_payload_canonicalization_scans_each_string_once(self, monkeypatch):
+        original = arrow_converter._skip_json_string
+        calls = 0
+
+        def counting(raw, index):
+            nonlocal calls
+            calls += 1
+            return original(raw, index)
+
+        monkeypatch.setattr(arrow_converter, "_skip_json_string", counting)
+        value = b"x" * (1024 * 1024)
+        raw = (
+            b'{"team_id":7,"source_id":"s1","copy_id":"c1","properties":'
+            + b"[" * 160
+            + b'"'
+            + value
+            + b'"'
+            + b"]" * 160
+            + b"}"
+        )
+
+        digest = staged._canonical_raw_source_payload(raw)
+
+        assert len(digest) == 64
+        assert calls <= 10
+
     def test_valid_records_match_normal_conversion(self):
         messages = [
             _message(uuid="a", source_id="s1", copy_id="c1", properties={"k": "v"}),

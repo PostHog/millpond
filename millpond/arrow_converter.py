@@ -665,15 +665,6 @@ class DuplicateJSONKeyError(ValueError):
     """A JSON object repeats a key."""
 
 
-_JSON_WHITESPACE = b" \t\r\n"
-
-
-def _skip_json_whitespace(raw: bytes, index: int) -> int:
-    while index < len(raw) and raw[index] in _JSON_WHITESPACE:
-        index += 1
-    return index
-
-
 def _skip_json_string(raw: bytes, index: int) -> int:
     index += 1  # opening quote
     while index < len(raw):
@@ -687,71 +678,7 @@ def _skip_json_string(raw: bytes, index: int) -> int:
     raise ValueError("unterminated JSON string")
 
 
-def _skip_json_value(raw: bytes, index: int) -> int:
-    index = _skip_json_whitespace(raw, index)
-    if index >= len(raw):
-        raise ValueError("missing JSON value")
-    byte = raw[index]
-    if byte == 0x22:
-        return _skip_json_string(raw, index)
-    if byte in (0x7B, 0x5B):
-        depth = 0
-        while index < len(raw):
-            byte = raw[index]
-            if byte == 0x22:
-                index = _skip_json_string(raw, index)
-                continue
-            if byte in (0x7B, 0x5B):
-                depth += 1
-            elif byte in (0x7D, 0x5D):
-                depth -= 1
-                if depth == 0:
-                    return index + 1
-            index += 1
-        raise ValueError("unterminated JSON container")
-    while index < len(raw) and raw[index] not in b" \t\r\n,}]":
-        index += 1
-    return index
-
-
-def _has_duplicate_top_level_key(raw: bytes) -> bool:
-    """Scan top-level object keys without decoding nested values a second time."""
-    index = _skip_json_whitespace(raw, 0)
-    if index >= len(raw) or raw[index] != 0x7B:
-        return False
-    index = _skip_json_whitespace(raw, index + 1)
-    if index < len(raw) and raw[index] == 0x7D:
-        return False
-    seen: set[str] = set()
-    while index < len(raw):
-        index = _skip_json_whitespace(raw, index)
-        if index >= len(raw) or raw[index] != 0x22:
-            raise ValueError("expected top-level JSON object key")
-        key_end = _skip_json_string(raw, index)
-        key = orjson.loads(raw[index:key_end])
-        if not isinstance(key, str):
-            raise ValueError("JSON object key is not a string")
-        if key in seen:
-            return True
-        seen.add(key)
-        index = _skip_json_whitespace(raw, key_end)
-        if index >= len(raw) or raw[index] != 0x3A:
-            raise ValueError("expected colon after JSON object key")
-        index = _skip_json_value(raw, index + 1)
-        index = _skip_json_whitespace(raw, index)
-        if index >= len(raw):
-            raise ValueError("unterminated JSON object")
-        byte = raw[index]
-        if byte == 0x2C:
-            index += 1
-            continue
-        if byte == 0x7D:
-            return False
-        raise ValueError("expected comma or closing brace")
-    raise ValueError("unterminated JSON object")
-
-
-def decode_message_with_raw(raw: bytes, *, reject_duplicate_keys: bool = False) -> tuple[dict, bytes] | None:
+def decode_message_with_raw(raw: bytes) -> tuple[dict, bytes] | None:
     """Decode one message and return its parsed object plus decompressed JSON bytes.
 
     The raw bytes let staged conversion canonicalize exact JSON numeric tokens
@@ -770,32 +697,22 @@ def decode_message_with_raw(raw: bytes, *, reject_duplicate_keys: bool = False) 
     except orjson.JSONDecodeError:
         log.warning("Skipping malformed JSON value (%d bytes)", len(raw))
         return None
-    if reject_duplicate_keys:
-        try:
-            has_duplicate = _has_duplicate_top_level_key(raw)
-        except Exception:
-            log.warning("Skipping malformed JSON value (%d bytes)", len(raw))
-            return None
-        if has_duplicate:
-            raise DuplicateJSONKeyError("duplicate top-level JSON key")
     if not isinstance(parsed, dict):
         log.warning("Skipping non-dict JSON value: %s", type(parsed).__name__)
         return None
     return parsed, raw
 
 
-def decode_message(raw: bytes, *, reject_duplicate_keys: bool = False) -> dict | None:
+def decode_message(raw: bytes) -> dict | None:
     """Decode one Kafka message value into a JSON object, or None if unusable.
 
     Decompresses LZ4-framed values (see `_decode_value`) and parses JSON via
     orjson. Undecodable frames, malformed JSON and non-object JSON are logged
     and skipped, the same way `convert` has always handled them. Callers that
     need per-message outcomes (rather than just a table) use this directly and
-    then `convert_records`. With ``reject_duplicate_keys`` a repeated top-level
-    key raises ``DuplicateJSONKeyError`` instead of collapsing to the last
-    value; orjson remains the strict decoder for malformed input.
+    then `convert_records`.
     """
-    decoded = decode_message_with_raw(raw, reject_duplicate_keys=reject_duplicate_keys)
+    decoded = decode_message_with_raw(raw)
     return None if decoded is None else decoded[0]
 
 

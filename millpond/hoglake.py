@@ -4719,6 +4719,8 @@ class HoglakeSink:
                 continue
             field = target.field(name)
             column = batch.column(name)
+            if not field.nullable and column.null_count:
+                raise self._required_columns_null_held(name)
             if _is_variant_arrow_type(field.type):
                 if column.null_count < len(column):
                     raise self._required_columns_preserved_held(

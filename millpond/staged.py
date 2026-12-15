@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping
@@ -222,7 +223,7 @@ def _canonical_json_number(token: bytes) -> bytes:
     if not isinstance(exponent, int):
         return token
     if all(digit == 0 for digit in digits):
-        return b"0"
+        return b"-0" if sign else b"0"
     digits = list(digits)
     while len(digits) > 1 and digits[-1] == 0:
         digits.pop()
@@ -231,25 +232,17 @@ def _canonical_json_number(token: bytes) -> bytes:
     return f"{prefix}{''.join(str(digit) for digit in digits)}e{exponent}".encode("ascii")
 
 
-def _canonical_raw_source_payload(raw: bytes) -> str:
-    """Hash raw JSON bytes while preserving exact numeric tokens.
-
-    Object keys are sorted and strings are decoded so equivalent reordered
-    payloads compare equal. Repeated object keys at any depth are rejected
-    instead of collapsing to one ambiguous value. Numbers are canonicalized
-    from their exact decimal token rather than the parsed binary64 value, so
-    distinct large values that round to the same float remain distinguishable.
-    Arrays are scanned twice without materializing elements, keeping
-    wide-array memory bounded.
-    """
+def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> tuple[str, bytes | None]:
+    """Hash raw JSON bytes once while optionally capturing one top-level value."""
     digest = hashlib.sha256()
+    captured: bytes | None = None
 
     def skip_ws(index: int) -> int:
         while index < len(raw) and raw[index] in b" \t\r\n":
             index += 1
         return index
 
-    def scan_value(index: int) -> int:
+    def scan_into(index: int, target, *, top_level: bool = False) -> int:
         index = skip_ws(index)
         if index >= len(raw):
             raise ValueError("missing JSON value")
@@ -260,69 +253,18 @@ def _canonical_raw_source_payload(raw: bytes) -> str:
             if not isinstance(value, str):
                 raise TypeError("JSON string did not decode")
             encoded = value.encode("utf-8")
-            digest.update(b"s" + len(encoded).to_bytes(8, "big") + encoded)
+            target.update(b"s" + len(encoded).to_bytes(8, "big") + encoded)
             return end
         if byte == 0x7B:
-            index = skip_ws(index + 1)
-            entries: dict[str, int] = {}
-            if index < len(raw) and raw[index] == 0x7D:
-                digest.update(b"d" + (0).to_bytes(8, "big"))
-                return index + 1
-            while True:
-                index = skip_ws(index)
-                if index >= len(raw) or raw[index] != 0x22:
-                    raise ValueError("expected JSON object key")
-                key_end = arrow_converter._skip_json_string(raw, index)
-                key = orjson.loads(raw[index:key_end])
-                if not isinstance(key, str):
-                    raise TypeError("JSON object key is not a string")
-                index = skip_ws(key_end)
-                if index >= len(raw) or raw[index] != 0x3A:
-                    raise ValueError("expected JSON colon")
-                value_start = skip_ws(index + 1)
-                value_end = arrow_converter._skip_json_value(raw, value_start)
-                if key in entries:
-                    raise arrow_converter.DuplicateJSONKeyError("duplicate nested JSON key")
-                entries[key] = value_start
-                index = skip_ws(value_end)
-                if index >= len(raw):
-                    raise ValueError("unterminated JSON object")
-                if raw[index] == 0x2C:
-                    index += 1
-                    continue
-                if raw[index] == 0x7D:
-                    break
-                raise ValueError("expected JSON object separator")
-            keys = sorted(entries)
-            digest.update(b"d" + len(keys).to_bytes(8, "big"))
-            for key in keys:
-                encoded = key.encode("utf-8")
-                digest.update(b"k" + len(encoded).to_bytes(8, "big") + encoded)
-                scan_value(entries[key])
-            return index + 1
+            return scan_object(index, target, top_level=top_level)
         if byte == 0x5B:
+            target.update(b"l")
             index = skip_ws(index + 1)
             if index < len(raw) and raw[index] == 0x5D:
-                digest.update(b"l" + (0).to_bytes(8, "big"))
+                target.update(b"e")
                 return index + 1
-            count = 0
-            probe = index
             while True:
-                probe = arrow_converter._skip_json_value(raw, probe)
-                count += 1
-                probe = skip_ws(probe)
-                if probe >= len(raw):
-                    raise ValueError("unterminated JSON array")
-                if raw[probe] == 0x2C:
-                    probe = skip_ws(probe + 1)
-                    continue
-                if raw[probe] == 0x5D:
-                    break
-                raise ValueError("expected JSON array separator")
-            digest.update(b"l" + count.to_bytes(8, "big"))
-            index = skip_ws(index)
-            while True:
-                index = scan_value(index)
+                index = scan_into(index, target)
                 index = skip_ws(index)
                 if index >= len(raw):
                     raise ValueError("unterminated JSON array")
@@ -330,16 +272,17 @@ def _canonical_raw_source_payload(raw: bytes) -> str:
                     index = skip_ws(index + 1)
                     continue
                 if raw[index] == 0x5D:
+                    target.update(b"e")
                     return index + 1
                 raise ValueError("expected JSON array separator")
         if raw.startswith(b"true", index):
-            digest.update(b"b1")
+            target.update(b"b1")
             return index + 4
         if raw.startswith(b"false", index):
-            digest.update(b"b0")
+            target.update(b"b0")
             return index + 5
         if raw.startswith(b"null", index):
-            digest.update(b"n")
+            target.update(b"n")
             return index + 4
         end = index
         while end < len(raw) and raw[end] not in b" \t\r\n,]}":
@@ -349,11 +292,69 @@ def _canonical_raw_source_payload(raw: bytes) -> str:
             raise ValueError("missing JSON value")
         tag = b"f" if any(marker in token for marker in (b".", b"e", b"E")) else b"i"
         canonical = _canonical_json_number(token)
-        digest.update(tag + len(canonical).to_bytes(8, "big") + canonical)
+        target.update(tag + len(canonical).to_bytes(8, "big") + canonical)
         return end
 
-    scan_value(0)
-    return digest.hexdigest()
+    def scan_object(index: int, target, *, top_level: bool = False) -> int:
+        nonlocal captured
+        index = skip_ws(index + 1)
+        entries: dict[str, bytes] = {}
+        if index < len(raw) and raw[index] == 0x7D:
+            target.update(b"d" + (0).to_bytes(8, "big"))
+            return index + 1
+        while True:
+            index = skip_ws(index)
+            if index >= len(raw) or raw[index] != 0x22:
+                raise ValueError("expected JSON object key")
+            key_end = arrow_converter._skip_json_string(raw, index)
+            key = orjson.loads(raw[index:key_end])
+            if not isinstance(key, str):
+                raise TypeError("JSON object key is not a string")
+            index = skip_ws(key_end)
+            if index >= len(raw) or raw[index] != 0x3A:
+                raise ValueError("expected JSON colon")
+            if key in entries:
+                raise arrow_converter.DuplicateJSONKeyError("duplicate nested JSON key")
+            value_start = skip_ws(index + 1)
+            child = hashlib.sha256()
+            value_end = scan_into(value_start, child)
+            if top_level and capture_key is not None and key == capture_key:
+                captured = raw[value_start:value_end]
+            entries[key] = child.digest()
+            index = skip_ws(value_end)
+            if index >= len(raw):
+                raise ValueError("unterminated JSON object")
+            if raw[index] == 0x2C:
+                index += 1
+                continue
+            if raw[index] == 0x7D:
+                break
+            raise ValueError("expected JSON object separator")
+        keys = sorted(entries)
+        target.update(b"d" + len(keys).to_bytes(8, "big"))
+        for key in keys:
+            encoded = key.encode("utf-8")
+            target.update(b"k" + len(encoded).to_bytes(8, "big") + encoded)
+            target.update(entries[key])
+        return index + 1
+
+    scan_into(0, digest, top_level=True)
+    return digest.hexdigest(), captured
+
+
+def _canonical_raw_source_payload(raw: bytes) -> str:
+    """Hash raw JSON bytes while preserving exact numeric tokens.
+
+    Object keys are sorted and strings are decoded so equivalent reordered
+    payloads compare equal. Repeated object keys at any depth are rejected
+    instead of collapsing to one ambiguous value. Numbers are canonicalized
+    from their exact decimal token rather than the parsed binary64 value, so
+    distinct large values that round to the same float remain distinguishable.
+    Each subtree is scanned once: object members hash into fixed-size child
+    digests, and arrays stream elements into the parent digest without
+    materializing them.
+    """
+    return _scan_raw_source_payload(raw)[0]
 
 
 def _validate_source_record(record: dict) -> str | None:
@@ -391,12 +392,46 @@ def _uuid_value_preserved(original: object, converted: object) -> bool:
     return type(original) is type(converted) and original == converted
 
 
+def _uuid_matches_raw(raw_token: bytes | None, original: object, converted: object) -> bool:
+    """Compare a converted UUID value with the exact raw JSON token when available."""
+    if raw_token is None:
+        return _uuid_value_preserved(original, converted)
+    token = raw_token.strip()
+    if token == b"null":
+        return converted is None
+    if token in (b"true", b"false"):
+        expected = token == b"true"
+        return type(converted) is bool and converted == expected
+    if token.startswith(b'"'):
+        try:
+            expected_text = orjson.loads(token)
+        except Exception:
+            return False
+        return type(converted) is str and converted == expected_text
+    try:
+        expected_number = Decimal(token.decode("ascii"))
+    except Exception:
+        return False
+    if isinstance(converted, bool) or not isinstance(converted, (int, float)):
+        return False
+    if isinstance(converted, float):
+        if not math.isfinite(converted):
+            return False
+        if expected_number == 0:
+            return converted == 0 and expected_number.is_signed() == (math.copysign(1.0, converted) < 0)
+        return Decimal.from_float(converted) == expected_number
+    if expected_number == 0:
+        return not expected_number.is_signed()
+    return Decimal(converted) == expected_number
+
+
 def _filter_unpreserved_uuids(
     table: pa.Table | None,
     records: list[dict],
     payloads: list[str],
     accepted_indices: list[int],
     rejections: list[str | None],
+    raw_uuid_tokens: list[bytes | None],
 ) -> tuple[pa.Table | None, list[str]]:
     if table is None:
         return None, []
@@ -404,8 +439,10 @@ def _filter_unpreserved_uuids(
         return table, payloads
     converted = table.column(EVENT_UUID_COLUMN).to_pylist()
     keep: list[int] = []
-    for row, (record, index, converted_value) in enumerate(zip(records, accepted_indices, converted, strict=True)):
-        if EVENT_UUID_COLUMN in record and not _uuid_value_preserved(record[EVENT_UUID_COLUMN], converted_value):
+    for row, (record, index, converted_value, raw_token) in enumerate(
+        zip(records, accepted_indices, converted, raw_uuid_tokens, strict=True)
+    ):
+        if EVENT_UUID_COLUMN in record and not _uuid_matches_raw(raw_token, record[EVENT_UUID_COLUMN], converted_value):
             rejections[index] = REASON_UNSUPPORTED_PAYLOAD
             continue
         keep.append(row)
@@ -422,6 +459,7 @@ def _convert_accepted_records(
     accepted_indices: list[int],
     json_text_columns: Collection[str],
     rejections: list[str | None],
+    raw_uuid_tokens: list[bytes | None],
 ) -> tuple[pa.Table | None, list[str]]:
     try:
         table = arrow_converter.convert_records(records, json_text_columns=json_text_columns)
@@ -429,7 +467,8 @@ def _convert_accepted_records(
         good_records: list[dict] = []
         good_payloads: list[str] = []
         good_indices: list[int] = []
-        for record, payload, index in zip(records, payloads, accepted_indices, strict=True):
+        good_tokens: list[bytes | None] = []
+        for record, payload, index, raw_token in zip(records, payloads, accepted_indices, raw_uuid_tokens, strict=True):
             try:
                 arrow_converter.convert_records([record], json_text_columns=json_text_columns)
             except Exception:
@@ -438,6 +477,7 @@ def _convert_accepted_records(
             good_records.append(record)
             good_payloads.append(payload)
             good_indices.append(index)
+            good_tokens.append(raw_token)
         if not good_records:
             return None, []
         try:
@@ -446,8 +486,8 @@ def _convert_accepted_records(
             for index in good_indices:
                 rejections[index] = REASON_UNSUPPORTED_PAYLOAD
             return None, []
-        return _filter_unpreserved_uuids(table, good_records, good_payloads, good_indices, rejections)
-    return _filter_unpreserved_uuids(table, records, payloads, accepted_indices, rejections)
+        return _filter_unpreserved_uuids(table, good_records, good_payloads, good_indices, rejections, good_tokens)
+    return _filter_unpreserved_uuids(table, records, payloads, accepted_indices, rejections, raw_uuid_tokens)
 
 
 def _rejection_summary(counts: Mapping[str, int]) -> str:
@@ -477,12 +517,9 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
     payloads: list[str] = []
     accepted_indices: list[int] = []
     rejections: list[str | None] = []
+    raw_uuid_tokens: list[bytes | None] = []
     for raw in messages:
-        try:
-            decoded = arrow_converter.decode_message_with_raw(raw, reject_duplicate_keys=True)
-        except arrow_converter.DuplicateJSONKeyError:
-            rejections.append(REASON_DUPLICATE_JSON_KEY)
-            continue
+        decoded = arrow_converter.decode_message_with_raw(raw)
         if decoded is None:
             rejections.append(REASON_JSON_PARSE)
             continue
@@ -492,7 +529,7 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
             rejections.append(reason)
             continue
         try:
-            payload = _canonical_raw_source_payload(raw_json)
+            payload, raw_uuid_token = _scan_raw_source_payload(raw_json, capture_key=EVENT_UUID_COLUMN)
         except arrow_converter.DuplicateJSONKeyError:
             rejections.append(REASON_DUPLICATE_JSON_KEY)
             continue
@@ -502,9 +539,12 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
         accepted_indices.append(len(rejections))
         records.append(parsed)
         payloads.append(payload)
+        raw_uuid_tokens.append(raw_uuid_token)
         rejections.append(None)
 
-    table, payloads = _convert_accepted_records(records, payloads, accepted_indices, json_text_columns, rejections)
+    table, payloads = _convert_accepted_records(
+        records, payloads, accepted_indices, json_text_columns, rejections, raw_uuid_tokens
+    )
     if table is not None:
         table = table.append_column(
             pa.field(SOURCE_PAYLOAD_COLUMN, pa.string(), nullable=False),
