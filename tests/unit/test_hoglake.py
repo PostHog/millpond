@@ -11,6 +11,7 @@ import re
 import uuid
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -8423,6 +8424,9 @@ class TestStagedPreparedReconciliation:
         other = [MagicMock(topic="events_json", partition=0, offset=0, copy_id="c1")]
         assert not sink.commit_key_matches(scope, offsets, other, key)
         assert not sink.commit_key_matches(scope, offsets, planned, None)
+        ranges = [SimpleNamespace(topic="events_json", partition=0, first=0, last=1)]
+        assert sink.commit_key(scope, ranges, planned_copies=planned) == key
+        assert sink.commit_key_matches(scope, ranges, planned, key)
 
     def test_staged_explicit_commit_key_replays_fresh_sink_receipt(self):
         inner, client, catalog, ns, table = _sink(columns=self._columns())

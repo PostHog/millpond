@@ -459,9 +459,16 @@ def derive_staged_commit_key(
     """Derive the versioned staged-only commit key from generation and delivered identities."""
     if not isinstance(table_uuid, str) or not table_uuid or not kafka_offsets:
         return None
-    offsets = sorted(
-        (str(topic), int(partition), int(first), int(last)) for topic, partition, first, last in kafka_offsets
-    )
+    normalized_offsets: list[tuple[str, int, int, int]] = []
+    for item in kafka_offsets:
+        to_wire = getattr(item, "to_wire", None)
+        if callable(to_wire):
+            item = to_wire()
+        elif all(hasattr(item, attr) for attr in ("topic", "partition", "first", "last")):
+            item = (item.topic, item.partition, item.first, item.last)
+        topic, partition, first, last = item
+        normalized_offsets.append((str(topic), int(partition), int(first), int(last)))
+    offsets = sorted(normalized_offsets)
     normalized_identities: list[list[object]] = []
     for item in identities or ():
         normalized_identities.append(
