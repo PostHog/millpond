@@ -1917,10 +1917,9 @@ def _staged_upload_key(commit_key: str, evidence_digest: str | None) -> str | No
     """Directory key for staged uploads, derived from commit key and evidence.
 
     The server receipt is keyed by the stable commit key, while the uploaded
-    file paths carry this derived key. A replay after a restart with the same
-    evidence lands in the same directory, so a table-scoped file read can
-    verify it when receipt reads are forbidden. Different evidence derives a
-    different directory and cannot match the earlier publication.
+    file paths carry this derived key. A replay with the same evidence lands
+    in the same directory, while changed evidence derives a different
+    directory and cannot reuse the earlier publication's objects.
     """
     if not isinstance(commit_key, str) or not commit_key:
         return None
@@ -3877,7 +3876,8 @@ class HoglakeSink:
         Returns ``("ok", digest)`` when receipt and snapshot reads were
         allowed, ``("forbidden", None)`` when the credential cannot read the
         receipt or snapshot routes, and ``("unavailable", None)`` for a
-        transient or malformed response.
+        transient or malformed response. Staged recovery requires receipt and
+        snapshot read permission.
         """
         path = f"/catalogs/{quote(self._cfg.hoglake_catalog, safe='')}/commit/receipts/{quote(key, safe='')}"
         try:
@@ -3913,97 +3913,21 @@ class HoglakeSink:
                 return "ok", line[len(prefix) :]
         return "ok", None
 
-    def _published_evidence_digest(self, key: str) -> str | None:
-        """The staged evidence digest recorded on the snapshot a commit receipt names."""
-        status, digest = self._published_evidence_status(key)
-        return digest if status == "ok" else None
-
-    def _table_has_upload_key(self, upload_key: str, *, expected_table_uuid: str | None = None) -> bool:
-        """Whether the live table registers a file under this staged upload key."""
-        if not isinstance(upload_key, str) or not upload_key:
-            return False
-        live_uuid = self._live_destination_table_uuid()
-        if live_uuid is None:
-            raise HoglakeSinkError(
-                "live destination table is missing; refusing to verify staged publication evidence",
-                retryable=True,
-            )
-        if expected_table_uuid is not None and live_uuid != expected_table_uuid:
-            log.warning(
-                "Staged publication evidence expected table_uuid %s, but live destination resolves to %s; "
-                "refusing to verify it",
-                expected_table_uuid,
-                live_uuid,
-            )
-            self.reset_caches()
-            return False
-        cfg = self._cfg
-        namespace = _namespace_handle(self._catalog, cfg.hoglake_namespace)
-        try:
-            body = namespace._catalog._client._request(
-                "GET",
-                namespace._path(f"/tables/{quote(cfg.hoglake_table, safe='')}/files"),
-            )
-        except NotFoundError:
-            raise HoglakeSinkError(
-                "live destination table is missing; refusing to verify staged publication evidence",
-                retryable=True,
-            ) from None
-        except HoglakeError as exc:
-            if exc.status_code == 403:
-                raise HoglakeSinkError(
-                    "staged publication requires table file read permission: the destination credential "
-                    "was refused GET /catalogs/<catalog>/namespaces/<namespace>/tables/<table>/files."
-                ) from exc
-            raise HoglakeSinkError(
-                "could not read destination table files to verify staged publication evidence",
-                retryable=True,
-            ) from exc
-        except Exception as exc:
-            raise HoglakeSinkError(
-                "could not read destination table files to verify staged publication evidence",
-                retryable=True,
-            ) from exc
-        after_uuid = self._live_destination_table_uuid()
-        if after_uuid is None:
-            raise HoglakeSinkError(
-                "live destination table is missing; refusing to verify staged publication evidence",
-                retryable=True,
-            )
-        if after_uuid != live_uuid:
-            log.warning(
-                "Live destination table changed from %s to %s while verifying staged publication evidence; "
-                "refusing to verify it",
-                live_uuid,
-                after_uuid,
-            )
-            self.reset_caches()
-            return False
-        if not isinstance(body, list):
-            return False
-        for entry in body:
-            if not isinstance(entry, Mapping):
-                continue
-            path = entry.get("path")
-            if isinstance(path, str) and upload_key in path.split("/"):
-                return True
-        return False
-
     def _publication_evidence_matches(
         self,
         key: str,
         digest: str,
-        *,
-        expected_table_uuid: str | None = None,
     ) -> bool:
         status, stored = self._published_evidence_status(key)
         if status == "ok":
             return stored is not None and stored == digest
         if status == "forbidden":
-            upload_key = _staged_upload_key(key, digest)
-            if upload_key is None:
-                return False
-            return self._table_has_upload_key(upload_key, expected_table_uuid=expected_table_uuid)
+            raise HoglakeSinkError(
+                "staged recovery requires commit-receipt and snapshot evidence read permission: the destination "
+                "credential was refused the receipt or snapshot route. Append-only table tokens do not grant "
+                "those reads; use a credential permitted to read commit receipts for staged recovery.",
+                staged_evidence_changed=True,
+            )
         return False
 
     def _accept_already_published(self, payload: dict, files: list) -> int:
@@ -4081,13 +4005,9 @@ class HoglakeSink:
         warning below names the key so it can be traced.
         """
         if self._prepared_evidence_digest is not None:
-            expected_uuid = (payload.get("appends") or [{}])[0].get("expected_table_uuid")
-            if not isinstance(expected_uuid, str) or not expected_uuid:
-                expected_uuid = None
             if not self._publication_evidence_matches(
                 payload["idempotency_key"],
                 self._prepared_evidence_digest,
-                expected_table_uuid=expected_uuid,
             ):
                 self._discard_prepared(
                     "stored staged publication evidence does not match this registration",
