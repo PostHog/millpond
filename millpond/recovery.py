@@ -72,7 +72,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -122,14 +122,17 @@ class DestinationScope:
     table_id: str
     generation: str
     stream: str
+    #: Stable Kafka stream identity (cluster id and topic incarnation id).
+    #: A recreated topic or a move to another cluster can reuse the topic
+    #: name and offset values, so the name alone is not a stream identity.
+    stream_identity: str | None = None
 
     @property
     def key(self) -> str:
-        raw = json.dumps(
-            [self.catalog, self.table_id, self.generation, self.stream],
-            separators=(",", ":"),
-            sort_keys=False,
-        )
+        fields: list[str | None] = [self.catalog, self.table_id, self.generation, self.stream]
+        if self.stream_identity is not None:
+            fields.append(self.stream_identity)
+        raw = json.dumps(fields, separators=(",", ":"), sort_keys=False)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -227,10 +230,17 @@ class SealedSelection:
         if self.permanent:
             if self.expires_at is not None:
                 raise ValueError("a permanent team block cannot expire")
-        elif self.expires_at is None:
-            raise ValueError("a non-permanent sealed selection requires expires_at")
-        if self.permanent and self.cutoff_us is not None:
-            raise ValueError("a permanent team block has no cutoff")
+            if self.cutoff_us is not None:
+                raise ValueError("a permanent team block has no cutoff")
+        else:
+            if not self.copy_ids:
+                raise ValueError("a temporary sealed selection requires sealed copy identities")
+            if self.cutoff_us is None:
+                raise ValueError("a temporary sealed selection requires a source-clock cutoff")
+            if self.expires_at is None:
+                raise ValueError("a temporary sealed selection requires an expiry")
+            if self.cutoff_us < 0:
+                raise ValueError("a temporary sealed selection cutoff must be non-negative")
 
     def matches(
         self,
@@ -238,8 +248,10 @@ class SealedSelection:
         team_id: int,
         copy_id: str,
         source_clock_us: int | None,
-        source_clock_present: bool = True,
+        source_clock_present: bool,
     ) -> bool:
+        if not isinstance(source_clock_present, bool):
+            raise ValueError("source_clock_present must be an explicit boolean")
         if team_id != self.team_id:
             return False
         if not copy_id:
@@ -248,9 +260,11 @@ class SealedSelection:
             return False
         if self.permanent:
             return True
-        if self.cutoff_us is not None and not source_clock_present:
+        if not source_clock_present:
             return False
-        if self.cutoff_us is None or source_clock_us is None:
+        # A documented legacy null (the field was present with value null)
+        # passes the cutoff; an absent field does not.
+        if source_clock_us is None:
             return True
         return source_clock_us <= self.cutoff_us
 
@@ -265,15 +279,30 @@ def _normalize_ranges(ranges: Iterable[OffsetRange | Sequence[Any]]) -> tuple[Of
     return tuple(sorted(out, key=lambda r: (r.topic, r.partition, r.first, r.last)))
 
 
-def derive_commit_key(scope: DestinationScope, ranges: Iterable[OffsetRange | Sequence[Any]]) -> str:
-    """Deterministic commit key scoped to destination and exact ranges."""
+def derive_commit_key(
+    scope: DestinationScope,
+    ranges: Iterable[OffsetRange | Sequence[Any]],
+    *,
+    planned_copies: Iterable[PublishedCopy | Sequence[Any]] | None = None,
+) -> str:
+    """Deterministic commit key scoped to destination and exact ranges.
+
+    When ``planned_copies`` is supplied the key also binds the recovery
+    publication plan: a receipt under this key can only belong to a
+    commit whose exact range endpoints and expected copies match this
+    plan.  A legacy filtered writer's receipt uses a different key
+    namespace and cannot satisfy it.
+    """
     normalized = _normalize_ranges(ranges)
-    name = "\n".join(
-        [
-            scope.key,
-            *(f"{r.topic}:{r.partition}:{r.first}-{r.last}" for r in normalized),
-        ]
-    )
+    lines = [
+        scope.key,
+        *(f"{r.topic}:{r.partition}:{r.first}-{r.last}" for r in normalized),
+    ]
+    if planned_copies is not None:
+        copies = _normalize_published_copies(planned_copies)
+        lines.append("recovery-plan-v1")
+        lines.extend(f"copy:{c.topic}:{c.partition}:{c.offset}:{c.copy_id}" for c in copies)
+    name = "\n".join(lines)
     return str(uuid.uuid5(_COMMIT_NAMESPACE, name))
 
 
@@ -487,6 +516,28 @@ class RecoveryLedger:
                 return True
         return False
 
+    def _unproven_overlap(
+        self,
+        conn: sqlite3.Connection,
+        scope_key: str,
+        ranges: tuple[OffsetRange, ...],
+    ) -> OffsetRange | None:
+        rows = conn.execute(
+            "SELECT ranges_json FROM flushes WHERE scope_key = ? AND state = 'unproven'",
+            (scope_key,),
+        ).fetchall()
+        for (ranges_json,) in rows:
+            for old in (OffsetRange.from_wire(x) for x in json.loads(ranges_json)):
+                for r in ranges:
+                    if (
+                        r.topic == old.topic
+                        and r.partition == old.partition
+                        and r.first <= old.last
+                        and old.first <= r.last
+                    ):
+                        return old
+        return None
+
     def begin_flush(
         self,
         token: OwnershipToken,
@@ -527,6 +578,12 @@ class RecoveryLedger:
                     raise UnsupportedRecoveryTransformError(
                         f"flush range {normalized!r} was previously blocked as unproven"
                     )
+                unproven = self._unproven_overlap(conn, token.scope.key, normalized)
+                if unproven is not None:
+                    raise UnsupportedRecoveryTransformError(
+                        f"flush range {normalized!r} overlaps unproven range {unproven!r}; "
+                        "refusing to replay uncertain copies until the outcome is verified"
+                    )
                 # An aborted attempt can be retried under the current owner.
                 flush_id = existing[0]
                 conn.execute(
@@ -555,6 +612,12 @@ class RecoveryLedger:
                     generation=token.generation,
                     planned_copies=planned,
                     exact=exact,
+                )
+            unproven = self._unproven_overlap(conn, token.scope.key, normalized)
+            if unproven is not None:
+                raise UnsupportedRecoveryTransformError(
+                    f"flush range {normalized!r} overlaps unproven range {unproven!r}; "
+                    "refusing to replay uncertain copies until the outcome is verified"
                 )
             if self._committed_overlap(conn, token.scope.key, normalized):
                 raise OverlappingCommittedRangeError(
@@ -664,19 +727,33 @@ class RecoveryLedger:
         partition: int,
         offset: int,
         copy_id: str,
+        now: float,
     ) -> bool:
         rows = conn.execute(
             """
-            SELECT outcome, reason FROM outcomes
+            SELECT copy_id, outcome, deletion_revision, reason, expires_at
+            FROM outcomes
             WHERE scope_key = ? AND topic = ? AND partition_id = ?
               AND offset_value = ? AND copy_id IN (?, '')
             """,
             (scope_key, topic, partition, offset, copy_id),
         ).fetchall()
-        for outcome, reason in rows:
-            if outcome in {"excluded", "outside_selection"}:
+        for row_copy_id, outcome, deletion_revision, reason, expires_at in rows:
+            if outcome == "excluded":
+                if row_copy_id != copy_id or not deletion_revision:
+                    continue
+                if expires_at is not None and now >= expires_at:
+                    continue
                 return True
-            if outcome in {"already_handled", "rejected"} and reason:
+            if outcome == "already_handled":
+                if row_copy_id != copy_id or not reason:
+                    continue
+                if not self._committed_interval_reason_exists(conn, scope_key, topic, partition, reason):
+                    continue
+                return True
+            if outcome in {"outside_selection", "rejected"}:
+                if outcome == "rejected" and not reason:
+                    continue
                 return True
         return False
 
@@ -703,12 +780,15 @@ class RecoveryLedger:
         with self._tx() as conn:
             self._require_owner(conn, token)
             row = conn.execute(
-                "SELECT state, exact FROM flushes WHERE flush_id = ? AND scope_key = ?",
+                "SELECT state, exact, ranges_json, planned_copies_json FROM flushes "
+                "WHERE flush_id = ? AND scope_key = ?",
                 (attempt.flush_id, token.scope.key),
             ).fetchone()
             if row is None:
                 raise ValueError(f"unknown flush attempt {attempt.flush_id}")
             state, exact = row[0], bool(row[1])
+            stored_ranges = tuple(OffsetRange.from_wire(r) for r in json.loads(row[2]))
+            stored_plan = _normalize_published_copies(json.loads(row[3] or "[]"))
             if state == "aborted":
                 raise ValueError(f"flush attempt {attempt.flush_id} was aborted")
             if state == "unproven":
@@ -720,8 +800,17 @@ class RecoveryLedger:
             if state == "committed":
                 return
             published_ids = {(c.topic, c.partition, c.offset, c.copy_id) for c in published}
+            plan_ids = {(c.topic, c.partition, c.offset, c.copy_id) for c in stored_plan}
             for copy in published:
-                if not self._published_copy_in_ranges(attempt, copy):
+                if (copy.topic, copy.partition, copy.offset, copy.copy_id) not in plan_ids:
+                    raise UnsupportedRecoveryTransformError(
+                        f"published copy {copy!r} is not in the durable publication plan for flush "
+                        f"{attempt.flush_id}; refusing to credit it"
+                    )
+                if not any(
+                    r.topic == copy.topic and r.partition == copy.partition and r.first <= copy.offset <= r.last
+                    for r in stored_ranges
+                ):
                     raise ValueError(f"published copy {copy!r} is outside flush attempt {attempt.flush_id} ranges")
                 delivery = conn.execute(
                     """
@@ -733,13 +822,31 @@ class RecoveryLedger:
                 ).fetchone()
                 if delivery is None or copy.copy_id not in json.loads(delivery[0]):
                     raise ValueError(f"published copy {copy!r} is not an expected copy of a delivered record")
+            for planned_copy in stored_plan:
+                key = (planned_copy.topic, planned_copy.partition, planned_copy.offset, planned_copy.copy_id)
+                if key in published_ids:
+                    continue
+                if self._has_non_commit_outcome(
+                    conn,
+                    token.scope.key,
+                    planned_copy.topic,
+                    planned_copy.partition,
+                    planned_copy.offset,
+                    planned_copy.copy_id,
+                    now,
+                ):
+                    continue
+                raise UnsupportedRecoveryTransformError(
+                    f"planned copy {planned_copy!r} is not accounted for by a published copy or a "
+                    "verified non-commit outcome"
+                )
             for topic, partition, offset, copies_json in self._deliveries_in_ranges(
-                conn, token.scope.key, attempt.ranges
+                conn, token.scope.key, stored_ranges
             ):
                 for copy_id in json.loads(copies_json):
                     if (topic, partition, offset, copy_id) in published_ids:
                         continue
-                    if self._has_non_commit_outcome(conn, token.scope.key, topic, partition, offset, copy_id):
+                    if self._has_non_commit_outcome(conn, token.scope.key, topic, partition, offset, copy_id, now):
                         continue
                     raise UnsupportedRecoveryTransformError(
                         f"delivery {topic}:{partition}:{offset} copy {copy_id!r} is not accounted for "
@@ -749,8 +856,26 @@ class RecoveryLedger:
                 "UPDATE flushes SET state = 'committed', resolved_at = ? WHERE flush_id = ?",
                 (now, attempt.flush_id),
             )
-            for r in attempt.ranges:
-                self._merge_committed_interval(conn, token.scope.key, r, attempt.flush_id)
+            # Committed intervals cover only positions with a proven
+            # published copy, never an unproven hole inside the flush's
+            # planned range.
+            proven: dict[tuple[str, int], set[int]] = {}
+            for copy in published:
+                proven.setdefault((copy.topic, copy.partition), set()).add(copy.offset)
+            for (topic, partition), offsets in sorted(proven.items()):
+                ordered = sorted(offsets)
+                start = end = ordered[0]
+                for offset in ordered[1:]:
+                    if offset == end + 1:
+                        end = offset
+                        continue
+                    self._merge_committed_interval(
+                        conn, token.scope.key, OffsetRange(topic, partition, start, end), attempt.flush_id
+                    )
+                    start = end = offset
+                self._merge_committed_interval(
+                    conn, token.scope.key, OffsetRange(topic, partition, start, end), attempt.flush_id
+                )
             for copy in published:
                 self._upsert_outcome(
                     conn,
@@ -978,10 +1103,21 @@ class RecoveryLedger:
                 conn.execute(
                     """
                     UPDATE checkpoints
-                    SET next_position = MAX(COALESCE(next_position, ?), ?), updated_at = ?
+                    SET start_offset = MIN(COALESCE(start_offset, ?), ?),
+                        next_position = MAX(COALESCE(next_position, ?), ?),
+                        updated_at = ?
                     WHERE scope_key = ? AND topic = ? AND partition_id = ?
                     """,
-                    (next_position, next_position, now, token.scope.key, topic, partition),
+                    (
+                        start_offset,
+                        start_offset,
+                        next_position,
+                        next_position,
+                        now,
+                        token.scope.key,
+                        topic,
+                        partition,
+                    ),
                 )
 
     def initialize_checkpoint(
@@ -1033,6 +1169,33 @@ class RecoveryLedger:
         ).fetchone()
         desired = (outcome, deletion_revision, reason, expires_at, flush_id)
         if existing is not None:
+            existing_expired_exclusion = existing[0] == "excluded" and existing[3] is not None and existing[3] <= now
+            if existing_expired_exclusion and outcome == "excluded":
+                # An expired exclusion cannot satisfy a checkpoint; a fresh
+                # verified seal (new revision/cutoff/expiry) replaces it.
+                conn.execute(
+                    """
+                    UPDATE outcomes
+                    SET outcome = ?, deletion_revision = ?, reason = ?, expires_at = ?,
+                        flush_id = ?, recorded_at = ?
+                    WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                      AND offset_value = ? AND copy_id = ?
+                    """,
+                    (
+                        outcome,
+                        deletion_revision,
+                        reason,
+                        expires_at,
+                        flush_id,
+                        now,
+                        token.scope.key,
+                        topic,
+                        partition,
+                        offset,
+                        copy_id,
+                    ),
+                )
+                return
             if existing[0] != desired[0] or existing[1] != desired[1] or existing[2] != desired[2]:
                 raise OutcomeConflictError(
                     f"copy {copy_id!r} at {topic}:{partition}:{offset} already has outcome {existing[0]!r}"
@@ -1077,6 +1240,8 @@ class RecoveryLedger:
     ) -> None:
         if outcome == "excluded":
             raise InvalidExclusionError("exclusions must go through record_verified_exclusion")
+        if outcome == "committed":
+            raise ValueError("committed outcomes must be recorded through mark_committed for a flush attempt")
         if outcome in {"committed", "already_handled"} and not copy_id:
             raise ValueError(f"outcome {outcome!r} requires a stable copy identity")
         if outcome in {"rejected", "already_handled"} and not reason:
@@ -1084,6 +1249,22 @@ class RecoveryLedger:
         now = self._now()
         with self._tx() as conn:
             self._require_owner(conn, token)
+            if outcome == "already_handled":
+                delivery = conn.execute(
+                    """
+                    SELECT copies_json FROM deliveries
+                    WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                      AND offset_value = ? AND kind = 'record'
+                    """,
+                    (token.scope.key, topic, partition, offset),
+                ).fetchone()
+                if delivery is None or copy_id not in json.loads(delivery[0]):
+                    raise ValueError(f"already-handled copy {copy_id!r} is not a delivered record copy")
+                if not self._committed_interval_reason_exists(conn, token.scope.key, topic, partition, reason):
+                    raise ValueError(
+                        f"already-handled outcome for {topic}:{partition}:{offset} requires evidence "
+                        "naming an existing closed committed interval"
+                    )
             self._upsert_outcome(
                 conn,
                 token,
@@ -1142,10 +1323,12 @@ class RecoveryLedger:
         *,
         team_id: int,
         source_clock_us: int | None,
-        source_clock_present: bool = True,
+        source_clock_present: bool,
     ) -> None:
         if not copy_id:
             raise InvalidExclusionError("an exclusion requires a stable copy identity")
+        if not isinstance(source_clock_present, bool):
+            raise InvalidExclusionError("source_clock_present must be an explicit boolean")
         now = self._now()
         if not selection.permanent and selection.expires_at is not None and now >= selection.expires_at:
             raise InvalidExclusionError(f"sealed selection {selection.revision!r} has expired")
@@ -1174,23 +1357,49 @@ class RecoveryLedger:
                 now=now,
             )
 
-    def _pending_ranges_overlap(
+    def _pending_ranges(self, conn: sqlite3.Connection, scope_key: str) -> list[OffsetRange]:
+        rows = conn.execute(
+            "SELECT ranges_json FROM flushes WHERE scope_key = ? AND state = 'pending'",
+            (scope_key,),
+        ).fetchall()
+        out: list[OffsetRange] = []
+        for (ranges_json,) in rows:
+            out.extend(OffsetRange.from_wire(x) for x in json.loads(ranges_json))
+        return out
+
+    def _committed_interval_reason_exists(
         self,
         conn: sqlite3.Connection,
         scope_key: str,
         topic: str,
         partition: int,
-        offset: int,
+        reason: str | None,
     ) -> bool:
-        rows = conn.execute(
-            "SELECT ranges_json FROM flushes WHERE scope_key = ? AND state = 'pending'",
-            (scope_key,),
-        ).fetchall()
-        for (ranges_json,) in rows:
-            for r in (OffsetRange.from_wire(x) for x in json.loads(ranges_json)):
-                if r.topic == topic and r.partition == partition and r.first <= offset <= r.last:
-                    return True
-        return False
+        if not reason:
+            return False
+        prefix = f"committed-range:{topic}:{partition}:"
+        if not reason.startswith(prefix):
+            return False
+        bounds = reason[len(prefix) :]
+        first_text, sep, last_text = bounds.partition("-")
+        if not sep:
+            return False
+        try:
+            first, last = int(first_text), int(last_text)
+        except ValueError:
+            return False
+        if first < 0 or last < first:
+            return False
+        row = conn.execute(
+            """
+            SELECT 1 FROM committed_intervals
+            WHERE scope_key = ? AND topic = ? AND partition_id = ?
+              AND first_offset = ? AND last_offset = ?
+            LIMIT 1
+            """,
+            (scope_key, topic, partition, first, last),
+        ).fetchone()
+        return row is not None
 
     def _outcome_valid(
         self,
@@ -1204,7 +1413,7 @@ class RecoveryLedger:
     ) -> bool:
         rows = conn.execute(
             """
-            SELECT copy_id, outcome, deletion_revision, reason, expires_at
+            SELECT copy_id, outcome, deletion_revision, reason, expires_at, flush_id
             FROM outcomes
             WHERE scope_key = ? AND topic = ? AND partition_id = ?
               AND offset_value = ? AND copy_id IN (?, '')
@@ -1221,7 +1430,7 @@ class RecoveryLedger:
         for row in (exact, offset_scoped):
             if row is None:
                 continue
-            _, outcome, deletion_revision, reason, expires_at = row
+            _, outcome, deletion_revision, reason, expires_at, flush_id = row
             if outcome == "excluded":
                 if row is not exact:
                     continue
@@ -1230,8 +1439,30 @@ class RecoveryLedger:
                 if expires_at is not None and now >= expires_at:
                     continue
                 return True
-            if outcome in {"committed", "already_handled", "outside_selection", "rejected"}:
-                if outcome in {"rejected", "already_handled"} and not reason:
+            if outcome == "committed":
+                if row is not exact or not flush_id:
+                    continue
+                flush = conn.execute(
+                    "SELECT state, planned_copies_json FROM flushes WHERE flush_id = ? AND scope_key = ?",
+                    (flush_id, scope_key),
+                ).fetchone()
+                if flush is None or flush[0] != "committed":
+                    continue
+                planned = json.loads(flush[1] or "[]")
+                if not any(
+                    str(c[0]) == topic and int(c[1]) == partition and int(c[2]) == offset and str(c[3]) == copy_id
+                    for c in planned
+                ):
+                    continue
+                return True
+            if outcome == "already_handled":
+                if row is not exact or not reason:
+                    continue
+                if not self._committed_interval_reason_exists(conn, scope_key, topic, partition, reason):
+                    continue
+                return True
+            if outcome in {"outside_selection", "rejected"}:
+                if outcome == "rejected" and not reason:
                     continue
                 return True
         return False
@@ -1314,6 +1545,7 @@ class RecoveryLedger:
             if row is None:
                 return None
             committed, next_position = int(row[0]), row[1]
+            pending_ranges = self._pending_ranges(conn, token.scope.key)
             candidate = committed
             while True:
                 if next_position is not None and candidate >= int(next_position):
@@ -1328,11 +1560,14 @@ class RecoveryLedger:
                 if delivery is None:
                     break
                 kind, copies_json = delivery
+                if any(
+                    r.topic == topic and r.partition == partition and r.first <= candidate <= r.last
+                    for r in pending_ranges
+                ):
+                    break
                 if kind == "sparse":
                     candidate += 1
                     continue
-                if self._pending_ranges_overlap(conn, token.scope.key, topic, partition, candidate):
-                    break
                 copies = json.loads(copies_json)
                 if not copies:
                     break
@@ -1450,6 +1685,7 @@ class RecoveryController:
         sleep: Callable[[float], None] = time.sleep,
         reconcile_wait_s: float = 30.0,
         reconcile_poll_s: float = 1.0,
+        stream_identity: str | None = None,
     ) -> None:
         self.ledger = ledger
         self.sink = sink
@@ -1458,9 +1694,22 @@ class RecoveryController:
         self._sleep = sleep
         self._reconcile_wait_s = reconcile_wait_s
         self._reconcile_poll_s = reconcile_poll_s
+        self.stream_identity = stream_identity
         self.scope: DestinationScope | None = None
         self.token: OwnershipToken | None = None
         self._buffered: list[Callable[[], None]] = []
+
+    def _normalize_scope(self, scope: DestinationScope | None) -> DestinationScope | None:
+        if scope is None or self.stream_identity is None:
+            return scope
+        if scope.stream_identity is None:
+            return replace(scope, stream_identity=self.stream_identity)
+        if scope.stream_identity != self.stream_identity:
+            raise DestinationChangedError(
+                "destination stream identity changed while this writer held ownership; "
+                "restart to reconcile the new stream"
+            )
+        return scope
 
     @classmethod
     def open(
@@ -1472,12 +1721,14 @@ class RecoveryController:
     ) -> RecoveryController:
         ledger = RecoveryLedger(state_path, now=kwargs.get("now", time.time))
         controller = cls(ledger, sink, owner_id, **kwargs)
-        scope = sink.destination_scope()
+        scope = controller._normalize_scope(sink.destination_scope())
         if scope is not None:
             controller._bind(scope)
         return controller
 
     def _bind(self, scope: DestinationScope) -> None:
+        scope = self._normalize_scope(scope)
+        assert scope is not None
         token = self.ledger.acquire(scope, self.owner_id)
         self.scope = scope
         self.token = token
@@ -1488,17 +1739,22 @@ class RecoveryController:
 
     def ensure_bound(self, sink: Any, batch_schema: Any = None) -> DestinationScope:
         if self.token is not None and self.scope is not None:
-            current = sink.destination_scope()
+            resolve = getattr(sink, "resolve_recovery_scope", None)
+            if resolve is not None and batch_schema is not None:
+                current = resolve(batch_schema)
+            else:
+                current = sink.destination_scope()
+            current = self._normalize_scope(current)
             if current is None or current.key != self.scope.key:
                 raise DestinationChangedError(
                     "destination scope changed while this writer held ownership; restart to reconcile the new scope"
                 )
             return self.scope
-        scope = sink.destination_scope()
+        scope = self._normalize_scope(sink.destination_scope())
         if scope is None and batch_schema is not None:
             prepare = getattr(sink, "prepare_scope", None)
             if prepare is not None:
-                scope = prepare(batch_schema)
+                scope = self._normalize_scope(prepare(batch_schema))
         if scope is None:
             raise RuntimeError("destination scope could not be resolved")
         self._bind(scope)
@@ -1532,6 +1788,12 @@ class RecoveryController:
                         raise UnsupportedRecoveryTransformError(
                             f"pending flush {attempt.flush_id} is not an exact row-preserving attempt; "
                             "refusing to credit its deliveries"
+                        )
+                    expected_key = derive_commit_key(self.scope, attempt.ranges, planned_copies=attempt.planned_copies)
+                    if attempt.commit_key != expected_key:
+                        raise UnsupportedRecoveryTransformError(
+                            f"pending flush {attempt.flush_id} has a commit key that is not bound to its "
+                            "recovery publication plan; refusing to credit a reused receipt"
                         )
                     self.ledger.mark_committed(self.token, attempt, published_copies=attempt.planned_copies)
                     for topic, partition in sorted({(r.topic, r.partition) for r in attempt.ranges}):
@@ -1708,7 +1970,7 @@ class RecoveryController:
         *,
         team_id: int,
         source_clock_us: int | None,
-        source_clock_present: bool = True,
+        source_clock_present: bool,
     ) -> None:
         token = self._require_bound()
         self.ledger.record_verified_exclusion(

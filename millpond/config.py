@@ -1742,6 +1742,11 @@ def load() -> Config:
                 "MILLPOND_RECOVERY_STATE_PATH does not support record filters yet: a filtered row's "
                 "copy cannot be proven published per offset; remove the filter or unset the ledger path"
             )
+        if replica_count != 1:
+            raise RuntimeError(
+                "MILLPOND_RECOVERY_STATE_PATH requires REPLICA_COUNT=1: ownership fencing is "
+                "destination-scoped and the durable ledger is not partition-aware across replicas"
+            )
     sort_by = _load_sort_by()
     typed_columns = _load_typed_columns()
     column_defaults = _load_column_defaults(typed_columns, destination)

@@ -10,7 +10,7 @@ import pytest
 from confluent_kafka import TopicPartition
 
 from millpond.consumer import _recover_stale_committed_offsets
-from millpond.main import _flush, _seed_recovery_checkpoints
+from millpond.main import _flush, _recovery_message_position, _seed_recovery_checkpoints
 from millpond.recovery import (
     AlreadyCommittedError,
     DestinationChangedError,
@@ -46,6 +46,7 @@ class _FakeSink:
         write_rows=None,
         replay=False,
         exact_problem=None,
+        write_error=None,
     ) -> None:
         self.scope = scope
         self.outcomes = list(outcomes or [])
@@ -54,12 +55,17 @@ class _FakeSink:
         self.write_rows = write_rows
         self.replay = replay
         self.exact_problem = exact_problem
+        self.write_error = write_error
+        self.pre_submit = True
 
     def destination_scope(self):
         return self.scope
 
-    def commit_key(self, scope, kafka_offsets):
-        return derive_commit_key(scope, kafka_offsets)
+    def resolve_recovery_scope(self, batch_schema=None):
+        return self.scope
+
+    def commit_key(self, scope, kafka_offsets, planned_copies=None):
+        return derive_commit_key(scope, kafka_offsets, planned_copies=planned_copies)
 
     def reconcile_commit(self, scope, attempt):
         self.reconcile_calls.append(attempt)
@@ -73,11 +79,21 @@ class _FakeSink:
     def row_exactness_problem(self, batch):
         return self.exact_problem
 
+    def reset_caches(self):
+        pass
+
     def last_write_was_replay(self):
         return self.replay
 
+    def last_write_was_pre_submit(self):
+        return self.pre_submit
+
     def write(self, batch, **kwargs):
         self.writes.append((batch, kwargs))
+        self.pre_submit = True
+        if self.write_error is not None:
+            raise self.write_error
+        self.pre_submit = False
         if self.write_rows is None:
             return len(batch)
         return self.write_rows
@@ -114,6 +130,20 @@ def _copy(topic: str, partition: int, offset: int, copy_id: str | None = None) -
     return PublishedCopy(topic, partition, offset, copy_id or f"{topic}:{partition}:{offset}")
 
 
+def _mark_committed(
+    ledger: RecoveryLedger,
+    token,
+    topic: str,
+    partition: int,
+    offset: int,
+    copy_id: str | None = None,
+) -> PublishedCopy:
+    copy = _copy(topic, partition, offset, copy_id)
+    attempt = ledger.begin_flush(token, [(topic, partition, offset, offset)], planned_copies=[copy], exact=True)
+    ledger.mark_committed(token, attempt, published_copies=[copy])
+    return copy
+
+
 class TestOwnershipFencing:
     def test_new_generation_fences_the_old_owner(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
@@ -133,7 +163,7 @@ class TestOwnershipFencing:
         with pytest.raises(FencedError):
             ledger.advance_checkpoint(old, "events", 0)
         ledger.record_delivery(new, "events", 0, 1)
-        ledger.record_outcome(new, "events", 0, 1, "events:0:1", "committed")
+        _mark_committed(ledger, new, "events", 0, 1)
         assert ledger.advance_checkpoint(new, "events", 0) == 2
 
     def test_scope_includes_catalog_table_generation_and_stream(self, tmp_path):
@@ -144,7 +174,7 @@ class TestOwnershipFencing:
         assert events.scope.key != nrt.scope.key != replacement.scope.key
 
         ledger.record_delivery(events, "events", 0, 10)
-        ledger.record_outcome(events, "events", 0, 10, "events:0:10", "committed")
+        _mark_committed(ledger, events, "events", 0, 10)
         ledger.record_fetch_positions(events, "events", 0, start_offset=10, next_position=11)
         assert ledger.advance_checkpoint(events, "events", 0) == 11
 
@@ -160,11 +190,27 @@ class TestOwnershipFencing:
         copy = _copy("events", 0, 10)
         attempt = ledger.begin_flush(token, [("events", 0, 10, 20)], planned_copies=[copy], exact=True)
         ledger.mark_committed(token, attempt, published_copies=[copy])
-        assert ledger.uncommitted_ranges(scope, "events", 0, 10, 25) == [(21, 25)]
+        assert ledger.uncommitted_ranges(scope, "events", 0, 10, 25) == [(11, 25)]
         with pytest.raises(OverlappingCommittedRangeError):
-            ledger.begin_flush(token, [("events", 0, 15, 25)])
+            ledger.begin_flush(token, [("events", 0, 10, 15)])
         with pytest.raises(AlreadyCommittedError):
             ledger.begin_flush(token, [("events", 0, 10, 20)])
+        allowed = ledger.begin_flush(token, [("events", 0, 11, 25)], planned_copies=[], exact=True)
+        assert allowed.state == "pending"
+        ledger.close()
+
+    def test_begin_flush_rejects_any_overlap_with_unproven_attempt(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        attempt = ledger.begin_flush(token, [("events", 0, 10, 20)], exact=True)
+        ledger.mark_unproven(token, attempt)
+        with pytest.raises(UnsupportedRecoveryTransformError, match="overlaps unproven"):
+            ledger.begin_flush(token, [("events", 0, 10, 21)], exact=True)
+        with pytest.raises(UnsupportedRecoveryTransformError, match="overlaps unproven"):
+            ledger.begin_flush(token, [("events", 0, 15, 25)], exact=True)
+        # A disjoint range is still allowed.
+        other = ledger.begin_flush(token, [("events", 0, 21, 30)], exact=True)
+        assert other.state == "pending"
         ledger.close()
 
 
@@ -175,9 +221,9 @@ class TestCheckpointRecovery:
         token = ledger.acquire(scope, "w1")
         ledger.record_fetch_positions(token, "events", 0, start_offset=20, next_position=24)
         ledger.record_delivery(token, "events", 0, 20)
-        ledger.record_outcome(token, "events", 0, 20, "events:0:20", "committed")
+        _mark_committed(ledger, token, "events", 0, 20)
         ledger.record_delivery(token, "events", 0, 23)
-        ledger.record_outcome(token, "events", 0, 23, "events:0:23", "committed")
+        _mark_committed(ledger, token, "events", 0, 23)
         with pytest.raises(ValueError, match="source confirmation"):
             ledger.record_sparse(token, "events", 0, [21, 22], source_confirmed=False)
         assert ledger.advance_checkpoint(token, "events", 0) == 21
@@ -192,9 +238,9 @@ class TestCheckpointRecovery:
         token = ledger.acquire(_scope(), "w1")
         ledger.record_fetch_positions(token, "events", 0, start_offset=20, next_position=25)
         ledger.record_delivery(token, "events", 0, 20)
-        ledger.record_outcome(token, "events", 0, 20, "events:0:20", "committed")
+        _mark_committed(ledger, token, "events", 0, 20)
         ledger.record_delivery(token, "events", 0, 24)
-        ledger.record_outcome(token, "events", 0, 24, "events:0:24", "committed")
+        _mark_committed(ledger, token, "events", 0, 24)
         assert ledger.advance_checkpoint(token, "events", 0) == 21
         ledger.close()
 
@@ -202,12 +248,12 @@ class TestCheckpointRecovery:
         ledger = RecoveryLedger(tmp_path / "state.db")
         token = ledger.acquire(_scope(), "w1")
         ledger.record_delivery(token, "events", 0, 20)
-        ledger.record_outcome(token, "events", 0, 20, "events:0:20", "committed")
+        _mark_committed(ledger, token, "events", 0, 20)
         ledger.record_delivery(token, "events", 0, 21)
         ledger.record_delivery(token, "events", 0, 22)
-        ledger.record_outcome(token, "events", 0, 22, "events:0:22", "committed")
+        _mark_committed(ledger, token, "events", 0, 22)
         assert ledger.advance_checkpoint(token, "events", 0) == 21
-        ledger.record_outcome(token, "events", 0, 21, "events:0:21", "committed")
+        _mark_committed(ledger, token, "events", 0, 21)
         assert ledger.advance_checkpoint(token, "events", 0) == 23
         ledger.close()
 
@@ -221,17 +267,110 @@ class TestCheckpointRecovery:
     def test_outcome_vocabulary_and_rejection_reason(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
         token = ledger.acquire(_scope(), "w1")
+        ledger.record_delivery(token, "events", 0, 0)
+        _mark_committed(ledger, token, "events", 0, 0)
         ledger.record_delivery(token, "events", 0, 1)
         ledger.record_outside_selection(token, "events", 0, 1, reason="filter_excluded")
         ledger.record_delivery(token, "events", 0, 2)
         ledger.record_rejection(token, "events", 0, 2, "missing_team_id")
         ledger.record_delivery(token, "events", 0, 3, ["copy-3"])
-        ledger.record_already_handled(token, "events", 0, 3, "copy-3", reason="committed-range:events:0:1-3")
+        ledger.record_already_handled(token, "events", 0, 3, "copy-3", reason="committed-range:events:0:0-0")
         assert ledger.advance_checkpoint(token, "events", 0) == 4
         with pytest.raises(ValueError, match="requires a reason"):
             ledger.record_rejection(token, "events", 0, 4, "")
+        with pytest.raises(ValueError, match="existing closed committed interval"):
+            ledger.record_delivery(token, "events", 0, 5, ["copy-5"])
+            ledger.record_already_handled(token, "events", 0, 5, "copy-5", reason="committed-range:events:0:4-5")
         with pytest.raises(InvalidExclusionError):
             ledger.record_outcome(token, "events", 0, 4, "c", "excluded")
+        ledger.close()
+
+    def test_temporary_selection_requires_sealed_ids_cutoff_and_expiry(self):
+        with pytest.raises(ValueError, match="copy identities"):
+            SealedSelection("rev-1", team_id=7, cutoff_us=10, expires_at=200.0)
+        with pytest.raises(ValueError, match="cutoff"):
+            SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), expires_at=200.0)
+        with pytest.raises(ValueError, match="expiry"):
+            SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=10)
+        with pytest.raises(TypeError):
+            SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=10, expires_at=200.0).matches(
+                team_id=7, copy_id="c1", source_clock_us=10
+            )
+        with pytest.raises(ValueError, match="explicit boolean"):
+            SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=10, expires_at=200.0).matches(
+                team_id=7, copy_id="c1", source_clock_us=10, source_clock_present=1
+            )  # type: ignore[arg-type]
+
+    def test_fresh_verified_exclusion_replaces_expired_evidence(self, tmp_path):
+        clock = _Clock(100.0)
+        ledger = RecoveryLedger(tmp_path / "state.db", now=clock)
+        token = ledger.acquire(_scope(), "w1")
+        old = SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=50, expires_at=110.0)
+        new = SealedSelection("rev-2", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=60, expires_at=200.0)
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        ledger.record_verified_exclusion(
+            token, "events", 0, 10, "c1", old, team_id=7, source_clock_us=50, source_clock_present=True
+        )
+        clock.value = 111.0
+        assert ledger.advance_checkpoint(token, "events", 0) == 10
+        ledger.record_verified_exclusion(
+            token, "events", 0, 10, "c1", new, team_id=7, source_clock_us=50, source_clock_present=True
+        )
+        assert ledger.advance_checkpoint(token, "events", 0) == 11
+        row = ledger._conn.execute(
+            "SELECT deletion_revision, expires_at FROM outcomes WHERE offset_value = 10 AND copy_id = 'c1'"
+        ).fetchone()
+        assert row == ("rev-2", 200.0)
+        ledger.close()
+
+    def test_expired_exclusion_is_not_non_commit_proof_for_mark_committed(self, tmp_path):
+        clock = _Clock(100.0)
+        ledger = RecoveryLedger(tmp_path / "state.db", now=clock)
+        token = ledger.acquire(_scope(), "w1")
+        selection = SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=50, expires_at=110.0)
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        ledger.record_verified_exclusion(
+            token, "events", 0, 10, "c1", selection, team_id=7, source_clock_us=50, source_clock_present=True
+        )
+        clock.value = 111.0
+        attempt = ledger.begin_flush(
+            token, [("events", 0, 10, 10)], planned_copies=[_copy("events", 0, 10, "c1")], exact=True
+        )
+        with pytest.raises(UnsupportedRecoveryTransformError, match="not accounted for"):
+            ledger.mark_committed(token, attempt, published_copies=[])
+        ledger.close()
+
+    def test_committed_intervals_cover_only_proven_offsets(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        scope = _scope()
+        token = ledger.acquire(scope, "w1")
+        for offset in (10, 12):
+            ledger.record_delivery(token, "events", 0, offset)
+        planned = [_copy("events", 0, 10), _copy("events", 0, 12)]
+        attempt = ledger.begin_flush(token, [("events", 0, 10, 12)], planned_copies=planned, exact=True)
+        ledger.mark_committed(token, attempt, published_copies=planned)
+        assert ledger.committed_intervals(scope, "events", 0) == [(10, 10), (12, 12)]
+        assert ledger.is_committed(scope, "events", 0, 10)
+        assert not ledger.is_committed(scope, "events", 0, 11)
+        assert ledger.uncommitted_ranges(scope, "events", 0, 10, 12) == [(11, 11)]
+        ledger.close()
+
+    def test_generic_outcome_requires_plan_and_interval_evidence(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        with pytest.raises(ValueError, match="mark_committed"):
+            ledger.record_outcome(token, "events", 0, 10, "c1", "committed")
+        with pytest.raises(ValueError, match="closed committed interval"):
+            ledger.record_already_handled(token, "events", 0, 10, "c1", reason="arbitrary")
+        attempt = ledger.begin_flush(
+            token,
+            [("events", 0, 10, 10)],
+            planned_copies=[_copy("events", 0, 10, "c1")],
+            exact=True,
+        )
+        with pytest.raises(UnsupportedRecoveryTransformError, match="not in the durable publication plan"):
+            ledger.mark_committed(token, attempt, published_copies=[PublishedCopy("events", 0, 10, "outside-plan")])
         ledger.close()
 
     def test_exclusion_expiry_blocks_advancement(self, tmp_path):
@@ -240,7 +379,9 @@ class TestCheckpointRecovery:
         token = ledger.acquire(_scope(), "w1")
         selection = SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=50, expires_at=110.0)
         ledger.record_delivery(token, "events", 0, 10, ["c1"])
-        ledger.record_verified_exclusion(token, "events", 0, 10, "c1", selection, team_id=7, source_clock_us=50)
+        ledger.record_verified_exclusion(
+            token, "events", 0, 10, "c1", selection, team_id=7, source_clock_us=50, source_clock_present=True
+        )
         clock.value = 109.0
         assert ledger.advance_checkpoint(token, "events", 0) == 11
 
@@ -249,7 +390,9 @@ class TestCheckpointRecovery:
         token2 = ledger2.acquire(_scope(), "w2")
         ledger2.record_delivery(token2, "events", 0, 10, ["c1"])
         with pytest.raises(InvalidExclusionError, match="expired"):
-            ledger2.record_verified_exclusion(token2, "events", 0, 10, "c1", selection, team_id=7, source_clock_us=50)
+            ledger2.record_verified_exclusion(
+                token2, "events", 0, 10, "c1", selection, team_id=7, source_clock_us=50, source_clock_present=True
+            )
         ledger.close()
         ledger2.close()
 
@@ -259,7 +402,9 @@ class TestCheckpointRecovery:
         token = ledger.acquire(_scope(), "w1")
         selection = SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=50, expires_at=110.0)
         ledger.record_delivery(token, "events", 0, 10, ["c1"])
-        ledger.record_verified_exclusion(token, "events", 0, 10, "c1", selection, team_id=7, source_clock_us=50)
+        ledger.record_verified_exclusion(
+            token, "events", 0, 10, "c1", selection, team_id=7, source_clock_us=50, source_clock_present=True
+        )
         clock.value = 111.0
         assert ledger.advance_checkpoint(token, "events", 0) == 10
         ledger.close()
@@ -288,15 +433,17 @@ class TestCheckpointRecovery:
         token = ledger.acquire(_scope(), "w1")
         selection = SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=50, expires_at=200.0)
         ledger.record_delivery(token, "events", 0, 0, ["c1"])
-        ledger.record_verified_exclusion(token, "events", 0, 0, "c1", selection, team_id=7, source_clock_us=50)
+        ledger.record_verified_exclusion(
+            token, "events", 0, 0, "c1", selection, team_id=7, source_clock_us=50, source_clock_present=True
+        )
         ledger.record_delivery(token, "events", 0, 1, ["c2"])
-        ledger.record_outcome(token, "events", 0, 1, "c2", "committed")
+        _mark_committed(ledger, token, "events", 0, 1, "c2")
         assert ledger.advance_checkpoint(token, "events", 0) == 2
         kept = ledger._conn.execute("SELECT offset_value, outcome FROM outcomes WHERE offset_value = 0").fetchall()
         assert kept == [(0, "excluded")]
         clock.value = 201.0
         ledger.record_delivery(token, "events", 0, 2, ["c3"])
-        ledger.record_outcome(token, "events", 0, 2, "c3", "committed")
+        _mark_committed(ledger, token, "events", 0, 2, "c3")
         assert ledger.advance_checkpoint(token, "events", 0) == 3
         assert ledger._conn.execute("SELECT count(*) FROM deliveries").fetchone()[0] == 0
         ledger.close()
@@ -305,15 +452,15 @@ class TestCheckpointRecovery:
 class TestVerifiedExclusions:
     def test_sealed_selection_matches_team_copy_and_cutoff(self):
         selection = SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=100, expires_at=200.0)
-        assert selection.matches(team_id=7, copy_id="c1", source_clock_us=100)
+        assert selection.matches(team_id=7, copy_id="c1", source_clock_us=100, source_clock_present=True)
         assert selection.matches(team_id=7, copy_id="c1", source_clock_us=None, source_clock_present=True)
         assert not selection.matches(team_id=7, copy_id="c1", source_clock_us=None, source_clock_present=False)
-        assert not selection.matches(team_id=7, copy_id="c1", source_clock_us=101)
-        assert not selection.matches(team_id=8, copy_id="c1", source_clock_us=50)
-        assert not selection.matches(team_id=7, copy_id="c2", source_clock_us=50)
+        assert not selection.matches(team_id=7, copy_id="c1", source_clock_us=101, source_clock_present=True)
+        assert not selection.matches(team_id=8, copy_id="c1", source_clock_us=50, source_clock_present=True)
+        assert not selection.matches(team_id=7, copy_id="c2", source_clock_us=50, source_clock_present=True)
         permanent = SealedSelection("purge-1", team_id=7, permanent=True)
-        assert permanent.matches(team_id=7, copy_id="anything", source_clock_us=None)
-        assert not permanent.matches(team_id=8, copy_id="anything", source_clock_us=None)
+        assert permanent.matches(team_id=7, copy_id="anything", source_clock_us=None, source_clock_present=False)
+        assert not permanent.matches(team_id=8, copy_id="anything", source_clock_us=None, source_clock_present=False)
 
     def test_record_verified_exclusion_rejects_unmatched_rows(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
@@ -323,11 +470,17 @@ class TestVerifiedExclusions:
         )
         ledger.record_delivery(token, "events", 0, 10, ["c1", "c2"])
         with pytest.raises(InvalidExclusionError):
-            ledger.record_verified_exclusion(token, "events", 0, 10, "c2", selection, team_id=7, source_clock_us=50)
+            ledger.record_verified_exclusion(
+                token, "events", 0, 10, "c2", selection, team_id=7, source_clock_us=50, source_clock_present=True
+            )
         with pytest.raises(InvalidExclusionError):
-            ledger.record_verified_exclusion(token, "events", 0, 10, "c1", selection, team_id=8, source_clock_us=50)
+            ledger.record_verified_exclusion(
+                token, "events", 0, 10, "c1", selection, team_id=8, source_clock_us=50, source_clock_present=True
+            )
         with pytest.raises(InvalidExclusionError):
-            ledger.record_verified_exclusion(token, "events", 0, 10, "c1", selection, team_id=7, source_clock_us=101)
+            ledger.record_verified_exclusion(
+                token, "events", 0, 10, "c1", selection, team_id=7, source_clock_us=101, source_clock_present=True
+            )
         ledger.close()
 
     def test_two_copies_one_offset_exclude_first_restart_before_second_commit(self, tmp_path):
@@ -338,7 +491,9 @@ class TestVerifiedExclusions:
             "rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=100, expires_at=time.time() + 100
         )
         ledger.record_delivery(token, "events", 0, 50, ["c1", "c2"])
-        ledger.record_verified_exclusion(token, "events", 0, 50, "c1", selection, team_id=7, source_clock_us=50)
+        ledger.record_verified_exclusion(
+            token, "events", 0, 50, "c1", selection, team_id=7, source_clock_us=50, source_clock_present=True
+        )
         assert ledger.advance_checkpoint(token, "events", 0) == 50
         ledger.close()
 
@@ -365,7 +520,9 @@ class TestVerifiedExclusions:
             "del-1", team_id=1, copy_ids=frozenset({"old-copy"}), cutoff_us=100, expires_at=time.time() + 100
         )
         ledger.record_delivery(token, "events", 0, 100, ["old-copy"])
-        ledger.record_verified_exclusion(token, "events", 0, 100, "old-copy", selection, team_id=1, source_clock_us=50)
+        ledger.record_verified_exclusion(
+            token, "events", 0, 100, "old-copy", selection, team_id=1, source_clock_us=50, source_clock_present=True
+        )
         ledger.close()
 
         ledger2 = RecoveryLedger(tmp_path / "state.db")
@@ -377,7 +534,15 @@ class TestVerifiedExclusions:
         ledger2.record_delivery(token2, "events", 0, 101, ["new-copy"])
         with pytest.raises(InvalidExclusionError):
             ledger2.record_verified_exclusion(
-                token2, "events", 0, 101, "new-copy", selection, team_id=1, source_clock_us=200
+                token2,
+                "events",
+                0,
+                101,
+                "new-copy",
+                selection,
+                team_id=1,
+                source_clock_us=200,
+                source_clock_present=True,
             )
         assert ledger2.advance_checkpoint(token2, "events", 0) == 101
         copy = PublishedCopy("events", 0, 101, "new-copy")
@@ -400,7 +565,9 @@ class TestVerifiedExclusions:
             "rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=100, expires_at=time.time() + 100
         )
         ledger.record_delivery(token, "events", 0, 10, ["c1"])
-        ledger.record_verified_exclusion(token, "events", 0, 10, "c1", selection, team_id=7, source_clock_us=50)
+        ledger.record_verified_exclusion(
+            token, "events", 0, 10, "c1", selection, team_id=7, source_clock_us=50, source_clock_present=True
+        )
         with pytest.raises(OutcomeConflictError):
             ledger.record_delivery(token, "events", 0, 10, ["c1", "c2"])
         ledger.close()
@@ -425,7 +592,9 @@ class TestPublishedCopyCredit:
             "rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=100, expires_at=time.time() + 100
         )
         ledger.record_delivery(token, "events", 0, 10, ["c1", "c2"])
-        ledger.record_verified_exclusion(token, "events", 0, 10, "c1", selection, team_id=7, source_clock_us=50)
+        ledger.record_verified_exclusion(
+            token, "events", 0, 10, "c1", selection, team_id=7, source_clock_us=50, source_clock_present=True
+        )
         copy = PublishedCopy("events", 0, 10, "c2")
         attempt = ledger.begin_flush(token, [("events", 0, 10, 10)], planned_copies=[copy], exact=True)
         ledger.mark_committed(token, attempt, published_copies=[copy])
@@ -559,7 +728,8 @@ class TestCommitReconciliation:
         assert ctrl.ensure_bound(sink).key == scope.key
         ctrl.record_delivery("events", 0, 10)
         copy = _copy("events", 0, 10)
-        attempt = ctrl.begin_flush([("events", 0, 10, 10)], commit_key="key-1", planned_copies=[copy], exact=True)
+        key = derive_commit_key(scope, [("events", 0, 10, 10)], planned_copies=[copy])
+        attempt = ctrl.begin_flush([("events", 0, 10, 10)], commit_key=key, planned_copies=[copy], exact=True)
         assert sink.reconcile_calls == []
         ctrl.close()
 
@@ -582,7 +752,8 @@ class TestCommitReconciliation:
         ctrl.ensure_bound(sink)
         ctrl.record_delivery("events", 0, 10)
         copy = _copy("events", 0, 10)
-        ctrl.begin_flush([("events", 0, 10, 10)], commit_key="key-1", planned_copies=[copy], exact=True)
+        key = derive_commit_key(scope, [("events", 0, 10, 10)], planned_copies=[copy])
+        ctrl.begin_flush([("events", 0, 10, 10)], commit_key=key, planned_copies=[copy], exact=True)
         ctrl.close()
 
         sink2 = _FakeSink(scope, outcomes=["not_committed"])
@@ -591,7 +762,7 @@ class TestCommitReconciliation:
         assert ledger2.pending_flushes(scope) == []
         assert not ledger2.is_committed(scope, "events", 0, 10)
         assert ctrl2.advance_checkpoint("events", 0) == 10
-        retry = ctrl2.begin_flush([("events", 0, 10, 10)], commit_key="key-1", planned_copies=[copy], exact=True)
+        retry = ctrl2.begin_flush([("events", 0, 10, 10)], commit_key=key, planned_copies=[copy], exact=True)
         ctrl2.commit_flush(retry, published_copies=[copy])
         assert ctrl2.advance_checkpoint("events", 0) == 11
         ctrl2.close()
@@ -635,13 +806,23 @@ class TestCommitReconciliation:
         with pytest.raises(UnsupportedRecoveryTransformError):
             RecoveryController.open(tmp_path / "state.db", sink2, "w2", reconcile_wait_s=0)
 
+    def test_pending_flush_blocks_advancement_over_sparse_position(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        scope = _scope()
+        token = ledger.acquire(scope, "w1")
+        ledger.record_sparse(token, "events", 0, [10], source_confirmed=True)
+        ledger.record_delivery(token, "events", 0, 11)
+        ledger.begin_flush(token, [("events", 0, 10, 11)], exact=True)
+        assert ledger.advance_checkpoint(token, "events", 0) == 10
+        ledger.close()
+
     def test_pending_flush_blocks_checkpoint_even_with_outcome(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
         scope = _scope()
         token = ledger.acquire(scope, "w1")
         ledger.record_delivery(token, "events", 0, 10)
         ledger.begin_flush(token, [("events", 0, 10, 10)])
-        ledger.record_outcome(token, "events", 0, 10, "events:0:10", "committed")
+        ledger.record_outside_selection(token, "events", 0, 10)
         assert ledger.advance_checkpoint(token, "events", 0) == 10
         ledger.close()
 
@@ -660,7 +841,7 @@ class TestCommitReconciliation:
         ledger.record_delivery(token, "events", 0, 200, ["dup-copy"])
         ledger.record_already_handled(token, "events", 0, 200, "dup-copy", reason="committed-range:events:0:90-90")
         ledger.record_delivery(token, "events", 0, 201, ["new-copy"])
-        ledger.record_outcome(token, "events", 0, 201, "new-copy", "committed")
+        _mark_committed(ledger, token, "events", 0, 201, "new-copy")
         assert ledger.advance_checkpoint(token, "events", 0) == 202
 
         ledger.record_delivery(token, "events", 0, 203, ["gap-copy"])
@@ -694,7 +875,7 @@ class TestSeedRecoveryCheckpoints:
         ctrl = RecoveryController.open(tmp_path / "state.db", sink, "w1", reconcile_wait_s=0)
         if checkpoint is not None:
             ctrl.record_delivery("events", 0, 10)
-            ctrl.record_outcome("events", 0, 10, "events:0:10", "committed")
+            _mark_committed(ctrl.ledger, ctrl.token, "events", 0, 10)
             if checkpoint > 11:
                 ctrl.ledger.initialize_checkpoint(ctrl.token, "events", 0, start_offset=checkpoint)
             assert ctrl.advance_checkpoint("events", 0) == 11
@@ -953,11 +1134,93 @@ class TestHoglakeCommitReconciliation:
         assert sink.row_exactness_problem(pa.table({"team_id": pa.array([2**31], type=pa.int64())})) is None
         assert "unplaceable" in sink.row_exactness_problem(pa.table({"team_id": pa.array([-1], type=pa.int64())}))
 
+    def test_receipt_operation_id_mismatch_is_unknown(self):
+        sink = self._sink()
+        scope = DestinationScope("hoglake:cat:ns:events", "uuid-1", "uuid-1", "events")
+        attempt = MagicMock(commit_key="11111111-1111-5111-8111-111111111111")
+        sink._client._request.return_value = {"operation_id": "22222222-2222-5222-8222-222222222222"}
+        assert sink.reconcile_commit(scope, attempt) == "unknown"
+
+    def test_write_rejects_prepared_payload_pinned_to_another_generation(self):
+        from millpond.hoglake import HoglakeSink
+
+        sink = object.__new__(HoglakeSink)
+        sink._last_write_replayed = False
+        sink._last_write_pre_submit = True
+        sink._prepared = {"appends": [{"expected_table_uuid": "gen-1"}]}
+        sink._prepared_offsets = (("events", 0, 10, 10),)
+        sink._prepared_sends = 0
+        sink._commit_prepared = MagicMock(return_value=3)
+        batch = pa.table({"a": [1]})
+        with pytest.raises(DestinationChangedError, match="prepared payload targets"):
+            sink.write(
+                batch,
+                kafka_offsets=(("events", 0, 10, 10),),
+                expected_table_uuid="gen-2",
+            )
+        sink._commit_prepared.assert_not_called()
+        assert (
+            sink.write(
+                batch,
+                kafka_offsets=(("events", 0, 10, 10),),
+                expected_table_uuid="gen-1",
+            )
+            == 3
+        )
+        sink._commit_prepared.assert_called_once_with()
+        assert sink.last_write_was_pre_submit() is False
+
     def test_commit_key_matches_the_existing_flush_key(self):
         sink = self._sink()
         scope = DestinationScope("hoglake:cat:ns:events", "uuid-1", "uuid-1", "events")
         offsets = (("events", 0, 10, 20),)
         assert sink.commit_key(scope, offsets) == sink._flush_key("uuid-1", offsets)
+
+    def test_recovery_commit_key_binds_the_publication_plan(self):
+        sink = self._sink()
+        scope = DestinationScope("hoglake:cat:ns:events", "uuid-1", "uuid-1", "events")
+        offsets = (("events", 0, 10, 20),)
+        plan_a = [PublishedCopy("events", 0, 10, "events:0:10")]
+        plan_b = [PublishedCopy("events", 0, 10, "events:0:10"), PublishedCopy("events", 0, 11, "events:0:11")]
+        key_a = sink.commit_key(scope, offsets, planned_copies=plan_a)
+        key_b = sink.commit_key(scope, offsets, planned_copies=plan_b)
+        assert key_a != sink._flush_key("uuid-1", offsets)
+        assert key_a != key_b
+        assert key_a == derive_commit_key(scope, offsets, planned_copies=plan_a)
+
+
+class TestRecoveryMessagePosition:
+    def _msg(self, topic, partition, offset):
+        msg = MagicMock()
+        msg.topic.return_value = topic
+        msg.partition.return_value = partition
+        msg.offset.return_value = offset
+        return msg
+
+    def test_gap_records_source_confirmed_sparse_positions(self):
+        recovery = MagicMock()
+        expected = {("events", 0): 10}
+        _recovery_message_position(recovery, self._msg("events", 0, 13), expected)
+        recovery.record_sparse.assert_called_once_with("events", 0, range(10, 13), source_confirmed=True)
+        assert expected == {("events", 0): 14}
+
+    def test_contiguous_position_records_no_sparse(self):
+        recovery = MagicMock()
+        expected = {("events", 0): 10}
+        _recovery_message_position(recovery, self._msg("events", 0, 10), expected)
+        recovery.record_sparse.assert_not_called()
+        assert expected == {("events", 0): 11}
+
+    def test_backwards_duplicate_and_unknown_start_fail_closed(self):
+        recovery = MagicMock()
+        expected = {("events", 0): 10}
+        with pytest.raises(UnsupportedRecoveryTransformError, match="behind validated position"):
+            _recovery_message_position(recovery, self._msg("events", 0, 9), expected)
+        with pytest.raises(UnsupportedRecoveryTransformError, match="without a validated start"):
+            _recovery_message_position(recovery, self._msg("events", 1, 10), expected)
+        with pytest.raises(UnsupportedRecoveryTransformError, match="invalid offset"):
+            _recovery_message_position(recovery, self._msg("events", 0, -1), expected)
+        assert expected == {("events", 0): 10}
 
 
 class TestMainFlushRecoveryPath:
@@ -969,6 +1232,103 @@ class TestMainFlushRecoveryPath:
         cfg.filter_keep_field = None
         cfg.filter_drop_field = None
         return cfg
+
+    def test_flush_aborts_pending_attempt_on_pre_submit_failure(self, tmp_path):
+        from millpond.sink import FlushHeld
+
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope, write_error=FlushHeld("hold"))
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        kafka = MagicMock()
+        table = pa.table({"a": [1]})
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+            pytest.raises(FlushHeld),
+        ):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                table,
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10)],
+            )
+        assert ledger.pending_flushes(scope) == []
+        # The same range can be retried after the pre-submit failure.
+        retry = ctrl.begin_flush([("events", 0, 10, 10)], planned_copies=[_copy("events", 0, 10)], exact=True)
+        assert retry.state == "pending"
+        ctrl.close()
+
+    def test_flush_does_not_abort_after_commit_was_submitted(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope)
+
+        class SubmittedFailure(RuntimeError):
+            pass
+
+        def fail_after_submit(batch, **kwargs):
+            sink.pre_submit = False
+            raise SubmittedFailure("lost response")
+
+        sink.write = fail_after_submit
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        kafka = MagicMock()
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+            pytest.raises(SubmittedFailure),
+        ):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                pa.table({"a": [1]}),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10)],
+            )
+        pending = ledger.pending_flushes(scope)
+        assert len(pending) == 1
+        ctrl.close()
+
+    def test_flush_with_internal_source_confirmed_gap_advances_checkpoint(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope)
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        ctrl.ensure_bound(sink)
+        ctrl.record_sparse("events", 0, [11], source_confirmed=True)
+        kafka = MagicMock()
+        table = pa.table({"a": [1, 2]})
+        with patch("millpond.main.time"), patch("millpond.main.server"), patch("millpond.main.metrics"):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                table,
+                10,
+                2,
+                {("events", 0): (10, 12)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10), ("events", 0, 12)],
+            )
+        assert ctrl.checkpoint("events", 0).committed_offset == 13
+        assert ledger.committed_intervals(scope, "events", 0) == [(10, 10), (12, 12)]
+        assert not ledger.is_committed(scope, "events", 0, 11)
+        ctrl.close()
 
     def test_flush_records_attempt_commits_checkpoint_and_kafka_offset(self, tmp_path):
         scope = _scope()

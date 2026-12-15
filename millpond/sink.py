@@ -171,7 +171,7 @@ class Sink(Protocol):
         ...
 
 
-def make_sink(cfg: Config) -> Sink:
+def make_sink(cfg: Config, *, stream_identity: str | None = None) -> Sink:
     """Dispatch on `cfg.destination`. Imports the backend module lazily so we
     don't pay the import cost of an unused backend.
 
@@ -189,7 +189,7 @@ def make_sink(cfg: Config) -> Sink:
     if cfg.destination == "hoglake":
         from millpond.hoglake import HoglakeSink
 
-        return HoglakeSink(cfg)
+        return HoglakeSink(cfg, stream_identity=stream_identity)
     # ValueError, not RuntimeError — this is an unknown-enum input, the
     # idiomatic Python exception for "the value I got isn't in the set
     # I accept." config.load() should have already rejected this at

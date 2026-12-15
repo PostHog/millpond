@@ -1032,15 +1032,18 @@ def _flush(
             raise recovery_mod.UnsupportedRecoveryTransformError(problem)
         recovery.record_deliveries(pending_deliveries)
         ranges = tuple((topic, partition, first, last) for (topic, partition), (first, last) in sorted(offsets.items()))
-        commit_key_fn = getattr(sink, "commit_key", None)
-        if commit_key_fn is not None:
-            commit_key = commit_key_fn(recovery.scope, ranges)
-        if commit_key is None:
-            commit_key = recovery_mod.derive_commit_key(recovery.scope, ranges)
         planned_copies = tuple(
             recovery_mod.PublishedCopy(topic, partition, offset, f"{topic}:{partition}:{offset}")
             for topic, partition, offset in pending_deliveries
         )
+        commit_key_fn = getattr(sink, "commit_key", None)
+        if commit_key_fn is not None:
+            try:
+                commit_key = commit_key_fn(recovery.scope, ranges, planned_copies=planned_copies)
+            except TypeError:
+                commit_key = commit_key_fn(recovery.scope, ranges)
+        if commit_key is None:
+            commit_key = recovery_mod.derive_commit_key(recovery.scope, ranges, planned_copies=planned_copies)
         attempt = recovery.begin_flush(
             ranges,
             commit_key=commit_key,
@@ -1050,12 +1053,37 @@ def _flush(
         commit_key = attempt.commit_key or commit_key
 
     t0 = time.monotonic()
-    records_written = _write_with_retry(
-        sink,
-        consolidated,
-        destination=cfg.destination,
-        write_kwargs=_sink_write_kwargs(cfg, offsets, trigger, commit_key=commit_key),
-    )
+    write_kwargs = _sink_write_kwargs(cfg, offsets, trigger, commit_key=commit_key)
+    if recovery is not None:
+        write_kwargs["expected_table_uuid"] = recovery.scope.generation
+        write_kwargs["require_all_rows"] = True
+    try:
+        records_written = _write_with_retry(
+            sink,
+            consolidated,
+            destination=cfg.destination,
+            write_kwargs=write_kwargs,
+        )
+    except Exception as exc:
+        if recovery is not None and attempt is not None:
+            pre_submit = getattr(sink, "last_write_was_pre_submit", lambda: True)()
+            if pre_submit or isinstance(
+                exc,
+                (
+                    sink_mod.FlushHeld,
+                    recovery_mod.DestinationChangedError,
+                    recovery_mod.UnsupportedRecoveryTransformError,
+                ),
+            ):
+                try:
+                    recovery.abort_flush(attempt)
+                except Exception:
+                    log.warning(
+                        "Could not abort recovery attempt %s after a pre-submit failure",
+                        attempt.flush_id,
+                        exc_info=True,
+                    )
+        raise
     write_duration = time.monotonic() - t0
 
     if recovery is not None:
@@ -1176,7 +1204,35 @@ def _update_lag_metrics(kafka, admin, tp_offsets, auto_offset_reset):
         metrics.consumer_lag.labels(partition=str(partition)).set(max(0, high - position))
 
 
-def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> None:
+def _recovery_message_position(recovery, msg, expected_offsets: dict[tuple[str, int], int]) -> None:
+    """Validate a delivered record's offset and record source-confirmed gaps."""
+    topic = msg.topic()
+    partition = msg.partition()
+    offset = msg.offset()
+    if offset < 0:
+        raise recovery_mod.UnsupportedRecoveryTransformError(
+            f"Kafka delivered invalid offset {offset} for {topic} [{partition}] in recovery mode"
+        )
+    key = (topic, partition)
+    expected = expected_offsets.get(key)
+    if expected is None:
+        raise recovery_mod.UnsupportedRecoveryTransformError(
+            f"Kafka delivered {topic} [{partition}] at {offset} without a validated start position"
+        )
+    if offset < expected:
+        raise recovery_mod.UnsupportedRecoveryTransformError(
+            f"Kafka delivered {topic} [{partition}] at {offset} behind validated position {expected}; "
+            "refusing to rewind or replay in recovery mode"
+        )
+    if offset > expected:
+        # The broker's fetch position was validated and it returned the
+        # next visible record at `offset`; the intervening positions have
+        # no deliverable record (transaction marker or compaction gap).
+        recovery.record_sparse(topic, partition, range(expected, offset), source_confirmed=True)
+    expected_offsets[key] = offset + 1
+
+
+def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> dict[tuple[str, int], int]:
     """Align Kafka offsets and fetch positions with the durable ledger.
 
     The ledger is authoritative for an existing scope: a partition with a
@@ -1191,12 +1247,15 @@ def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> None:
     refused rather than silently skipping retained input. Every exception
     propagates: a partial seed must stop startup rather than silently
     continue from an unverified position.
+
+    Returns the validated next-to-fetch position for every assigned
+    partition, which the consume loop uses to detect gaps and tombstones.
     """
     if recovery is None:
-        return
+        return {}
     assigned = kafka.assignment()
     if not assigned:
-        return
+        return {}
     if cfg is None:
         raise RuntimeError("recovery seed requires config to validate fetch positions")
     if admin is None:
@@ -1224,6 +1283,7 @@ def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> None:
     ledger_offsets = recovery.checkpoint_offsets()
     to_commit = []
     to_seek = []
+    positions: dict[tuple[str, int], int] = {}
     fresh_seeks = 0
     for tp in assigned:
         key = (tp.topic, tp.partition)
@@ -1257,6 +1317,7 @@ def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> None:
                     "the latest offset and skip retained input, refusing to start from latest"
                 )
             to_seek.append(TopicPartition(tp.topic, tp.partition, low))
+            positions[key] = low
             fresh_seeks += 1
             continue
         if ledger_offset < low or ledger_offset > high:
@@ -1273,20 +1334,39 @@ def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> None:
         if ledger_offset > kafka_offset:
             to_commit.append(TopicPartition(tp.topic, tp.partition, ledger_offset))
         to_seek.append(TopicPartition(tp.topic, tp.partition, ledger_offset))
+        positions[key] = ledger_offset
     if to_commit:
         kafka.commit(offsets=to_commit, asynchronous=False)
         log.info("Recovery ledger: advanced %d Kafka offset(s) to durable checkpoints", len(to_commit))
     if to_seek:
-        seek = getattr(kafka, "seek", None)
-        if seek is None:
-            raise RuntimeError("recovery seed: consumer cannot seek to a validated starting position")
-        for tp in to_seek:
-            seek(tp)
+        assign = getattr(kafka, "assign", None)
+        if assign is not None:
+            # Reassign with the validated positions instead of seek():
+            # librdkafka rejects seek() while a partition assigned with
+            # OFFSET_STORED has no resolved stored offset (the recovery
+            # mode reset policy deliberately has no fallback).
+            assign([TopicPartition(tp.topic, tp.partition, positions[(tp.topic, tp.partition)]) for tp in assigned])
+        else:
+            seek = getattr(kafka, "seek", None)
+            if seek is None:
+                raise RuntimeError("recovery seed: consumer cannot seek to a validated starting position")
+            for tp in to_seek:
+                seek(tp)
         log.info(
-            "Recovery ledger: seeked %d partition(s) to validated positions (%d fresh at broker low)",
+            "Recovery ledger: positioned %d partition(s) at validated offsets (%d fresh at broker low)",
             len(to_seek),
             fresh_seeks,
         )
+    for tp in assigned:
+        key = (tp.topic, tp.partition)
+        _, high = watermarks[tp.partition]
+        recovery.record_fetch_positions(
+            tp.topic,
+            tp.partition,
+            start_offset=positions[key],
+            next_position=high,
+        )
+    return positions
 
 
 def main():
@@ -1311,6 +1391,11 @@ def main():
         cfg.destination != "hoglake" or cfg.filter_keep_field is not None or cfg.filter_drop_field is not None
     ):
         raise RuntimeError("MILLPOND_RECOVERY_STATE_PATH is supported only for native Hoglake without record filters")
+    if cfg.recovery_state_path and cfg.replica_count != 1:
+        raise RuntimeError(
+            "MILLPOND_RECOVERY_STATE_PATH requires REPLICA_COUNT=1: destination-scoped ownership "
+            "fencing is not partition-aware across replicas"
+        )
     # metrics.init() FIRST so a failure in OTLP setup (DNS lookup at
     # OTLPLogExporter construction, malformed token, etc.) doesn't take
     # out the /metrics endpoint — operators still get the writer's
@@ -1332,6 +1417,7 @@ def main():
     # rewound partition can collide with).
     offsets: dict[tuple[str, int], tuple[int, int]] = {}
     pending_deliveries: list[tuple[str, int, int]] = []
+    expected_offsets: dict[tuple[str, int], int] = {}
     last_flush = time.monotonic()
     last_lag_sample = 0.0  # force immediate first sample
     last_heartbeat = time.monotonic()
@@ -1345,13 +1431,18 @@ def main():
         # No connection recovery logic — if the destination fails, the pod
         # crashes and K8s restarts it. Reconnection adds complexity for no
         # benefit when the restart path already handles offset replay correctly.
-        sink = sink_mod.make_sink(cfg)
+        stream_identity = None
+        if cfg.recovery_state_path:
+            identity_admin = consumer.make_admin_client(cfg)
+            stream_identity = consumer.resolve_stream_identity(identity_admin, cfg.topic)
+        sink = sink_mod.make_sink(cfg, stream_identity=stream_identity)
         log.info("Sink ready: destination=%s table=%s", cfg.destination, cfg.table_label)
         if cfg.recovery_state_path:
             recovery = recovery_mod.RecoveryController.open(
                 cfg.recovery_state_path,
                 sink,
                 owner_id=f"{cfg.table_label}-{cfg.ordinal}-{uuid.uuid4().hex}",
+                stream_identity=stream_identity,
             )
             if recovery.scope is not None:
                 log.info(
@@ -1363,7 +1454,7 @@ def main():
         lag_admin = consumer.make_admin_client(cfg)
         log.info("Kafka consumer created, partitions assigned")
         if recovery is not None:
-            _seed_recovery_checkpoints(recovery, kafka, cfg, lag_admin)
+            expected_offsets = _seed_recovery_checkpoints(recovery, kafka, cfg, lag_admin)
         backpressure.init(cfg.consume_batch_size)
 
         # Include-values source: what the filter reads each batch. In
@@ -1423,8 +1514,15 @@ def main():
                     if msg.error():
                         metrics.errors_total.labels(type="kafka").inc()
                         log.warning("Kafka error: %s", msg.error())
+                        if recovery is not None:
+                            raise recovery_mod.UnsupportedRecoveryTransformError(
+                                f"Kafka position error in recovery mode for {msg.topic()} "
+                                f"[{msg.partition()}]: {msg.error()}"
+                            )
                         continue
                     metrics.records_consumed_total.labels(partition=str(msg.partition())).inc()
+                    if recovery is not None:
+                        _recovery_message_position(recovery, msg, expected_offsets)
                     if msg.value() is not None:
                         values.append(msg.value())
                         key = (msg.topic(), msg.partition())
@@ -1433,6 +1531,8 @@ def main():
                         offsets[key] = (min(first, offset), max(last, offset))
                         if recovery is not None:
                             pending_deliveries.append((msg.topic(), msg.partition(), offset))
+                    elif recovery is not None:
+                        recovery.record_sparse(msg.topic(), msg.partition(), (msg.offset(),), source_confirmed=True)
 
                 if values:
                     table = _convert_batch(values, sink)

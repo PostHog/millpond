@@ -1,9 +1,15 @@
 import logging
 import os
+import uuid
 
 import orjson
 from confluent_kafka import OFFSET_INVALID, OFFSET_STORED, Consumer, KafkaException, TopicPartition
 from confluent_kafka.admin import AdminClient, OffsetSpec
+
+try:
+    from confluent_kafka._model import TopicCollection
+except ImportError:  # older/newer bindings may expose it from admin
+    from confluent_kafka.admin import TopicCollection  # type: ignore[no-redef]
 
 from millpond import metrics
 from millpond.config import Config
@@ -87,6 +93,53 @@ def _on_stats(stats_json: str) -> None:
             metrics.rdkafka_broker_rtt_avg.labels(broker=name).set(avg / 1_000_000)
         if p99 >= 0:
             metrics.rdkafka_broker_rtt_p99.labels(broker=name).set(p99 / 1_000_000)
+
+
+def _uuid_text(value: object) -> str | None:
+    if value is None:
+        return None
+    if hasattr(value, "get_most_significant_bits") and hasattr(value, "get_least_significant_bits"):
+        high = int(value.get_most_significant_bits()) & ((1 << 64) - 1)
+        low = int(value.get_least_significant_bits()) & ((1 << 64) - 1)
+        return str(uuid.UUID(int=(high << 64) | low))
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    text = str(value).strip()
+    if not text or text == "00000000-0000-0000-0000-000000000000":
+        return None
+    return text
+
+
+def resolve_stream_identity(admin: AdminClient, topic: str) -> str:
+    """Return a stable Kafka cluster + topic incarnation identity.
+
+    Topic names can be reused after a topic is recreated or on another
+    cluster, while offset values restart at zero. Recovery scopes bind to
+    this identity so an old checkpoint cannot seed a new stream.
+    """
+    try:
+        cluster_result = admin.describe_cluster(request_timeout=_RECOVERY_TIMEOUT_S).result(timeout=_RECOVERY_TIMEOUT_S)
+        cluster_id = getattr(cluster_result, "cluster_id", None)
+        if not cluster_id:
+            raise RuntimeError("Kafka cluster did not return a cluster id")
+        futures = admin.describe_topics(TopicCollection([topic]), request_timeout=_RECOVERY_TIMEOUT_S)
+        future = futures.get(topic)
+        if future is None and len(futures) == 1:
+            future = next(iter(futures.values()))
+        if future is None:
+            raise RuntimeError(f"Kafka did not return a topic description for {topic!r}")
+        description = future.result(timeout=_RECOVERY_TIMEOUT_S)
+        error = getattr(description, "error", None)
+        if error is not None:
+            raise RuntimeError(f"Kafka topic description for {topic!r} failed: {error}")
+        topic_id = _uuid_text(getattr(description, "topic_id", None))
+        if not topic_id:
+            raise RuntimeError(f"Kafka topic {topic!r} did not return a stable topic id")
+    except RuntimeError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - startup must fail closed with context
+        raise RuntimeError(f"Could not resolve Kafka stream identity for {topic!r}: {exc}") from exc
+    return f"kafka:{cluster_id}:{topic}:{topic_id}"
 
 
 def discover_partition_count(cfg: Config) -> int:
@@ -423,5 +476,12 @@ def create(cfg: Config) -> Consumer:
     # replay the entire retention window before catching up.
     # Critical for replica count changes — new pods must resume from offsets
     # committed by whichever pod previously owned each partition.
-    consumer.assign([TopicPartition(cfg.topic, p, OFFSET_STORED) for p in my_partitions])
+    #
+    # In recovery mode the ledger seed replaces this assignment with the
+    # validated offsets before the first fetch. OFFSET_STORED here would
+    # trigger librdkafka's stored-offset resolution (and its error event
+    # under auto.offset.reset=error) and leave seek() in an erroneous state;
+    # a placeholder offset keeps the assignment queryable until seed runs.
+    initial_offset = 0 if getattr(cfg, "recovery_state_path", None) else OFFSET_STORED
+    consumer.assign([TopicPartition(cfg.topic, p, initial_offset) for p in my_partitions])
     return consumer
