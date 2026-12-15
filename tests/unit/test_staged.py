@@ -1989,6 +1989,48 @@ class TestStagedSink:
         assert lookup_calls == []
         assert inner.writes == []
 
+    def test_explicit_pinned_key_reuses_live_generation_lookup(self):
+        class _CountingSink(_FakeSink):
+            def __init__(self):
+                super().__init__("events-v1")
+                self.live_calls = 0
+                self.receipt_checks = 0
+
+            def live_staged_generation(self):
+                self.live_calls += 1
+                return self.generation
+
+            def staged_commit_key(self, table_uuid, kafka_offsets, identities, *, stream_identity=None):
+                return f"staged-{table_uuid}"
+
+            def reconcile_staged_receipt(self, commit_key, *, expected_table_uuid=None):
+                self.receipt_checks += 1
+                return False
+
+        inner = _CountingSink()
+        sink = StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [
+                Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, CLOCK_A, 1) for key in keys
+            ],
+        )
+        conversion = staged.convert([_message()])
+        assert conversion.table is not None
+
+        assert (
+            sink.write(
+                conversion.table,
+                expected_table_uuid="events-v1",
+                commit_key="staged-events-v1",
+                commit_plan=(("events", 0, 0, 7, "source-1", "copy-1"),),
+                kafka_offsets=(("events", 0, 0, 0),),
+            )
+            == 1
+        )
+        assert inner.live_calls == 1
+        assert inner.receipt_checks == 1
+        assert inner.writes
+
     def test_preparation_only_sink_receives_expected_generation_pin(self):
         class _PrepSink(_FakeSink):
             def prepare_staged_generation(self, schema):

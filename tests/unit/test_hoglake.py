@@ -9047,8 +9047,10 @@ class TestStagedPreparedReconciliation:
         lookup_calls = []
         fresh_sink = staged.StagedSink(
             fresh_inner,
-            receipt_lookup=lambda keys: lookup_calls.append(tuple(keys))
-            or [staged.Receipt(7, TABLE_UUID, "s1", "c1", datetime(2026, 3, 1, tzinfo=UTC), 1)],
+            receipt_lookup=lambda keys: (
+                lookup_calls.append(tuple(keys))
+                or [staged.Receipt(7, TABLE_UUID, "s1", "c1", datetime(2026, 3, 1, tzinfo=UTC), 1)]
+            ),
         )
         assert (
             fresh_sink.write(

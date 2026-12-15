@@ -2572,7 +2572,12 @@ def main():
             now = time.monotonic()
             if staged_mode and staged_buffer.held and not hold.blocks(now):
                 if drain_staged_conversion() and not sink_hold_active:
-                    hold.release(kafka, buffered_resume_offsets(), now)
+                    hold.release(
+                        kafka,
+                        buffered_resume_offsets(),
+                        now,
+                        recovery_positions=expected_offsets if recovery is not None else None,
+                    )
             remaining = cfg.flush_interval_s - (time.monotonic() - last_flush)
             held_wait = hold.wait_s(time.monotonic())
             if held_wait is not None:

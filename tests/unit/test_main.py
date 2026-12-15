@@ -2099,6 +2099,99 @@ class TestStagedMainWiring:
         assert len(kafka.commits) == 1
         assert inner.writes and inner.writes[-1][0].num_rows > 0
 
+    def test_pre_poll_staged_drain_release_uses_validated_position_past_tombstone(self, monkeypatch):
+        from datetime import UTC, datetime
+
+        from confluent_kafka import TopicPartition
+
+        from millpond import sink as sink_mod
+
+        original_hold = main_module._FlushHold
+        monkeypatch.setattr(main_module, "_FlushHold", lambda: original_hold(recheck_s=0.0))
+        original_convert = main_module._convert_staged_buffer
+        attempts = []
+
+        def hold_first(*args, **kwargs):
+            attempts.append(1)
+            if len(attempts) == 1:
+                exc = sink_mod.FlushHeld("conversion hold")
+                exc.hold_reason = "test_hold"
+                raise exc
+            return original_convert(*args, **kwargs)
+
+        monkeypatch.setattr(main_module, "_convert_staged_buffer", hold_first)
+        poll = [
+            _StagedMessage(
+                "events_json",
+                0,
+                10,
+                b'{"uuid":"u10","event":"e","team_id":7,"source_id":"s10","copy_id":"c10"}',
+            ),
+            _StagedMessage("events_json", 0, 11, None),
+        ]
+
+        class _SeekKafka:
+            def __init__(self, shutdown):
+                self.shutdown = shutdown
+                self.calls = 0
+                self.seeks = []
+                self.commits = []
+
+            def consume(self, num_messages, timeout):
+                self.calls += 1
+                if self.calls == 1:
+                    return list(poll)
+                if self.calls == 2:
+                    self.shutdown()
+                return []
+
+            def assignment(self):
+                return [TopicPartition("events_json", 0)]
+
+            def position(self, tps):
+                return [TopicPartition(tp.topic, tp.partition, 12) for tp in tps]
+
+            def pause(self, tps):
+                pass
+
+            def resume(self, tps):
+                pass
+
+            def seek(self, tp):
+                self.seeks.append(tp.offset)
+
+            def commit(self, *, offsets, asynchronous):
+                self.commits.append([(tp.partition, tp.offset) for tp in offsets])
+
+            def close(self):
+                pass
+
+        def lookup(keys):
+            return [
+                staged.Receipt(
+                    int(key.team_id),
+                    key.target_generation,
+                    key.source_id,
+                    key.copy_id,
+                    datetime(2026, 3, 1, tzinfo=UTC),
+                    1,
+                )
+                for key in keys
+            ]
+
+        kafka, inner = _run_staged_main(
+            monkeypatch,
+            [poll],
+            shutdown_on_call=2,
+            flush_size=1,
+            receipt_lookup=lookup,
+            kafka_factory=lambda shutdown: _SeekKafka(shutdown),
+        )
+
+        assert len(attempts) >= 2
+        assert kafka.seeks == [12]
+        assert inner.writes
+
     def test_main_final_flush_holds_incompatible_poll_schemas_without_commit(self, monkeypatch, caplog):
         poll1 = [
             _StagedMessage(

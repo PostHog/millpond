@@ -1849,7 +1849,8 @@ class StagedSink:
                 raise StagingEvidenceHeld("explicit staged commit key requires a live staged sink with Kafka offsets")
             if commit_plan is None:
                 raise StagingEvidenceHeld("explicit staged commit key requires an exact verified copy plan")
-            live_generation = live_generation_fn()
+            if live_generation is None:
+                live_generation = live_generation_fn()
             if pinned_generation is not None and live_generation != pinned_generation:
                 raise StagingGenerationHeld(
                     f"destination table generation is {live_generation!r}, but this staged flush is pinned "

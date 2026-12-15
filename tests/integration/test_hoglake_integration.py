@@ -4776,8 +4776,7 @@ class TestStagedSink:
         sink = staged.StagedSink(
             inner,
             receipt_lookup=lambda keys: [
-                staged.Receipt(7, key.target_generation, "s1", "c1", original_clock, 1)
-                for key in keys
+                staged.Receipt(7, key.target_generation, "s1", "c1", original_clock, 1) for key in keys
             ],
         )
         scope = SimpleNamespace(generation=table_uuid, stream_identity=None)
@@ -4815,8 +4814,7 @@ class TestStagedSink:
         fresh_sink = staged.StagedSink(
             fresh_inner,
             receipt_lookup=lambda keys: [
-                staged.Receipt(7, key.target_generation, "s1", "c1", changed_clock, 1)
-                for key in keys
+                staged.Receipt(7, key.target_generation, "s1", "c1", changed_clock, 1) for key in keys
             ],
         )
         try:
