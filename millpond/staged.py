@@ -623,6 +623,9 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
         if raw_json is None:
             rejections.append(REASON_JSON_PARSE)
             continue
+        if decoded_bytes + len(raw_json) > MAX_STAGED_DECODED_BYTES:
+            rejections.append(REASON_UNSUPPORTED_PAYLOAD)
+            continue
         scan_failed = False
         allocations = 0
         try:
@@ -646,10 +649,7 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
             scan_failed = True
             payload = ""
             raw_uuid_token = None
-        if not scan_failed and (
-            decoded_bytes + len(raw_json) > MAX_STAGED_DECODED_BYTES
-            or json_allocations + allocations > MAX_STAGED_JSON_ALLOCATIONS
-        ):
+        if not scan_failed and json_allocations + allocations > MAX_STAGED_JSON_ALLOCATIONS:
             rejections.append(REASON_UNSUPPORTED_PAYLOAD)
             continue
         parsed = arrow_converter.parse_message_raw(raw_json)
@@ -1358,6 +1358,17 @@ class StagedSink:
             and not callable(getattr(self._sink, "prepare_staged_generation", None))
         )
 
+    def _resolves_generation_dynamically(self) -> bool:
+        return any(
+            callable(getattr(self._sink, name, None))
+            for name in (
+                "prepare_pinned_generation",
+                "prepare_staged_generation",
+                "live_staged_generation",
+                "staged_generation",
+            )
+        )
+
     def _require_pinned_write_support(self) -> None:
         try:
             parameters = inspect.signature(self._sink.write).parameters
@@ -1406,8 +1417,9 @@ class StagedSink:
         live_generation_fn = getattr(self._sink, "live_staged_generation", None)
         staged_receipt_fn = getattr(self._sink, "reconcile_staged_receipt", None)
         staged_key_supported = callable(staged_key_fn) and callable(live_generation_fn) and callable(staged_receipt_fn)
+        dynamic_generation = self._resolves_generation_dynamically()
         getter_only = self._getter_only_generation()
-        if getter_only:
+        if dynamic_generation:
             self._require_pinned_write_support()
         pinned_generation = (
             expected_uuid if expected_uuid is not None else (self._generation or self._target_generation)
@@ -1615,7 +1627,7 @@ class StagedSink:
         inner_write_kwargs = dict(write_kwargs)
         if staged_key is not None and callable(staged_key_fn):
             inner_write_kwargs["commit_key"] = staged_key
-        if callable(staged_key_fn) or getter_only:
+        if callable(staged_key_fn) or dynamic_generation:
             inner_write_kwargs["expected_table_uuid"] = generation
         self._inner_write_attempted = True
         try:

@@ -42,8 +42,8 @@ from pyhoglake import (
 )
 from pyhoglake.types import columns_to_arrow_schema
 
+from millpond import hoglake, staged
 from millpond import main as main_module
-from millpond import staged
 from millpond.hoglake import (
     HoglakeSink,
     HoglakeSinkError,
@@ -3328,7 +3328,7 @@ class TestStagedSink:
                 ],
             )
 
-            def drop_evidence(self, table, fields):
+            def drop_evidence(self, table, fields, **kwargs):
                 names = {field.name for field in fields}
                 return [name for name in ("team_id", "inserted_at", "_source_inserted_at_version") if name in names]
 
@@ -4068,6 +4068,73 @@ class TestStagedSink:
             inner.close()
         assert _record_count(client, cfg) == 0
 
+    @pytest.mark.parametrize("schema_change", [False, True])
+    def test_recreated_table_during_receipt_lookup_is_not_altered_or_published(self, hog_stack, client, schema_change):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        lookup_calls = 0
+
+        def lookup(keys):
+            nonlocal lookup_calls
+            lookup_calls += 1
+            if lookup_calls == 2:
+                old_info = _table(client, cfg).info(totals=False)
+                ns = client.catalog(cfg.hoglake_catalog).namespace(cfg.hoglake_namespace)
+                ns.table(cfg.hoglake_table).drop(**_EXTERNAL_DROP)
+                ns.create_table(cfg.hoglake_table, columns_to_arrow_schema(old_info.columns))
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        first = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-1",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                )
+            ]
+        )
+        assert first.table is not None
+        second_record = {
+            "uuid": "event-2",
+            "event": "pageview",
+            "team_id": 7,
+            "source_id": "s1",
+            "copy_id": "c2",
+        }
+        if schema_change:
+            second_record["plan"] = "pro"
+        second = staged.convert([orjson.dumps(second_record)])
+        assert second.table is not None
+        try:
+            assert sink.write(first.table, kafka_offsets=(("events_json", 0, 0, 0),), trigger="size") == 1
+            kafka = MagicMock()
+            with pytest.raises(staged.StagingGenerationHeld):
+                _flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    second.table,
+                    100,
+                    1,
+                    {("events_json", 0): (1, 1)},
+                    1.0,
+                )
+            kafka.commit.assert_not_called()
+        finally:
+            inner.close()
+        assert _record_count(client, cfg) == 0
+        if schema_change:
+            assert "plan" not in {column.name for column in _table(client, cfg).info(totals=False).columns}
+
     def test_initial_configured_generation_mismatch_holds_without_lookup_or_creation(self, hog_stack, client):
         cfg = _fresh()
         inner = HoglakeSink(cfg)
@@ -4189,8 +4256,8 @@ class TestStagedSink:
             assert sink.write(first.table, kafka_offsets=(("events_json", 0, 0, 0),), trigger="size") == 1
             original_align = inner._evolve_and_align
 
-            def align_after_recreate(table_arg, batch_arg):
-                aligned = original_align(table_arg, batch_arg)
+            def align_after_recreate(table_arg, batch_arg, **kwargs):
+                aligned = original_align(table_arg, batch_arg, **kwargs)
                 ns = client.catalog(cfg.hoglake_catalog).namespace(cfg.hoglake_namespace)
                 ns.table(cfg.hoglake_table).drop(**_EXTERNAL_DROP)
                 ns.create_table(cfg.hoglake_table, table_schema_for_batch(_batch(1).schema))

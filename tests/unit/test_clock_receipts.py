@@ -70,7 +70,7 @@ class _StagedInner:
     def write_flush_deadline(self):
         return self.deadline
 
-    def write(self, batch, **kwargs):
+    def write(self, batch, *, expected_table_uuid=None, **kwargs):
         self.writes.append((batch, kwargs))
         return batch.num_rows
 
