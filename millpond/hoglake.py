@@ -2027,22 +2027,6 @@ def _staged_evidence_digest(batch: pa.Table) -> str | None:
     return staged_mod.staged_evidence_digest(entries)
 
 
-def _staged_upload_key(commit_key: str, evidence_digest: str | None) -> str | None:
-    """Directory key for staged uploads, derived from commit key and evidence.
-
-    The server receipt is keyed by the stable commit key, while the uploaded
-    file paths carry this derived key. A replay with the same evidence lands
-    in the same directory, while changed evidence derives a different
-    directory and cannot reuse the earlier publication's objects.
-    """
-    if not isinstance(commit_key, str) or not commit_key:
-        return None
-    if not isinstance(evidence_digest, str) or not evidence_digest:
-        return None
-    name = f"staged-upload\n{commit_key}\n{evidence_digest}"
-    return str(uuid.uuid5(_IDEMPOTENCY_NAMESPACE, name))
-
-
 class HoglakeSink:
     """The hoglake sink: owns the pyhoglake client, the resolved
     catalog/namespace/table handles, and the live-schema cache.
@@ -4025,11 +4009,10 @@ class HoglakeSink:
         # it, in main.py's whole-write histogram. The semantics are
         # written up once, on the metric in metrics.py.
         prepare_started = self._monotonic()
-        upload_key = _staged_upload_key(key, facts.staged_evidence) if facts.staged_evidence is not None else key
         try:
             payload = table.prepare_append_tables(
                 [(part, partition_values) for partition_values, part in groups],
-                idempotency_key=upload_key,
+                idempotency_key=key,
                 # PINNED, not defaulted. Left to its default, pyhoglake
                 # reads `self.table_uuid` off its own `_info` — which any
                 # refresh of its cache rebases onto whatever the name
@@ -4058,8 +4041,6 @@ class HoglakeSink:
                 variant_on_invalid=self._variant_on_invalid,
                 variant_report=report,
             )
-            if isinstance(payload, dict) and upload_key != key:
-                payload["idempotency_key"] = key
         except Exception as e:
             prepare_seconds = self._monotonic() - prepare_started
             # ONE arm, because there is now one question and pyhoglake
@@ -4507,6 +4488,31 @@ class HoglakeSink:
                 self._last_write_definitively_refused = True
                 self._discard_prepared(f"the server refused the commit with a {e.status_code}", reason="commit_refused")
             raise
+        if replayed and self._prepared_evidence_digest is not None:
+            pinned_uuid = expected_table_uuid
+            if pinned_uuid is None:
+                pinned_uuid = (payload.get("appends") or [{}])[0].get("expected_table_uuid")
+            if isinstance(pinned_uuid, str) and pinned_uuid:
+                live_after_replay = self._live_destination_table_uuid()
+                if live_after_replay is None:
+                    raise HoglakeSinkError(
+                        "live destination table is missing after replaying staged commit for "
+                        f"table_uuid {pinned_uuid}; refusing to advance offsets",
+                        generation_changed=True,
+                    )
+                if live_after_replay != pinned_uuid:
+                    log.warning(
+                        "Live destination table changed from %s to %s while replaying staged commit; "
+                        "refusing to advance offsets",
+                        pinned_uuid,
+                        live_after_replay,
+                    )
+                    self.reset_caches()
+                    raise HoglakeSinkError(
+                        f"destination table generation changed from {pinned_uuid} to {live_after_replay} "
+                        "while replaying staged commit; refusing to advance offsets",
+                        generation_changed=True,
+                    )
         # Guarded: the commit LANDED. A raise from here would leave the
         # payload held, main.py would re-send it, the server would answer
         # from its receipt, and the flush would book a `replayed` it
@@ -4805,7 +4811,18 @@ class HoglakeSink:
     ) -> bool:
         status, stored = self._published_evidence_status(key)
         if status == "ok":
-            return stored is not None and stored == digest
+            if stored is None:
+                raise HoglakeSinkError(
+                    "stored staged publication evidence is unavailable; refusing to acknowledge the existing receipt",
+                    staged_evidence_changed=True,
+                )
+            if stored != digest:
+                raise HoglakeSinkError(
+                    "stored staged publication evidence does not match this retry; "
+                    "refusing to acknowledge the existing receipt",
+                    staged_evidence_changed=True,
+                )
+            return True
         if status == "forbidden":
             raise HoglakeSinkError(
                 "staged recovery requires commit-receipt and snapshot evidence read permission: the destination "
@@ -4813,7 +4830,11 @@ class HoglakeSink:
                 "those reads; use a credential permitted to read commit receipts for staged recovery.",
                 staged_evidence_changed=True,
             )
-        return False
+        raise HoglakeSinkError(
+            f"could not verify stored staged publication evidence for idempotency key {key}; "
+            "retaining prepared state and refusing to acknowledge the existing receipt",
+            staged_evidence_changed=True,
+        )
 
     def _accept_already_published(self, payload: dict, files: list) -> int:
         """The receipt exists and our request is not the one it was
@@ -4890,19 +4911,10 @@ class HoglakeSink:
         warning below names the key so it can be traced.
         """
         if self._prepared_evidence_digest is not None:
-            if not self._publication_evidence_matches(
+            self._publication_evidence_matches(
                 payload["idempotency_key"],
                 self._prepared_evidence_digest,
-            ):
-                self._discard_prepared(
-                    "stored staged publication evidence does not match this registration",
-                    reason="staged_evidence_changed",
-                )
-                raise HoglakeSinkError(
-                    "stored staged publication evidence does not match this retry; "
-                    "refusing to acknowledge the existing receipt",
-                    staged_evidence_changed=True,
-                )
+            )
         self._last_write_replayed = True
         log.warning(
             "Kafka offsets for this flush were already published to %s.%s under a different "

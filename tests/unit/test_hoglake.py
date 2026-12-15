@@ -9914,6 +9914,59 @@ class TestStagedEvidenceDigest:
         assert catalog.commit_prepared.call_count == 2
         assert table.prepare_append_tables.call_count == 2
 
+    @patch("millpond.hoglake.metrics")
+    def test_staged_replay_evidence_timeout_retains_prepared_registration(self, mock_metrics):
+        columns = [
+            *_EVENTS_COLUMNS,
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        s, client, catalog, ns, table = _sink(columns=columns)
+        s.require_columns(self._TYPES)
+        batch = pa.table(
+            {
+                "uuid": ["a"],
+                "inserted_at": pa.array([datetime(2026, 1, 1, tzinfo=UTC)], type=pa.timestamp("us", tz="UTC")),
+                "_source_inserted_at_version": pa.array([1], type=pa.int16()),
+            }
+        )
+        offsets = (("events", 0, 0, 0),)
+        key = "staged-key"
+        reused = ValidationError(
+            "validation",
+            status_code=422,
+            detail="idempotency_key reused with a different request",
+        )
+        catalog.commit_prepared.side_effect = [reused, reused]
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+        snapshot_calls = {"count": 0}
+
+        def snapshots(*args, **kwargs):
+            snapshot_calls["count"] += 1
+            if snapshot_calls["count"] == 1:
+                raise httpx.ReadTimeout("snapshot timeout")
+            return [
+                MagicMock(
+                    snapshot_id=7,
+                    message=f"staged_evidence={s._prepared_evidence_digest}",
+                )
+            ]
+
+        catalog.snapshots.side_effect = snapshots
+        with pytest.raises(
+            hoglake.HoglakeSinkError, match="could not verify stored staged publication evidence"
+        ) as held:
+            s.write(batch, kafka_offsets=offsets, commit_key=key)
+        assert held.value.staged_evidence_changed is True
+        assert s._prepared is not None
+        assert table.prepare_append_tables.call_count == 1
+
+        assert s.write(batch, kafka_offsets=offsets, commit_key=key) == 0
+        assert s._prepared is None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 2
+
 
 class TestClientCredentialsAuth:
     """The client-credentials grant against the issuer's token endpoint:
