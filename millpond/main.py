@@ -4,6 +4,7 @@ import random
 import signal
 import sys
 import time
+import uuid
 from importlib.metadata import PackageNotFoundError, version
 
 import pyarrow as pa
@@ -172,19 +173,42 @@ def _merge_offsets(offsets: dict[tuple[str, int], tuple[int, int]], deliveries: 
         offsets[key] = (min(first, offset), max(last, offset))
 
 
-def _staged_pending_deliveries(
-    table: pa.Table,
-    deliveries: list[tuple[str, int, int]],
-) -> tuple[tuple[str, int, int, tuple[str, ...]], ...]:
-    copy_ids = staged.StagedSink.row_copy_ids(table)
-    if len(copy_ids) != len(deliveries):
-        raise staged.StagingConversionHeld(
-            f"holding staged conversion of {len(deliveries)} message(s): converted {len(copy_ids)} copy ID(s)"
-        )
-    return tuple(
-        (topic, partition, offset, (copy_id,))
-        for (topic, partition, offset), copy_id in zip(deliveries, copy_ids, strict=True)
-    )
+def _uuid_identity_bytes(value: object) -> bytes:
+    if isinstance(value, uuid.UUID):
+        return value.bytes
+    if isinstance(value, (bytes, bytearray)) and len(value) == 16:
+        return bytes(value)
+    if isinstance(value, str):
+        return arrow_converter.uuid_bytes(value)
+    raise ValueError("not a UUID value")
+
+
+def _staged_uuid_values_preserved(raw: pa.ChunkedArray, coerced: pa.ChunkedArray) -> bool:
+    if raw.type == coerced.type:
+        return True
+    for original, converted in zip(raw.to_pylist(), coerced.to_pylist(), strict=True):
+        if original is None:
+            if converted is not None:
+                return False
+            continue
+        if converted is None:
+            return False
+        if isinstance(original, str):
+            try:
+                original_bytes = arrow_converter.uuid_bytes(original)
+            except ValueError:
+                if isinstance(converted, str) and converted == original:
+                    continue
+                return False
+            try:
+                converted_bytes = _uuid_identity_bytes(converted)
+            except ValueError:
+                return False
+            if original_bytes != converted_bytes:
+                return False
+        elif type(original) is not type(converted) or original != converted:
+            return False
+    return True
 
 
 def _convert_staged_buffer(
@@ -209,10 +233,16 @@ def _convert_staged_buffer(
                     f"holding staged conversion of {len(buffer.values)} message(s): "
                     "typed coercion would erase supplied uuid"
                 )
-            if coerced.column(staged.EVENT_UUID_COLUMN).null_count > raw_uuid.null_count:
+            coerced_uuid = coerced.column(staged.EVENT_UUID_COLUMN)
+            if coerced_uuid.null_count > raw_uuid.null_count:
                 raise staged.StagingConversionHeld(
                     f"holding staged conversion of {len(buffer.values)} message(s): "
                     "typed coercion would erase supplied uuid"
+                )
+            if not _staged_uuid_values_preserved(raw_uuid, coerced_uuid):
+                raise staged.StagingConversionHeld(
+                    f"holding staged conversion of {len(buffer.values)} message(s): "
+                    "typed coercion would change supplied uuid"
                 )
         table = coerced
         try:
@@ -1133,8 +1163,6 @@ def _flush(
     offsets,
     elapsed,
     trigger="time",
-    *,
-    pending_deliveries=None,
 ):
     """Write to the sink, commit offsets, update metrics."""
     if isinstance(consolidated, staged.StagedConversion):
@@ -1299,7 +1327,6 @@ def main():
     # rewound partition can collide with).
     offsets: dict[tuple[str, int], tuple[int, int]] = {}
     staged_buffer = _StagedConversionBuffer()
-    pending_deliveries: list[tuple[str, int, int, tuple[str, ...]]] = []
     last_flush = time.monotonic()
     last_lag_sample = 0.0  # force immediate first sample
     last_heartbeat = time.monotonic()
@@ -1354,9 +1381,8 @@ def main():
 
         log.info("millpond ready, entering main loop")
 
-        def append_staged(table: pa.Table, deliveries: list[tuple[str, int, int]]) -> None:
+        def append_staged(table: pa.Table) -> None:
             nonlocal pending_bytes, pending_records
-            pending_deliveries.extend(_staged_pending_deliveries(table, deliveries))
             staged_pending.add(staged.StagedConversion(table=table))
             pending_bytes += table.nbytes
             pending_records += len(table)
@@ -1387,14 +1413,13 @@ def main():
                 last_heartbeat = now
 
             if staged_mode and staged_buffer.held and not hold.blocks(now):
-                buffered_deliveries = list(staged_buffer.deliveries)
                 try:
                     table = _convert_staged_buffer(staged_buffer, sink, cfg, offsets)
                 except sink_mod.FlushHeld as held:
                     hold.enter(kafka, held, now)
                 else:
                     if table is not None and len(table) > 0:
-                        append_staged(table, buffered_deliveries)
+                        append_staged(table)
                     hold.release(kafka, offsets, now)
 
             if msgs:
@@ -1421,7 +1446,6 @@ def main():
                         for value, delivery in zip(values, deliveries, strict=True):
                             staged_buffer.add(value, *delivery)
                         if not hold.blocks(time.monotonic()):
-                            buffered_deliveries = list(staged_buffer.deliveries)
                             try:
                                 table = _convert_staged_buffer(staged_buffer, sink, cfg, offsets)
                             except sink_mod.FlushHeld as held:
@@ -1429,7 +1453,7 @@ def main():
                                 continue
                             else:
                                 if table is not None and len(table) > 0:
-                                    append_staged(table, buffered_deliveries)
+                                    append_staged(table)
                     else:
                         skipped = 0
                         table = _convert_batch(values, sink)
@@ -1484,7 +1508,6 @@ def main():
                         offsets,
                         elapsed,
                         trigger,
-                        pending_deliveries=pending_deliveries,
                     )
                 except sink_mod.FlushHeld as held:
                     # Nothing published, nothing committed: keep the
@@ -1509,7 +1532,6 @@ def main():
 
                 pending.clear()
                 staged_pending.clear()
-                pending_deliveries.clear()
                 pending_bytes = 0
                 pending_records = 0
                 offsets.clear()
@@ -1574,7 +1596,6 @@ def main():
                     offsets,
                     elapsed,
                     "final",
-                    pending_deliveries=pending_deliveries,
                 )
             except sink_mod.FlushHeld as held:
                 log.warning("Final flush held (%s); offsets not committed, it replays from Kafka on restart", held)

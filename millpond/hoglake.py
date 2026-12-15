@@ -2047,12 +2047,72 @@ class HoglakeSink:
             raise HoglakeSinkError("could not resolve hoglake table uuid after ensure")
         return self._table_uuid
 
-    def reconcile_prepared(self, kafka_offsets: tuple[tuple[str, int, int, int], ...] | None = None) -> int | None:
-        """Replay a held prepared commit for this exact Kafka identity, if one exists."""
+    def _prepared_receipt_confirmed(self, key: str) -> bool:
+        """Read-only confirmation that a prepared commit already published.
+
+        A receipt is written in the same transaction as the publication, so a
+        matching receipt proves an earlier attempt landed without sending a
+        commit that could create the first snapshot after evidence expired.
+        """
+        from urllib.parse import quote
+
+        path = f"/catalogs/{quote(self._cfg.hoglake_catalog, safe='')}/commit/receipts/{quote(key, safe='')}"
+        try:
+            receipt = self._client._request("GET", path)
+        except NotFoundError:
+            return False
+        except HoglakeError as exc:
+            if exc.status_code == 400:
+                raise
+            return False
+        except Exception:
+            return False
+        if not isinstance(receipt, dict):
+            return False
+        operation_id = receipt.get("operation_id")
+        if operation_id is not None and str(operation_id) != key:
+            log.warning(
+                "Commit receipt for idempotency key %s carries operation_id %s; refusing to confirm",
+                key,
+                operation_id,
+            )
+            return False
+        return True
+
+    def reconcile_prepared(
+        self,
+        kafka_offsets: tuple[tuple[str, int, int, int], ...] | None = None,
+        *,
+        expected_table_uuid: str | None = None,
+        commit_key: str | None = None,
+    ) -> int | None:
+        """Confirm a held prepared commit from its receipt without resending.
+
+        A read-only receipt check proves an earlier commit already published
+        this exact Kafka identity. When no receipt confirms it, return None so
+        the caller re-checks active source evidence before the write path may
+        resend; a resend is a write and must not create the first publication
+        after that evidence expired.
+        """
         identity = tuple(kafka_offsets) if kafka_offsets else None
         if identity is None or self._prepared is None or self._prepared_offsets != identity:
             return None
-        return self._commit_prepared()
+        if expected_table_uuid is not None:
+            prepared_for = (self._prepared.get("appends") or [{}])[0].get("expected_table_uuid")
+            if prepared_for != expected_table_uuid:
+                return None
+        key = self._prepared.get("idempotency_key")
+        if commit_key is not None and key != commit_key:
+            return None
+        if not isinstance(key, str) or not key:
+            return None
+        if not self._prepared_receipt_confirmed(key):
+            return None
+        rows = self._prepared_rows
+        self._observe_variant_rows()
+        self._book_skipped()
+        self._clear_prepared()
+        return rows
 
     def write(
         self,

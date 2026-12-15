@@ -209,6 +209,25 @@ class TestStagedConversion:
         assert result.table is not None
         assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["é" * 256]
 
+    def test_identifiers_with_nul_are_rejected(self):
+        result = staged.convert(
+            [
+                _message(source_id="s1\x00", copy_id="c1"),
+                _message(source_id="s2", copy_id="c2\x00"),
+                _message(source_id="ok", copy_id="c3"),
+            ]
+        )
+
+        assert result.rejections == (
+            staged.REASON_INVALID_SOURCE_ID,
+            staged.REASON_INVALID_COPY_ID,
+            None,
+        )
+        assert result.table is not None
+        assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["ok"]
+        with pytest.raises(ValueError, match="target_generation"):
+            receipt_keys(None, target_generation="gen\x00")
+
     def test_case_folded_reserved_columns_are_rejected(self):
         messages = [
             _message(Inserted_At="x"),
@@ -282,6 +301,27 @@ class TestStagedConversion:
         assert result.rejections == (staged.REASON_DUPLICATE_JSON_KEY,) * 2 + (None,)
         assert result.table is not None
         assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["ok"]
+
+    def test_nested_payload_canonicalization_does_not_rescan_child_spans(self, monkeypatch):
+        def fail(*_args, **_kwargs):
+            raise AssertionError("canonicalization must not rescan child spans")
+
+        monkeypatch.setattr(arrow_converter, "_skip_json_value", fail)
+        monkeypatch.setattr(arrow_converter, "_has_duplicate_top_level_key", fail)
+
+        result = staged.convert(
+            [
+                _nested_message(
+                    80,
+                    source_id="s1",
+                    copy_id="c1",
+                    properties="x" * 4096,
+                )
+            ]
+        )
+
+        assert result.rejections == (None,)
+        assert result.table is not None
 
     def test_valid_records_match_normal_conversion(self):
         messages = [
@@ -1370,6 +1410,65 @@ class TestStagedSink:
         assert sink.last_write_was_pre_submit() is True
         assert sink.last_write_was_definitive_refusal() is False
         assert sink.last_write_was_replay() is False
+
+    def test_staged_sink_preserves_inner_outcome_when_prepared_replay_fails(self):
+        class _ReplayFailSink(_FakeSink):
+            def reconcile_prepared(self, offsets):
+                self._pre_submit = False
+                raise TimeoutError("lost commit response")
+
+            def last_write_was_pre_submit(self):
+                return self._pre_submit
+
+            def last_write_was_definitive_refusal(self):
+                return False
+
+            def last_write_was_replay(self):
+                return False
+
+        inner = _ReplayFailSink()
+        inner._pre_submit = True
+
+        def lookup(keys):
+            raise AssertionError("replay failure must not reach receipt lookup")
+
+        sink = StagedSink(inner, receipt_lookup=lookup)
+        conversion = staged.convert([_message()])
+        assert conversion.table is not None
+
+        with pytest.raises(TimeoutError):
+            sink.write(conversion.table, kafka_offsets=(("events", 0, 4, 4),))
+
+        assert sink.last_write_was_pre_submit() is False
+        assert sink.last_write_was_definitive_refusal() is False
+        assert sink.last_write_was_replay() is False
+
+    def test_staged_sink_noop_reconciliation_then_hold_keeps_clean_flags(self):
+        class _NoopReplaySink(_FakeSink):
+            def reconcile_prepared(self, offsets):
+                return None
+
+            def last_write_was_pre_submit(self):
+                return False
+
+            def last_write_was_definitive_refusal(self):
+                return True
+
+            def last_write_was_replay(self):
+                return True
+
+        inner = _NoopReplaySink()
+        sink = StagedSink(inner, receipt_lookup=lambda keys: ())
+        conversion = staged.convert([_message()])
+        assert conversion.table is not None
+
+        with pytest.raises(StagingEvidenceHeld):
+            sink.write(conversion.table, kafka_offsets=(("events", 0, 4, 4),))
+
+        assert sink.last_write_was_pre_submit() is True
+        assert sink.last_write_was_definitive_refusal() is False
+        assert sink.last_write_was_replay() is False
+        assert inner.writes == []
 
     def test_staged_sink_prepare_scope_strips_private_columns(self):
         class _Scope:

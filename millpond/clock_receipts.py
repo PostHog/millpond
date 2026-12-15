@@ -12,7 +12,7 @@ import psycopg
 
 from millpond.staged import Receipt, ReceiptKey, valid_receipt_id
 
-_CHUNK_SIZE = 250
+_CHUNK_SIZE = 4096
 _INT64_MAX = 2**63 - 1
 _DEFAULT_TIMEOUT_S = 10.0
 _COLUMNS = (
@@ -28,7 +28,7 @@ class ClockReceiptLookupTimeout(TimeoutError):
 class PostgresClockReceipts:
     """Exact bounded batch lookup against ``clock_receipts`` over a read-only connection.
 
-    Keys are deduplicated, sorted and queried in chunks of 250 through a
+    Keys are deduplicated, sorted and queried in chunks of 4096 through a
     ``VALUES`` join across teams. The whole lookup, including connect and every
     query, is bounded by ``timeout_s``. Missing and expired receipts are omitted
     so staged rows stay held; an active row with a NULL ``inserted_at`` is

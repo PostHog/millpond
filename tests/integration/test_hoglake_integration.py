@@ -3376,13 +3376,15 @@ class TestStagedSink:
         offsets = (("events_json", 0, 0, 0),)
         http = inner._client._http
         real = http.request
-        state = {"dropped": False}
+        state = {"dropped": False, "posts": 0}
 
         def request(method, url, **kwargs):
             response = real(method, url, **kwargs)
-            if not state["dropped"] and method == "POST" and "/commit" in str(url):
-                state["dropped"] = True
-                raise httpx.ReadTimeout("response lost in transit", request=response.request)
+            if method == "POST" and "/commit" in str(url):
+                state["posts"] += 1
+                if not state["dropped"]:
+                    state["dropped"] = True
+                    raise httpx.ReadTimeout("response lost in transit", request=response.request)
             return response
 
         http.request = request
@@ -3394,7 +3396,118 @@ class TestStagedSink:
             inner.close()
 
         assert state["dropped"] is True
+        assert state["posts"] == 1
         assert len(lookup_calls) == 1
+        assert _record_count(client, cfg) == 1
+
+    def test_failed_commit_send_before_publication_holds_when_evidence_expired(self, hog_stack, client):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        conversion = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-1",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                )
+            ]
+        )
+        assert conversion.table is not None
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        lookup_calls = []
+
+        def lookup(keys):
+            lookup_calls.append(tuple(keys))
+            if len(lookup_calls) > 1:
+                return ()
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        offsets = (("events_json", 0, 0, 0),)
+        http = inner._client._http
+        real = http.request
+        state = {"failed": False, "server_posts": 0}
+
+        def request(method, url, **kwargs):
+            if not state["failed"] and method == "POST" and "/commit" in str(url):
+                state["failed"] = True
+                raise httpx.ConnectError("connect failed before server saw request")
+            response = real(method, url, **kwargs)
+            if method == "POST" and "/commit" in str(url):
+                state["server_posts"] += 1
+            return response
+
+        http.request = request
+        try:
+            with pytest.raises(httpx.ConnectError):
+                sink.write(conversion.table, kafka_offsets=offsets, trigger="size")
+            with pytest.raises(staged.StagingEvidenceHeld):
+                sink.write(conversion.table, kafka_offsets=offsets, trigger="size")
+        finally:
+            inner.close()
+
+        assert state["failed"] is True
+        assert state["server_posts"] == 0
+        assert len(lookup_calls) == 2
+        assert _record_count(client, cfg) == 0
+
+    def test_failed_commit_send_before_publication_publishes_after_active_evidence(self, hog_stack, client):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        conversion = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-1",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                )
+            ]
+        )
+        assert conversion.table is not None
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+
+        def lookup(keys):
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        offsets = (("events_json", 0, 0, 0),)
+        http = inner._client._http
+        real = http.request
+        state = {"failed": False, "server_posts": 0}
+
+        def request(method, url, **kwargs):
+            if not state["failed"] and method == "POST" and "/commit" in str(url):
+                state["failed"] = True
+                raise httpx.ConnectError("connect failed before server saw request")
+            response = real(method, url, **kwargs)
+            if method == "POST" and "/commit" in str(url):
+                state["server_posts"] += 1
+            return response
+
+        http.request = request
+        try:
+            with pytest.raises(httpx.ConnectError):
+                sink.write(conversion.table, kafka_offsets=offsets, trigger="size")
+            assert sink.write(conversion.table, kafka_offsets=offsets, trigger="size") == 1
+        finally:
+            inner.close()
+
+        assert state["failed"] is True
+        assert state["server_posts"] == 1
         assert _record_count(client, cfg) == 1
 
     def test_recreated_destination_table_fails_closed_before_publication(self, hog_stack, client):

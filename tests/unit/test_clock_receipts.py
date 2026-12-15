@@ -109,8 +109,11 @@ def test_lookup_returns_active_receipts_with_explicit_null_and_ignores_expired()
 
 
 def test_lookup_deduplicates_keys_and_chunks_across_teams():
+    from millpond import clock_receipts
+
+    chunk_size = clock_receipts._CHUNK_SIZE
     connection = _FakeConnection()
-    keys = [ReceiptKey("7", "gen-a", f"s{i}", "c") for i in range(251)]
+    keys = [ReceiptKey("7", "gen-a", f"s{i:06d}", "c") for i in range(chunk_size + 1)]
     keys.append(keys[0])
     keys.append(ReceiptKey("8", "gen-a", "s0", "c"))
 
@@ -119,11 +122,58 @@ def test_lookup_deduplicates_keys_and_chunks_across_teams():
     assert receipts == ()
     assert connection.read_only is True
     assert len(connection.calls) == 2
-    assert connection.calls[0][1][0::4] == [7] * 250
+    assert connection.calls[0][1][0::4] == [7] * chunk_size
     assert connection.calls[1][1][0::4] == [7, 8]
-    assert len(connection.calls[0][1]) == 250 * 4
+    assert len(connection.calls[0][1]) == chunk_size * 4
     assert len(connection.calls[1][1]) == 2 * 4
     assert "r.team_id = k.team_id" in connection.calls[0][0]
+
+
+def test_lookup_finishes_100k_keys_with_15ms_round_trip_latency(monkeypatch):
+    import math
+
+    from millpond import clock_receipts
+
+    current = [0.0]
+
+    class _LatencyConnection:
+        def __init__(self):
+            self.read_only = None
+            self.calls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def execute(self, sql, params=None):
+            self.calls.append((sql, list(params or [])))
+            current[0] += 0.015
+            if sql.startswith("SET LOCAL"):
+                return _Result([])
+            if params and params[0:3] == [7, "gen-a", "s000000"]:
+                return _Result([_row(7, "gen-a", "s000000", "c", CLOCK)])
+            return _Result([])
+
+    connection = _LatencyConnection()
+    monkeypatch.setattr(
+        PostgresClockReceipts,
+        "_set_statement_timeout",
+        staticmethod(lambda conn, _remaining: conn.execute("SET LOCAL statement_timeout = 1", [])),
+    )
+    keys = [ReceiptKey("7", "gen-a", f"s{i:06d}", "c") for i in range(100_000)]
+    receipts = PostgresClockReceipts(
+        "postgresql://readonly/db",
+        connect=lambda _dsn: connection,
+        now=lambda: NOW,
+        monotonic=lambda: current[0],
+    ).lookup(keys)
+
+    assert [receipt.source_id for receipt in receipts] == ["s000000"]
+    expected_chunks = math.ceil(len(keys) / clock_receipts._CHUNK_SIZE)
+    assert len(connection.calls) == expected_chunks * 2
+    assert current[0] < 10.0
 
 
 def test_lookup_rechecks_expiry_after_a_late_chunk_advances_the_clock():

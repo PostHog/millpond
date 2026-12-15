@@ -704,6 +704,41 @@ class TestStagedMainWiring:
         assert buffer.held is True
         assert buffer.deliveries == [("t", 0, 10)]
 
+    def test_typed_coercion_cannot_change_uuid_through_bigint_pin(self):
+        buffer = _StagedConversionBuffer()
+        buffer.add(
+            b'{"team_id":7,"source_id":"s1","copy_id":"c1","uuid":"0007"}',
+            "t",
+            0,
+            10,
+        )
+        cfg = MagicMock(typed_columns=(("uuid", "bigint"),), column_defaults=None)
+        offsets = {}
+
+        with pytest.raises(staged.StagingConversionHeld, match="typed coercion would change supplied uuid"):
+            _convert_staged_buffer(buffer, MagicMock(spec=["write"]), cfg, offsets)
+
+        assert offsets == {}
+        assert buffer.held is True
+        assert buffer.deliveries == [("t", 0, 10)]
+
+    def test_typed_uuid_coercion_preserves_canonical_identity(self):
+        buffer = _StagedConversionBuffer()
+        buffer.add(
+            b'{"team_id":7,"source_id":"s1","copy_id":"c1","uuid":"018f3c7e-6b2a-7c3d-9e4f-5a6b7c8d9e0f"}',
+            "t",
+            0,
+            10,
+        )
+        cfg = MagicMock(typed_columns=(("uuid", "uuid"),), column_defaults=None)
+        offsets = {}
+
+        table = _convert_staged_buffer(buffer, MagicMock(spec=["write"]), cfg, offsets)
+
+        assert table is not None
+        assert table.schema.field("uuid").type == pa.uuid()
+        assert offsets == {("t", 0): (10, 10)}
+
     @patch("millpond.main.metrics")
     def test_mixed_integer_and_boolean_batch_holds_without_raising(self, mock_metrics):
         messages = [
@@ -829,69 +864,6 @@ class TestStagedMainWiring:
         assert inner.writes == []
         assert "Flush held (reason=staging_conversion)" in caplog.text
         assert "Final flush held" in caplog.text
-
-    def test_staged_pending_deliveries_carry_exact_copy_ids(self):
-        from millpond.main import _staged_pending_deliveries
-
-        conversion = staged.convert(
-            [
-                b'{"team_id":7,"source_id":"s1","copy_id":"c1","event":"e"}',
-                b'{"team_id":7,"source_id":"s2","copy_id":"c2","event":"f"}',
-            ]
-        )
-        assert conversion.table is not None
-
-        assert _staged_pending_deliveries(
-            conversion.table,
-            [("events_json", 0, 10), ("events_json", 0, 11)],
-        ) == (
-            ("events_json", 0, 10, ("c1",)),
-            ("events_json", 0, 11, ("c2",)),
-        )
-
-    def test_main_passes_staged_copy_ids_to_flush(self, monkeypatch):
-        from datetime import UTC, datetime
-
-        poll = [
-            _StagedMessage(
-                "events_json",
-                0,
-                10,
-                b'{"uuid":"a","event":"e","team_id":7,"source_id":"s1","copy_id":"c1"}',
-            )
-        ]
-        captured = []
-        original_flush = main_module._flush
-
-        def capturing_flush(*args, **kwargs):
-            captured.append({**kwargs, "pending_deliveries": list(kwargs.get("pending_deliveries") or ())})
-            return original_flush(*args, **kwargs)
-
-        def lookup(keys):
-            return [
-                staged.Receipt(
-                    int(key.team_id),
-                    key.target_generation,
-                    key.source_id,
-                    key.copy_id,
-                    datetime(2026, 3, 1, tzinfo=UTC),
-                    1,
-                )
-                for key in keys
-            ]
-
-        monkeypatch.setattr(main_module, "_flush", capturing_flush)
-        kafka, inner = _run_staged_main(
-            monkeypatch,
-            [poll, []],
-            shutdown_on_call=2,
-            flush_size=1,
-            receipt_lookup=lookup,
-        )
-
-        assert captured[0]["pending_deliveries"] == [("events_json", 0, 10, ("c1",))]
-        assert kafka.commits
-        assert len(inner.writes) == 1
 
     def test_main_clean_poll_then_fully_rejected_poll_skips_final_flush(self, monkeypatch, caplog):
         poll1 = [

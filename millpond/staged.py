@@ -72,7 +72,7 @@ MAX_RECEIPT_ID_BYTES = 512
 
 
 def valid_receipt_id(value: object) -> bool:
-    if not isinstance(value, str) or value == "":
+    if not isinstance(value, str) or value == "" or "\x00" in value:
         return False
     try:
         encoded = value.encode("utf-8")
@@ -83,7 +83,9 @@ def valid_receipt_id(value: object) -> bool:
 
 def _validate_target_generation(value: object) -> str:
     if not valid_receipt_id(value):
-        raise ValueError(f"target_generation must be a non-empty string of at most {MAX_RECEIPT_ID_BYTES} UTF-8 bytes")
+        raise ValueError(
+            f"target_generation must be a non-empty string of at most {MAX_RECEIPT_ID_BYTES} UTF-8 bytes without NUL"
+        )
     return value
 
 
@@ -239,8 +241,9 @@ def _canonical_raw_source_payload(raw: bytes) -> str:
     instead of collapsing to one ambiguous value. Numbers are canonicalized
     from their exact decimal token rather than the parsed binary64 value, so
     distinct large values that round to the same float remain distinguishable.
-    Arrays are scanned twice without materializing elements, keeping
-    wide-array memory bounded.
+    Each subtree is scanned once: object members hash into fixed-size child
+    digests, and arrays stream elements into the parent digest without
+    materializing them.
     """
     digest = hashlib.sha256()
 
@@ -249,7 +252,7 @@ def _canonical_raw_source_payload(raw: bytes) -> str:
             index += 1
         return index
 
-    def scan_value(index: int) -> int:
+    def scan_into(index: int, target) -> int:
         index = skip_ws(index)
         if index >= len(raw):
             raise ValueError("missing JSON value")
@@ -260,69 +263,18 @@ def _canonical_raw_source_payload(raw: bytes) -> str:
             if not isinstance(value, str):
                 raise TypeError("JSON string did not decode")
             encoded = value.encode("utf-8")
-            digest.update(b"s" + len(encoded).to_bytes(8, "big") + encoded)
+            target.update(b"s" + len(encoded).to_bytes(8, "big") + encoded)
             return end
         if byte == 0x7B:
-            index = skip_ws(index + 1)
-            entries: dict[str, int] = {}
-            if index < len(raw) and raw[index] == 0x7D:
-                digest.update(b"d" + (0).to_bytes(8, "big"))
-                return index + 1
-            while True:
-                index = skip_ws(index)
-                if index >= len(raw) or raw[index] != 0x22:
-                    raise ValueError("expected JSON object key")
-                key_end = arrow_converter._skip_json_string(raw, index)
-                key = orjson.loads(raw[index:key_end])
-                if not isinstance(key, str):
-                    raise TypeError("JSON object key is not a string")
-                index = skip_ws(key_end)
-                if index >= len(raw) or raw[index] != 0x3A:
-                    raise ValueError("expected JSON colon")
-                value_start = skip_ws(index + 1)
-                value_end = arrow_converter._skip_json_value(raw, value_start)
-                if key in entries:
-                    raise arrow_converter.DuplicateJSONKeyError("duplicate nested JSON key")
-                entries[key] = value_start
-                index = skip_ws(value_end)
-                if index >= len(raw):
-                    raise ValueError("unterminated JSON object")
-                if raw[index] == 0x2C:
-                    index += 1
-                    continue
-                if raw[index] == 0x7D:
-                    break
-                raise ValueError("expected JSON object separator")
-            keys = sorted(entries)
-            digest.update(b"d" + len(keys).to_bytes(8, "big"))
-            for key in keys:
-                encoded = key.encode("utf-8")
-                digest.update(b"k" + len(encoded).to_bytes(8, "big") + encoded)
-                scan_value(entries[key])
-            return index + 1
+            return scan_object(index, target)
         if byte == 0x5B:
+            target.update(b"l")
             index = skip_ws(index + 1)
             if index < len(raw) and raw[index] == 0x5D:
-                digest.update(b"l" + (0).to_bytes(8, "big"))
+                target.update(b"e")
                 return index + 1
-            count = 0
-            probe = index
             while True:
-                probe = arrow_converter._skip_json_value(raw, probe)
-                count += 1
-                probe = skip_ws(probe)
-                if probe >= len(raw):
-                    raise ValueError("unterminated JSON array")
-                if raw[probe] == 0x2C:
-                    probe = skip_ws(probe + 1)
-                    continue
-                if raw[probe] == 0x5D:
-                    break
-                raise ValueError("expected JSON array separator")
-            digest.update(b"l" + count.to_bytes(8, "big"))
-            index = skip_ws(index)
-            while True:
-                index = scan_value(index)
+                index = scan_into(index, target)
                 index = skip_ws(index)
                 if index >= len(raw):
                     raise ValueError("unterminated JSON array")
@@ -330,16 +282,17 @@ def _canonical_raw_source_payload(raw: bytes) -> str:
                     index = skip_ws(index + 1)
                     continue
                 if raw[index] == 0x5D:
+                    target.update(b"e")
                     return index + 1
                 raise ValueError("expected JSON array separator")
         if raw.startswith(b"true", index):
-            digest.update(b"b1")
+            target.update(b"b1")
             return index + 4
         if raw.startswith(b"false", index):
-            digest.update(b"b0")
+            target.update(b"b0")
             return index + 5
         if raw.startswith(b"null", index):
-            digest.update(b"n")
+            target.update(b"n")
             return index + 4
         end = index
         while end < len(raw) and raw[end] not in b" \t\r\n,]}":
@@ -349,10 +302,50 @@ def _canonical_raw_source_payload(raw: bytes) -> str:
             raise ValueError("missing JSON value")
         tag = b"f" if any(marker in token for marker in (b".", b"e", b"E")) else b"i"
         canonical = _canonical_json_number(token)
-        digest.update(tag + len(canonical).to_bytes(8, "big") + canonical)
+        target.update(tag + len(canonical).to_bytes(8, "big") + canonical)
         return end
 
-    scan_value(0)
+    def scan_object(index: int, target) -> int:
+        index = skip_ws(index + 1)
+        entries: dict[str, bytes] = {}
+        if index < len(raw) and raw[index] == 0x7D:
+            target.update(b"d" + (0).to_bytes(8, "big"))
+            return index + 1
+        while True:
+            index = skip_ws(index)
+            if index >= len(raw) or raw[index] != 0x22:
+                raise ValueError("expected JSON object key")
+            key_end = arrow_converter._skip_json_string(raw, index)
+            key = orjson.loads(raw[index:key_end])
+            if not isinstance(key, str):
+                raise TypeError("JSON object key is not a string")
+            index = skip_ws(key_end)
+            if index >= len(raw) or raw[index] != 0x3A:
+                raise ValueError("expected JSON colon")
+            if key in entries:
+                raise arrow_converter.DuplicateJSONKeyError("duplicate nested JSON key")
+            value_start = skip_ws(index + 1)
+            child = hashlib.sha256()
+            value_end = scan_into(value_start, child)
+            entries[key] = child.digest()
+            index = skip_ws(value_end)
+            if index >= len(raw):
+                raise ValueError("unterminated JSON object")
+            if raw[index] == 0x2C:
+                index += 1
+                continue
+            if raw[index] == 0x7D:
+                break
+            raise ValueError("expected JSON object separator")
+        keys = sorted(entries)
+        target.update(b"d" + len(keys).to_bytes(8, "big"))
+        for key in keys:
+            encoded = key.encode("utf-8")
+            target.update(b"k" + len(encoded).to_bytes(8, "big") + encoded)
+            target.update(entries[key])
+        return index + 1
+
+    scan_into(0, digest)
     return digest.hexdigest()
 
 
@@ -440,11 +433,7 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
     accepted_indices: list[int] = []
     rejections: list[str | None] = []
     for raw in messages:
-        try:
-            decoded = arrow_converter.decode_message_with_raw(raw, reject_duplicate_keys=True)
-        except arrow_converter.DuplicateJSONKeyError:
-            rejections.append(REASON_DUPLICATE_JSON_KEY)
-            continue
+        decoded = arrow_converter.decode_message_with_raw(raw)
         if decoded is None:
             rejections.append(REASON_JSON_PARSE)
             continue
@@ -964,12 +953,22 @@ class StagedSink:
                 required[EVENT_UUID_COLUMN] = batch.schema.field(EVENT_UUID_COLUMN).type
             self._sink.require_columns(required)
         kafka_offsets = write_kwargs.get("kafka_offsets")
+        expected_uuid = write_kwargs.get("expected_table_uuid")
+        commit_key = write_kwargs.get("commit_key")
         reconcile = getattr(self._sink, "reconcile_prepared", None)
         if reconcile is not None and kafka_offsets:
-            replayed = reconcile(kafka_offsets)
+            reconcile_kwargs = {}
+            if expected_uuid is not None:
+                reconcile_kwargs["expected_table_uuid"] = expected_uuid
+            if commit_key is not None:
+                reconcile_kwargs["commit_key"] = commit_key
+            self._inner_write_attempted = True
+            replayed = reconcile(kafka_offsets, **reconcile_kwargs) if reconcile_kwargs else reconcile(kafka_offsets)
             if replayed is not None:
+                self._inner_write_attempted = False
                 self._last_write_replayed = True
                 return replayed
+            self._inner_write_attempted = False
         generation = self._bind_generation(_published_schema(batch.schema))
         row_keys = _row_keys(batch, generation)
         keys = _unique_receipt_keys(row_keys)

@@ -8023,9 +8023,9 @@ class TestRequiredColumns:
 
 
 class TestStagedPreparedReconciliation:
-    @patch("millpond.hoglake.metrics")
-    def test_lost_response_then_expired_receipt_replays_prepared_commit(self, mock_metrics):
-        columns = [
+    @staticmethod
+    def _columns():
+        return [
             _col("uuid", "string", 1, 1),
             _col("event", "string", 2, 2),
             _col("team_id", "long", 3, 3),
@@ -8034,13 +8034,17 @@ class TestStagedPreparedReconciliation:
             _col("inserted_at", "timestamptz", 6, 6),
             _col("_source_inserted_at_version", "int16", 7, 7),
         ]
-        inner, client, catalog, ns, table = _sink(columns=columns)
-        catalog.commit_prepared.side_effect = [
-            httpx.ReadTimeout("response lost"),
-            MagicMock(snapshot_id=7, schema_version=1),
-        ]
+
+    def _conversion(self):
         conversion = staged.convert([b'{"uuid":"a","event":"e","team_id":7,"source_id":"s1","copy_id":"c1"}'])
         assert conversion.table is not None
+        return conversion
+
+    @patch("millpond.hoglake.metrics")
+    def test_lost_response_then_receipt_confirmation_skips_resend(self, mock_metrics):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("response lost")]
+        conversion = self._conversion()
         clock = datetime(2026, 3, 1, tzinfo=UTC)
         lookup_calls = []
 
@@ -8056,12 +8060,96 @@ class TestStagedPreparedReconciliation:
         with pytest.raises(httpx.ReadTimeout):
             sink.write(conversion.table, kafka_offsets=offsets)
         assert inner._prepared is not None
+        key = inner._prepared["idempotency_key"]
+        client._request.return_value = {"operation_id": key}
 
         assert sink.write(conversion.table, kafka_offsets=offsets) == 1
 
         assert len(lookup_calls) == 1
         assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+        assert inner._prepared is None
+
+    def test_unknown_receipt_confirmation_holds_without_resend(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("response lost")]
+        conversion = self._conversion()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        lookup_calls = []
+
+        def lookup(keys):
+            lookup_calls.append(tuple(keys))
+            if len(lookup_calls) > 1:
+                return ()
+            return [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        offsets = (("events_json", 0, 0, 0),)
+
+        with pytest.raises(httpx.ReadTimeout):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        client._request.side_effect = httpx.ReadTimeout("receipt confirmation timed out")
+
+        with pytest.raises(staged.StagingEvidenceHeld, match="missing_receipt=1"):
+            sink.write(conversion.table, kafka_offsets=offsets)
+
+        assert catalog.commit_prepared.call_count == 1
+        assert table.prepare_append_tables.call_count == 1
+        assert inner._prepared is not None
+
+    def test_failed_send_before_publication_holds_without_resend_when_evidence_expired(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        catalog.commit_prepared.side_effect = [httpx.ConnectError("connect failed")]
+        conversion = self._conversion()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        lookup_calls = []
+
+        def lookup(keys):
+            lookup_calls.append(tuple(keys))
+            if len(lookup_calls) > 1:
+                return ()
+            return [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        offsets = (("events_json", 0, 0, 0),)
+
+        with pytest.raises(httpx.ConnectError):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        client._request.side_effect = NotFoundError("no receipt", status_code=404)
+
+        with pytest.raises(staged.StagingEvidenceHeld, match="missing_receipt=1"):
+            sink.write(conversion.table, kafka_offsets=offsets)
+
+        assert catalog.commit_prepared.call_count == 1
+        assert table.prepare_append_tables.call_count == 1
+        assert inner._prepared is not None
+
+    def test_failed_send_before_publication_resends_only_with_active_evidence(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        catalog.commit_prepared.side_effect = [
+            httpx.ConnectError("connect failed"),
+            MagicMock(snapshot_id=7, schema_version=1),
+        ]
+        conversion = self._conversion()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        lookup_calls = []
+
+        def lookup(keys):
+            lookup_calls.append(tuple(keys))
+            return [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        offsets = (("events_json", 0, 0, 0),)
+
+        with pytest.raises(httpx.ConnectError):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        client._request.side_effect = NotFoundError("no receipt", status_code=404)
+
+        assert sink.write(conversion.table, kafka_offsets=offsets) == 1
+
+        assert len(lookup_calls) == 2
         assert catalog.commit_prepared.call_count == 2
+        assert table.prepare_append_tables.call_count == 1
         assert inner._prepared is None
 
 
