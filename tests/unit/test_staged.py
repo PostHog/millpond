@@ -1380,6 +1380,54 @@ class TestStagedSink:
         assert conflicting.table is not None
         assert staged.identical_duplicate_drops(conflicting.table, target_generation="events-v1") == {}
 
+    def test_duplicate_classification_reads_payloads_only_for_duplicate_rows(self):
+        class _Schema:
+            def get_field_index(self, name):
+                assert name == staged.SOURCE_PAYLOAD_COLUMN
+                return 0
+
+        class _Taken:
+            def __init__(self, values):
+                self._values = values
+
+            def to_pylist(self):
+                return list(self._values)
+
+        class _Column:
+            def __init__(self, values):
+                self._values = values
+                self.taken = []
+
+            def to_pylist(self):
+                raise AssertionError("whole payload column materialized")
+
+            def take(self, indices):
+                indices = list(indices)
+                self.taken.append(indices)
+                return _Taken([self._values[index] for index in indices])
+
+        class _Table:
+            schema = _Schema()
+
+            def __init__(self):
+                self.payload = _Column({1: "a", 2: "a", 3: "b", 4: "c"})
+
+            def column(self, index):
+                assert index == 0
+                return self.payload
+
+            def take(self, indices):
+                raise AssertionError("fallback full-row take should not run for string payloads")
+
+        table = _Table()
+        drops, conflicts = staged._classify_duplicate_groups(
+            table,
+            {("same",): [1, 2], ("different",): [3, 4]},
+        )
+        assert table.payload.taken == [[1, 2], [3, 4]]
+        assert drops == {2: 1}
+        assert conflicts == [[3, 4]]
+
     def test_staged_sink_holds_copies_that_only_collide_after_conversion(self):
         inner = _FakeSink()
         receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)

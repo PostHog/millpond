@@ -1118,13 +1118,16 @@ def _classify_duplicate_groups(
     """
     duplicate_groups = [indices for indices in groups.values() if len(indices) > 1]
     payload_index = table.schema.get_field_index(SOURCE_PAYLOAD_COLUMN)
-    payloads = table.column(payload_index).to_pylist() if duplicate_groups and payload_index >= 0 else None
+    payload_column = table.column(payload_index) if duplicate_groups and payload_index >= 0 else None
     drops: dict[int, int] = {}
     conflicts: list[list[int]] = []
     for indices in duplicate_groups:
-        if payloads is not None and all(isinstance(payloads[i], str) and payloads[i] for i in indices):
-            identical = len({payloads[i] for i in indices}) == 1
-        else:
+        identical = None
+        if payload_column is not None:
+            payloads = payload_column.take(indices).to_pylist()
+            if all(isinstance(payload, str) and payload for payload in payloads):
+                identical = len(set(payloads)) == 1
+        if identical is None:
             rows = table.take(indices)
             first = rows.slice(0, 1)
             identical = all(rows.slice(i, 1).equals(first) for i in range(1, len(indices)))
