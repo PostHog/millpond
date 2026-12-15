@@ -52,7 +52,7 @@ MAX_STAGED_PROJECTED_FIELDS = 10_000
 MAX_STAGED_PROJECTED_CELLS = 2_000_000
 MAX_STAGED_DECODED_BYTES = 64 * 1024 * 1024
 MAX_STAGED_JSON_ALLOCATIONS = 1_000_000
-MAX_STAGED_CONVERSION_MEMORY_BYTES = 256 * 1024 * 1024
+MAX_STAGED_CONVERSION_MEMORY_BYTES = 224 * 1024 * 1024
 INSERTED_AT_COLUMN = "inserted_at"
 SOURCE_INSERTED_AT_VERSION_COLUMN = "_source_inserted_at_version"
 SINK_INSERTED_AT_COLUMN = "_inserted_at"
@@ -751,6 +751,14 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
         if not scan_failed and json_allocations + allocations > MAX_STAGED_JSON_ALLOCATIONS:
             rejections.append(REASON_UNSUPPORTED_PAYLOAD)
             continue
+        if not scan_failed and not raw_json.isascii():
+            # A non-ASCII string costs up to four bytes per code point in
+            # CPython, and flattening nested values creates a second copy
+            # while the parsed objects live. Reject the obviously over-budget
+            # case before materializing those two representations.
+            if conversion_memory_bytes + 9 * len(raw_json) > MAX_STAGED_CONVERSION_MEMORY_BYTES:
+                rejections.append(REASON_UNSUPPORTED_PAYLOAD)
+                continue
         parsed = arrow_converter.parse_message_raw(raw_json)
         if parsed is None:
             rejections.append(REASON_JSON_PARSE)
@@ -765,6 +773,7 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
         memory_bytes = _conversion_memory_bytes(parsed, len(raw_json))
         if conversion_memory_bytes + memory_bytes > MAX_STAGED_CONVERSION_MEMORY_BYTES:
             rejections.append(REASON_UNSUPPORTED_PAYLOAD)
+            parsed = None
             continue
         decoded_bytes += len(raw_json)
         json_allocations += allocations
@@ -775,6 +784,8 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
         raw_uuid_tokens.append(raw_uuid_token)
         rejections.append(None)
 
+    raw_json = b""
+    parsed = None
     table, payloads = _convert_accepted_records(
         records, payloads, accepted_indices, json_text_columns, rejections, raw_uuid_tokens
     )
