@@ -84,6 +84,7 @@ import uuid
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import cmp_to_key
 from urllib.parse import quote
 
 import httpx
@@ -456,6 +457,62 @@ _IDEMPOTENCY_NAMESPACE = uuid.UUID("6f1b6d2e-4c5a-5f3e-9b7a-2d8c1e0a4f77")
 STAGED_COMMIT_KEY_VERSION = "staged-v2"
 
 
+def _iter_json_ascii_string_chunks(value: str):
+    """Yield the JSON ASCII string encoding in bounded chunks."""
+    yield '"'
+    for start in range(0, len(value), 4096):
+        encoded = json.encoder.encode_basestring_ascii(value[start : start + 4096])
+        yield encoded[1:-1]
+    yield '"'
+
+
+def _iter_json_identity_chunks(identity: Iterable[object]):
+    yield "["
+    first = True
+    for part in identity:
+        if not first:
+            yield ","
+        first = False
+        if isinstance(part, str):
+            yield from _iter_json_ascii_string_chunks(part)
+        else:
+            yield str(part)
+    yield "]"
+
+
+def _compare_identity_streams(left: Iterable[str], right: Iterable[str]) -> int:
+    left_iter = iter(left)
+    right_iter = iter(right)
+    left_chunk = next(left_iter, None)
+    right_chunk = next(right_iter, None)
+    while left_chunk is not None and right_chunk is not None:
+        if left_chunk == right_chunk:
+            left_chunk = next(left_iter, None)
+            right_chunk = next(right_iter, None)
+            continue
+        common = min(len(left_chunk), len(right_chunk))
+        for index in range(common):
+            if left_chunk[index] != right_chunk[index]:
+                return -1 if left_chunk[index] < right_chunk[index] else 1
+        if len(left_chunk) < len(right_chunk):
+            right_chunk = right_chunk[common:]
+            left_chunk = next(left_iter, None)
+        elif len(right_chunk) < len(left_chunk):
+            left_chunk = left_chunk[common:]
+            right_chunk = next(right_iter, None)
+        else:
+            left_chunk = next(left_iter, None)
+            right_chunk = next(right_iter, None)
+    if left_chunk is None and right_chunk is None:
+        return 0
+    return -1 if left_chunk is None else 1
+
+
+def _update_json_string(hasher, value: str) -> None:
+    for chunk in _iter_json_ascii_string_chunks(value):
+        hasher.update(chunk.encode("ascii"))
+
+
 def derive_staged_commit_key(
     *,
     catalog: str,
@@ -470,6 +527,9 @@ def derive_staged_commit_key(
 
     ``stream_identity`` binds the key to the Kafka cluster/topic incarnation so a
     receipt from another stream cannot be credited to this destination plan.
+    The hashed JSON name is byte-identical to the original json.dumps payload
+    encoding, so persisted staged plans keep the same key while identities are
+    sorted and serialized in bounded memory.
     """
     if not isinstance(table_uuid, str) or not table_uuid or not kafka_offsets:
         return None
@@ -491,20 +551,44 @@ def derive_staged_commit_key(
             [part if isinstance(part, (str, int)) and not isinstance(part, bool) else str(part) for part in item]
         )
     normalized_identities.sort(
-        key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        key=cmp_to_key(
+            lambda left, right: _compare_identity_streams(
+                _iter_json_identity_chunks(left),
+                _iter_json_identity_chunks(right),
+            )
+        )
     )
-    payload = {
-        "version": STAGED_COMMIT_KEY_VERSION,
-        "catalog": catalog,
-        "namespace": namespace,
-        "table": table,
-        "table_uuid": table_uuid,
-        "stream_identity": stream_identity,
-        "kafka_offsets": [list(item) for item in offsets],
-        "identities": normalized_identities,
-    }
-    name = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return str(uuid.uuid5(_IDEMPOTENCY_NAMESPACE, name))
+    hasher = hashlib.sha1(_IDEMPOTENCY_NAMESPACE.bytes)
+    hasher.update(b'{"catalog":')
+    _update_json_string(hasher, catalog)
+    hasher.update(b',"identities":[')
+    for index, identity in enumerate(normalized_identities):
+        if index:
+            hasher.update(b",")
+        for chunk in _iter_json_identity_chunks(identity):
+            hasher.update(chunk.encode("ascii"))
+    hasher.update(b'],"kafka_offsets":[')
+    for index, (topic, partition, first, last) in enumerate(offsets):
+        if index:
+            hasher.update(b",")
+        hasher.update(b"[")
+        _update_json_string(hasher, topic)
+        hasher.update(f",{partition},{first},{last}]".encode("ascii"))
+    hasher.update(b'],"namespace":')
+    _update_json_string(hasher, namespace)
+    hasher.update(b',"stream_identity":')
+    if stream_identity is None:
+        hasher.update(b"null")
+    else:
+        _update_json_string(hasher, stream_identity)
+    hasher.update(b',"table":')
+    _update_json_string(hasher, table)
+    hasher.update(b',"table_uuid":')
+    _update_json_string(hasher, table_uuid)
+    hasher.update(b',"version":')
+    _update_json_string(hasher, STAGED_COMMIT_KEY_VERSION)
+    hasher.update(b"}")
+    return str(uuid.UUID(bytes=hasher.digest()[:16], version=5))
 
 
 def staged_commit_key_matches(
@@ -2148,6 +2232,7 @@ class HoglakeSink:
         # from its receipt or applied it now, and either way the rows
         # published exactly once.
         self._prepared_sends: int = 0
+        self._last_write_pre_submit = True
         # The Kafka identity of the one flush that has already been
         # rebuilt after a 422 `object_prefix_violation` at commit. The
         # server's `retry: re-prepare` buys exactly one rebuild against a
@@ -2209,6 +2294,10 @@ class HoglakeSink:
     def require_row_exact_writes(self) -> None:
         """Hold instead of publishing if any received row would be skipped."""
         self._require_row_exact = True
+
+    def last_write_was_pre_submit(self) -> bool:
+        """Whether the last write ended before a commit request was submitted."""
+        return self._last_write_pre_submit
 
     def staged_generation(self) -> str | None:
         """Return the resolved destination table UUID, if any."""
@@ -3945,6 +4034,7 @@ class HoglakeSink:
         # trip, observed only when it answered 200. Semantics on the
         # metric in metrics.py.
         commit_started = self._monotonic()
+        self._last_write_pre_submit = False
         try:
             # `table=` whenever the sink still holds the handle the
             # payload was prepared from: pyhoglake then invalidates THAT
