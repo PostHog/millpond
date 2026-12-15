@@ -421,7 +421,7 @@ def _uuid_matches_raw(raw_token: bytes | None, original: object, converted: obje
             return converted == 0 and expected_number.is_signed() == (math.copysign(1.0, converted) < 0)
         return Decimal.from_float(converted) == expected_number
     if expected_number == 0:
-        return not expected_number.is_signed()
+        return converted == 0 and not expected_number.is_signed()
     return Decimal(converted) == expected_number
 
 

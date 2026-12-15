@@ -299,6 +299,28 @@ class TestStagedConversion:
         assert result.table is None
         assert result.rejections == (staged.REASON_UNSUPPORTED_PAYLOAD,)
 
+    def test_raw_numeric_uuid_zero_requires_exact_zero_and_preserves_sign(self):
+        assert staged._uuid_matches_raw(b"0", 0, 0) is True
+        assert staged._uuid_matches_raw(b"0", 0, 42) is False
+        assert staged._uuid_matches_raw(b"0", 0, 42.0) is False
+        assert staged._uuid_matches_raw(b"0", 0, 0.0) is True
+        assert staged._uuid_matches_raw(b"-0.0", 0.0, -0.0) is True
+        assert staged._uuid_matches_raw(b"0.0", 0.0, -0.0) is False
+        assert staged._uuid_matches_raw(b"-0.0", 0.0, 0.0) is False
+        assert staged._uuid_matches_raw(b"-0", 0, 0) is False
+
+    def test_zero_uuid_through_conversion_is_preserved(self):
+        result = staged.convert(
+            [
+                b'{"uuid":0,"team_id":7,"source_id":"s1","copy_id":"c1"}',
+                b'{"uuid":42,"team_id":7,"source_id":"s2","copy_id":"c2"}',
+            ]
+        )
+
+        assert result.rejections == (None, None)
+        assert result.table is not None
+        assert result.table.column("uuid").to_pylist() == [0, 42]
+
     def test_canonical_payload_distinguishes_signed_zero(self):
         positive = staged._canonical_raw_source_payload(
             b'{"team_id":7,"source_id":"s1","copy_id":"c1","properties":0.0}'
