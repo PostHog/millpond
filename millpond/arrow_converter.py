@@ -678,20 +678,19 @@ def _skip_json_string(raw: bytes, index: int) -> int:
     raise ValueError("unterminated JSON string")
 
 
-def decode_message_with_raw(raw: bytes) -> tuple[dict, bytes] | None:
-    """Decode one message and return its parsed object plus decompressed JSON bytes.
-
-    The raw bytes let staged conversion canonicalize exact JSON numeric tokens
-    before orjson's binary64 decoding can round them. Ordinary conversion uses
-    `decode_message`, which returns only the parsed object.
-    """
+def decode_message_raw(raw: bytes) -> bytes | None:
+    """Return the decompressed JSON bytes for one message, or None if unusable."""
     try:
-        raw = _decode_value(raw)
+        return _decode_value(raw)
     except (OSError, OversizedValueError) as e:
         # Counted with the unparseable values (records_skipped_total
         # reason=json_parse): the caller counts every value convert drops.
         log.warning("Skipping undecodable LZ4-framed value (%d bytes): %s", len(raw), e)
         return None
+
+
+def parse_message_raw(raw: bytes) -> dict | None:
+    """Parse decompressed JSON bytes into an object, or None if unusable."""
     try:
         parsed = orjson.loads(raw)
     except orjson.JSONDecodeError:
@@ -699,6 +698,22 @@ def decode_message_with_raw(raw: bytes) -> tuple[dict, bytes] | None:
         return None
     if not isinstance(parsed, dict):
         log.warning("Skipping non-dict JSON value: %s", type(parsed).__name__)
+        return None
+    return parsed
+
+
+def decode_message_with_raw(raw: bytes) -> tuple[dict, bytes] | None:
+    """Decode one message and return its parsed object plus decompressed JSON bytes.
+
+    The raw bytes let staged conversion canonicalize exact JSON numeric tokens
+    before orjson's binary64 decoding can round them. Ordinary conversion uses
+    `decode_message`, which returns only the parsed object.
+    """
+    raw = decode_message_raw(raw)
+    if raw is None:
+        return None
+    parsed = parse_message_raw(raw)
+    if parsed is None:
         return None
     return parsed, raw
 

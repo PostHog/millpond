@@ -426,6 +426,38 @@ class TestStagedConversion:
         assert len(digest) == 64
         assert peak_bytes < 100_000
 
+    def test_wide_nested_object_is_rejected_before_json_materialization_and_bounded(self, monkeypatch):
+        import tracemalloc
+
+        from millpond import arrow_converter
+
+        count = staged.MAX_CANONICAL_OBJECT_MEMBERS + 1_000
+        keys = b",".join(b'"k%d":{}' % index for index in range(count))
+        raw = b'{"uuid":"a","team_id":7,"source_id":"s1","copy_id":"c1","properties":{"nested":{' + keys + b"}}}"
+
+        def fail_parse(_raw):
+            raise AssertionError("wide object must be rejected before JSON materialization")
+
+        monkeypatch.setattr(arrow_converter, "parse_message_raw", fail_parse)
+        tracemalloc.start()
+        try:
+            result = staged.convert([raw])
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert result.table is None
+        assert result.rejections == (staged.REASON_UNSUPPORTED_PAYLOAD,)
+        assert peak_bytes < 64 * 1024 * 1024
+
+    def test_nested_object_member_budget_is_aggregate(self, monkeypatch):
+        monkeypatch.setattr(staged, "MAX_CANONICAL_OBJECT_MEMBERS", 3)
+        monkeypatch.setattr(staged, "MAX_CANONICAL_TOTAL_OBJECT_MEMBERS", 5)
+        raw = b'{"a":{"b":{"c":{}}},"d":{"e":{"f":{}}}}'
+
+        with pytest.raises(ValueError, match="member limit"):
+            staged._canonical_raw_source_payload(raw)
+
     def test_payload_beyond_conversion_limits_is_rejected_per_message(self):
         deep = _nested_message(300, source_id="deep", copy_id="c1")
         valid = _message(uuid="b", source_id="s2", copy_id="c2")

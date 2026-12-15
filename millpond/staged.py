@@ -32,6 +32,10 @@ EVENT_UUID_COLUMN = "uuid"
 SOURCE_PAYLOAD_COLUMN = "_source_payload_digest"
 REJECTIONS_COLUMN = "_staged_rejections"
 REJECTIONS_METADATA_KEY = b"millpond.staged_rejections"
+STAGED_TABLE_METADATA_KEY = b"millpond.staged_table"
+STAGED_TABLE_METADATA_VALUE = b"v1"
+MAX_CANONICAL_OBJECT_MEMBERS = 100_000
+MAX_CANONICAL_TOTAL_OBJECT_MEMBERS = 500_000
 INSERTED_AT_COLUMN = "inserted_at"
 SOURCE_INSERTED_AT_VERSION_COLUMN = "_source_inserted_at_version"
 SINK_INSERTED_AT_COLUMN = "_inserted_at"
@@ -69,6 +73,12 @@ REASON_CONFLICTING_DUPLICATES = "conflicting_duplicates"
 _INT64_MAX = 2**63 - 1
 _TEAM_ID_RE = re.compile(r"^[1-9][0-9]*$")
 _MISSING = object()
+
+
+class _CanonicalPayloadLimitError(ValueError):
+    """A raw payload exceeds the canonical scanner's object-member budget."""
+
+
 MAX_RECEIPT_ID_BYTES = 512
 
 
@@ -236,6 +246,7 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
     """Hash raw JSON bytes once while optionally capturing one top-level value."""
     digest = hashlib.sha256()
     captured: bytes | None = None
+    total_object_members = 0
 
     def skip_ws(index: int) -> int:
         while index < len(raw) and raw[index] in b" \t\r\n":
@@ -296,7 +307,7 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
         return end
 
     def scan_object(index: int, target, *, top_level: bool = False) -> int:
-        nonlocal captured
+        nonlocal captured, total_object_members
         index = skip_ws(index + 1)
         entries: dict[str, bytes] = {}
         if index < len(raw) and raw[index] == 0x7D:
@@ -315,6 +326,12 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
                 raise ValueError("expected JSON colon")
             if key in entries:
                 raise arrow_converter.DuplicateJSONKeyError("duplicate nested JSON key")
+            if (
+                len(entries) >= MAX_CANONICAL_OBJECT_MEMBERS
+                or total_object_members >= MAX_CANONICAL_TOTAL_OBJECT_MEMBERS
+            ):
+                raise _CanonicalPayloadLimitError("JSON object member limit exceeded")
+            total_object_members += 1
             value_start = skip_ws(index + 1)
             child = hashlib.sha256()
             value_end = scan_into(value_start, child)
@@ -507,6 +524,25 @@ def _attach_rejection_marker(table: pa.Table, counts: Mapping[str, int]) -> pa.T
     return table.replace_schema_metadata(metadata)
 
 
+def _mark_staged_table(table: pa.Table) -> pa.Table:
+    metadata = dict(table.schema.metadata or {})
+    metadata[STAGED_TABLE_METADATA_KEY] = STAGED_TABLE_METADATA_VALUE
+    return table.replace_schema_metadata(metadata)
+
+
+def is_staged_table(table: object) -> bool:
+    """Whether ``table`` was produced by staged conversion, not just named alike."""
+    if not isinstance(table, pa.Table):
+        return False
+    metadata = table.schema.metadata or {}
+    return metadata.get(STAGED_TABLE_METADATA_KEY) == STAGED_TABLE_METADATA_VALUE
+
+
+def staged_table_rejection_summary(table: pa.Table) -> str | None:
+    """Rejection summary carried by a staged Arrow table, if any."""
+    return _rejection_summary_from_table(table)
+
+
 def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> StagedConversion:
     """Convert raw Kafka values into staged rows with immutable identities."""
     reserved_columns = set(json_text_columns) & _IDENTITY_COLUMNS
@@ -519,22 +555,33 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
     rejections: list[str | None] = []
     raw_uuid_tokens: list[bytes | None] = []
     for raw in messages:
-        decoded = arrow_converter.decode_message_with_raw(raw)
-        if decoded is None:
+        raw_json = arrow_converter.decode_message_raw(raw)
+        if raw_json is None:
             rejections.append(REASON_JSON_PARSE)
             continue
-        parsed, raw_json = decoded
-        reason = _validate_source_record(parsed)
-        if reason is not None:
-            rejections.append(reason)
-            continue
+        scan_failed = False
         try:
             payload, raw_uuid_token = _scan_raw_source_payload(raw_json, capture_key=EVENT_UUID_COLUMN)
         except arrow_converter.DuplicateJSONKeyError:
             rejections.append(REASON_DUPLICATE_JSON_KEY)
             continue
-        except Exception:
+        except _CanonicalPayloadLimitError:
             rejections.append(REASON_UNSUPPORTED_PAYLOAD)
+            continue
+        except Exception:
+            scan_failed = True
+            payload = ""
+            raw_uuid_token = None
+        parsed = arrow_converter.parse_message_raw(raw_json)
+        if parsed is None:
+            rejections.append(REASON_JSON_PARSE)
+            continue
+        if scan_failed:
+            rejections.append(REASON_UNSUPPORTED_PAYLOAD)
+            continue
+        reason = _validate_source_record(parsed)
+        if reason is not None:
+            rejections.append(reason)
             continue
         accepted_indices.append(len(rejections))
         records.append(parsed)
@@ -553,6 +600,7 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
         counts = Counter(reason for reason in rejections if reason is not None)
         if counts:
             table = _attach_rejection_marker(table, counts)
+        table = _mark_staged_table(table)
     return StagedConversion(table=table, rejections=tuple(rejections))
 
 
@@ -605,6 +653,8 @@ class StagedConversionBuffer:
         counts = Counter(reason for reason in rejections if reason is not None)
         if table is not None and counts:
             table = _attach_rejection_marker(table, counts)
+        if table is not None:
+            table = _mark_staged_table(table)
         return StagedConversion(table=table, rejections=rejections)
 
     def _effective_rejections(self) -> tuple[str | None, ...]:

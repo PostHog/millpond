@@ -989,7 +989,8 @@ def _flush(
     trigger="time",
 ):
     """Write to the sink, commit offsets, update metrics."""
-    if isinstance(consolidated, staged.StagedConversion):
+    staged_outcome = isinstance(consolidated, staged.StagedConversion)
+    if staged_outcome:
         counts = consolidated.rejection_counts()
         if counts:
             summary = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
@@ -1001,10 +1002,18 @@ def _flush(
         if consolidated.table is None:
             metrics.errors_total.labels(type="staging_conversion").inc()
             raise staged.StagingConversionHeld("holding flush of 0 converted row(s): staged buffer has no rows")
+        consolidated = consolidated.table
+    if staged_outcome or staged.is_staged_table(consolidated):
+        summary = staged.staged_table_rejection_summary(consolidated)
+        if summary is not None:
+            metrics.errors_total.labels(type="staging_conversion").inc()
+            raise staged.StagingConversionHeld(
+                f"holding flush of {len(consolidated)} converted row(s): "
+                f"staged conversion rejected messages ({summary})"
+            )
         if not isinstance(sink, staged.StagedSink):
             metrics.errors_total.labels(type="staging_evidence").inc()
             raise staged.StagingEvidenceHeld("staged conversion requires a receipt-aware sink")
-        consolidated = consolidated.table
     consolidated = _apply_sort(consolidated, cfg)
 
     t0 = time.monotonic()

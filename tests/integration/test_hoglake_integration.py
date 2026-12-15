@@ -3186,3 +3186,55 @@ class TestStagedSink:
         assert rows.column("uuid").to_pylist() == ["base"]
         assert "team_id" not in rows.column_names
         assert "inserted_at" not in rows.column_names
+
+    def test_raw_staged_tables_hold_before_plain_sink_without_snapshot_or_commit(self, hog_stack, client):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        valid = orjson.dumps(
+            {
+                "uuid": "event-1",
+                "event": "pageview",
+                "team_id": 7,
+                "source_id": "s1",
+                "copy_id": "c1",
+            }
+        )
+        mixed = staged.convert([valid, b"not json"])
+        clean = staged.convert([valid])
+        assert mixed.table is not None and clean.table is not None
+        try:
+            kafka = MagicMock()
+            with pytest.raises(staged.StagingConversionHeld, match="json_parse=1"):
+                _flush(
+                    inner,
+                    cfg,
+                    kafka,
+                    mixed.table,
+                    mixed.table.nbytes,
+                    2,
+                    {("events_json", 0): (0, 1)},
+                    1.0,
+                )
+            kafka.commit.assert_not_called()
+            assert _snapshots(client, cfg) == []
+            with pytest.raises(NotFoundError):
+                _table(client, cfg).info(totals=False)
+
+            kafka = MagicMock()
+            with pytest.raises(staged.StagingEvidenceHeld, match="receipt-aware"):
+                _flush(
+                    inner,
+                    cfg,
+                    kafka,
+                    clean.table,
+                    clean.table.nbytes,
+                    1,
+                    {("events_json", 0): (0, 0)},
+                    1.0,
+                )
+            kafka.commit.assert_not_called()
+            assert _snapshots(client, cfg) == []
+            with pytest.raises(NotFoundError):
+                _table(client, cfg).info(totals=False)
+        finally:
+            inner.close()
