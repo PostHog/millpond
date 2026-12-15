@@ -1,4 +1,5 @@
 import json
+import uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -29,7 +30,21 @@ class TestStreamIdentity:
                 return 0x0FEDCBA987654321
 
         assert _uuid_text(_Bits()) == "01234567-89ab-cdef-0fed-cba987654321"
+        assert _uuid_text("01234567-89AB-CDEF-0FED-CBA987654321") == "01234567-89ab-cdef-0fed-cba987654321"
+        assert _uuid_text("{01234567-89ab-cdef-0fed-cba987654321}") == "01234567-89ab-cdef-0fed-cba987654321"
         assert _uuid_text("00000000-0000-0000-0000-000000000000") is None
+        assert _uuid_text("{00000000-0000-0000-0000-000000000000}") is None
+        assert _uuid_text(uuid.UUID(int=0)) is None
+        assert _uuid_text(b"\x00" * 16) is None
+
+        class _NilBits:
+            def get_most_significant_bits(self):
+                return 0
+
+            def get_least_significant_bits(self):
+                return 0
+
+        assert _uuid_text(_NilBits()) is None
         assert _uuid_text(None) is None
 
     def test_resolve_stream_identity_uses_cluster_and_topic_incarnation(self):
@@ -483,6 +498,7 @@ class TestCreate:
         assert consumer_config["auto.offset.reset"] == "error"
         assigned = mock_consumer_cls.return_value.assign.call_args[0][0]
         assert all(tp.offset == 0 for tp in assigned)
+        mock_recover.assert_not_called()
 
     @patch("millpond.consumer.Consumer")
     @patch("millpond.consumer.discover_partition_count", return_value=2)

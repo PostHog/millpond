@@ -3314,12 +3314,14 @@ class TestRefusedCommitsDropThePayload:
         with pytest.raises(type(exc)):
             s.write(_rows(2), kafka_offsets=self.OFFSETS)
         assert s._prepared is None
+        assert s.last_write_was_definitive_refusal() is True
         assert _orphans(mock_metrics) == [("commit_refused", 1)]
         # The next attempt (main.py resets caches first) rebuilds rather
         # than re-sending a request the server already judged.
         catalog.commit_prepared.side_effect = None
         s.reset_caches()
         assert s.write(_rows(2), kafka_offsets=self.OFFSETS) == 2
+        assert s.last_write_was_definitive_refusal() is False
         assert table.prepare_append_tables.call_count == 2
         assert ns.table.call_count == 2  # the table WAS re-resolved
 

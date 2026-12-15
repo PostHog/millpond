@@ -1787,6 +1787,7 @@ class HoglakeSink:
         self._cfg = cfg
         self._stream_identity = stream_identity
         self._last_write_pre_submit = True
+        self._last_write_definitively_refused = False
         self._credential_source = _STATIC_KEYS if cfg.hoglake_s3_access_key is not None else _DEFAULT_CHAIN
         # ONE credential object for both clients: a ClientCredentials
         # caches its token, so sharing it means one mint per lifetime,
@@ -2077,6 +2078,7 @@ class HoglakeSink:
         check_reserved_collision(batch.schema, RESERVED_COLUMNS, "Hoglake")
         self._last_write_replayed = False
         self._last_write_pre_submit = True
+        self._last_write_definitively_refused = False
         # The batch AS HANDED IN, before the unwritable columns go and
         # before `_inserted_at` is stamped on, so a poison producer key
         # cannot quietly shrink the size an operator reconciles with.
@@ -2145,7 +2147,10 @@ class HoglakeSink:
         self._discard_prepared("superseded by a new flush", reason="superseded")
 
         batch = self._stamp_inserted_at(batch)
-        table = self._ensure_table(batch.schema)
+        if expected_table_uuid is not None:
+            table = self._ensure_pinned_table(expected_table_uuid)
+        else:
+            table = self._ensure_table(batch.schema)
         if expected_table_uuid is not None and self._table_uuid != expected_table_uuid:
             raise DestinationChangedError(
                 f"destination table generation changed to {self._table_uuid}, but the recovery ledger "
@@ -2327,20 +2332,61 @@ class HoglakeSink:
 
     # -- recovery seam ------------------------------------------------------
 
-    def _resolve_existing_table(self):
+    def _resolve_existing_table(self, *, expected_table_uuid: str | None = None, reconcile: bool = True):
         """Resolve an existing table and adopt its live shape without creating it."""
         if self._table is not None and self._handle_needs_refresh:
             self._refresh_handle()
         if self._table is not None:
+            if expected_table_uuid is not None and self._table_uuid != expected_table_uuid:
+                raise DestinationChangedError(
+                    f"destination table generation changed to {self._table_uuid}, but the recovery ledger "
+                    f"pins {expected_table_uuid}; refusing metadata changes on the replacement table"
+                )
             return self._table
         cfg = self._cfg
         table = _namespace_handle(self._catalog, cfg.hoglake_namespace).table(cfg.hoglake_table)
+        if expected_table_uuid is not None and table.table_uuid != expected_table_uuid:
+            raise DestinationChangedError(
+                f"destination table generation changed to {table.table_uuid}, but the recovery ledger "
+                f"pins {expected_table_uuid}; refusing metadata changes on the replacement table"
+            )
         log.info("Hoglake table %s.%s already exists", cfg.hoglake_namespace, cfg.hoglake_table)
-        self._adopt_columns(table.columns)
-        self._reconcile_specs(table)
+        if expected_table_uuid is not None:
+            info = table.info(totals=False)
+            if info.table_uuid != expected_table_uuid:
+                raise DestinationChangedError(
+                    f"destination table generation changed to {info.table_uuid}, but the recovery ledger "
+                    f"pins {expected_table_uuid}; refusing metadata changes on the replacement table"
+                )
+            self._adopt_info(info)
+            if reconcile:
+                self._reconcile_specs(table, info)
+        else:
+            self._adopt_columns(table.columns)
+            if reconcile:
+                self._reconcile_specs(table)
         self._table = table
         self._table_uuid = table.table_uuid
         return table
+
+    def _ensure_pinned_table(self, expected_table_uuid: str):
+        """Resolve and verify a pinned existing table without creating or altering a replacement."""
+        if self._table is not None and self._handle_needs_refresh:
+            self._refresh_handle()
+        if self._table is not None:
+            if self._table_uuid != expected_table_uuid:
+                raise DestinationChangedError(
+                    f"destination table generation changed to {self._table_uuid}, but the recovery ledger "
+                    f"pins {expected_table_uuid}; refusing to prepare or commit under the predecessor's key"
+                )
+            return self._table
+        try:
+            return self._resolve_existing_table(expected_table_uuid=expected_table_uuid)
+        except NotFoundError as e:
+            raise DestinationChangedError(
+                f"destination table {self._cfg.hoglake_namespace}.{self._cfg.hoglake_table} is missing, "
+                f"but the recovery ledger pins generation {expected_table_uuid}; refusing to recreate it"
+            ) from e
 
     def destination_scope(self) -> DestinationScope | None:
         """Resolve the live table's destination scope without creating anything."""
@@ -2370,29 +2416,22 @@ class HoglakeSink:
         the live shape on a fresh sink so the recovery row-exactness check
         works after a restart against an existing table.
         """
+        expected_uuid = self._table_uuid
         if self._table is not None and self._handle_needs_refresh:
             self._refresh_handle()
         if self._table is None:
             try:
-                table = self._resolve_existing_table()
+                table = self._resolve_existing_table(expected_table_uuid=expected_uuid, reconcile=False)
             except NotFoundError:
                 return None
         else:
             table = self._table
-        info = self._table_info(table)
-        if self._table_uuid is not None and info.table_uuid != self._table_uuid:
-            log.warning(
-                "Hoglake table %s.%s is a new incarnation (%s) since this pod resolved it (%s)",
-                self._cfg.hoglake_namespace,
-                self._cfg.hoglake_table,
-                info.table_uuid,
-                self._table_uuid,
-            )
-            self.reset_caches()
-            try:
-                self._resolve_existing_table()
-            except NotFoundError:
-                return None
+            if expected_uuid is not None and self._table_uuid != expected_uuid:
+                raise DestinationChangedError(
+                    f"destination table generation changed to {self._table_uuid}, but the recovery ledger "
+                    f"pins {expected_uuid}; refusing metadata changes on the replacement table"
+                )
+        self._table_info(table, expected_table_uuid=expected_uuid, reconcile=False)
         return self.destination_scope()
 
     def prepare_scope(self, batch_schema: pa.Schema) -> DestinationScope:
@@ -2427,6 +2466,10 @@ class HoglakeSink:
     def last_write_was_pre_submit(self) -> bool:
         """True when the last write failed before any commit was submitted."""
         return bool(getattr(self, "_last_write_pre_submit", True))
+
+    def last_write_was_definitive_refusal(self) -> bool:
+        """True when the last commit was answered by the server and refused."""
+        return bool(getattr(self, "_last_write_definitively_refused", False))
 
     def row_exactness_problem(self, batch: pa.Table) -> str | None:
         """Return why a write cannot prove every batch row was published.
@@ -2993,12 +3036,7 @@ class HoglakeSink:
         directories as it has values, which is one more reason
         `_count_orphans` names uris and not a prefix.
         """
-        info = self._table_info(table)
-        if expected_table_uuid is not None and info.table_uuid != expected_table_uuid:
-            raise DestinationChangedError(
-                f"destination table generation changed to {info.table_uuid}, but the recovery ledger "
-                f"pins {expected_table_uuid}; refusing to prepare or upload under the predecessor's key"
-            )
+        info = self._table_info(table, expected_table_uuid=expected_table_uuid)
         target = columns_to_arrow_schema(info.columns, variant="json")
         report = VariantReport()
         # Null-fill against THESE columns, not the ones the caller
@@ -3510,13 +3548,16 @@ class HoglakeSink:
             if isinstance(e, ValidationError) and _REUSED_KEY_MARKER in _error_text(e):
                 return self._accept_already_published(payload, files)
             if isinstance(e, _DESTINATION_MOVED):
+                self._last_write_definitively_refused = True
                 raise self._destination_moved(e) from e
             if isinstance(e, ObjectPrefixViolationError):
                 # Before the generic 422 arm: a `ValidationError` by
                 # class, but the server's `retry: re-prepare` on it is
                 # the rebuild recovery, once. See `_object_prefix_refused`.
+                self._last_write_definitively_refused = True
                 raise self._object_prefix_refused(e) from e
             if _is_answered_refusal(e):
+                self._last_write_definitively_refused = True
                 self._discard_prepared(f"the server refused the commit with a {e.status_code}", reason="commit_refused")
             raise
         # Guarded: the commit LANDED. A raise from here would leave the
@@ -4700,7 +4741,7 @@ class HoglakeSink:
             return False
         return self._monotonic() - self._live_info_read_at < self._live_info_ttl_s()
 
-    def _table_info(self, table):
+    def _table_info(self, table, *, expected_table_uuid: str | None = None, reconcile: bool = True):
         """The destination's live shape, from this sink's cached copy,
         re-reading only on a cold cache or past `_live_info_ttl_s`.
 
@@ -4801,7 +4842,12 @@ class HoglakeSink:
         peek saw before the writer did.
         """
         if self._live_info_is_fresh() and not self._write_handle_behind:
-            if _spec_identity(self._live_info) != self._reconciled_specs:
+            if expected_table_uuid is not None and self._live_info.table_uuid != expected_table_uuid:
+                raise DestinationChangedError(
+                    f"destination table generation changed to {self._live_info.table_uuid}, but the recovery "
+                    f"ledger pins {expected_table_uuid}; refusing metadata changes on the replacement table"
+                )
+            if reconcile and _spec_identity(self._live_info) != self._reconciled_specs:
                 # A FRESH SHAPE IS NOT NECESSARILY A RECONCILED ONE, and
                 # the early return above used to assume it was.
                 # `_adopt_info` is reached from schema evolution
@@ -4821,10 +4867,16 @@ class HoglakeSink:
                 self._reconcile_specs(table, self._live_info)
             return self._live_info
         info = self._adopt_info(table.info(totals=False))
+        if expected_table_uuid is not None and info.table_uuid != expected_table_uuid:
+            raise DestinationChangedError(
+                f"destination table generation changed to {info.table_uuid}, but the recovery ledger "
+                f"pins {expected_table_uuid}; refusing metadata changes on the replacement table"
+            )
         # Against the info just read, so this costs no second request —
         # and AFTER the adopt, because the comparison resolves config
         # column names through `self._live_columns`.
-        self._reconcile_specs(table, info)
+        if reconcile:
+            self._reconcile_specs(table, info)
         # `_reconcile_specs` may declare a missing spec, which re-adopts
         # a post-alter info; return the field rather than the local.
         return self._live_info

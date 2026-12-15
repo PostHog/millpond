@@ -989,6 +989,33 @@ def _sink_write_kwargs(
     return kwargs
 
 
+def _commit_kafka_offsets(kafka, tp_offsets: list[TopicPartition]) -> None:
+    if not tp_offsets:
+        return
+    for attempt in range(_COMMIT_MAX_RETRIES):
+        try:
+            kafka.commit(offsets=tp_offsets, asynchronous=False)
+            return
+        except Exception:
+            metrics.errors_total.labels(type="offset_commit").inc()
+            if attempt == _COMMIT_MAX_RETRIES - 1:
+                log.error(
+                    "Offset commit failed after %d attempts — duplicates possible on restart",
+                    _COMMIT_MAX_RETRIES,
+                    exc_info=True,
+                )
+                raise
+            delay = _COMMIT_BASE_DELAY_S * (2**attempt)
+            log.warning(
+                "Offset commit failed (attempt %d/%d), retrying in %.1fs",
+                attempt + 1,
+                _COMMIT_MAX_RETRIES,
+                delay,
+                exc_info=True,
+            )
+            time.sleep(delay)
+
+
 def _flush(
     sink,
     cfg,
@@ -1038,10 +1065,7 @@ def _flush(
         )
         commit_key_fn = getattr(sink, "commit_key", None)
         if commit_key_fn is not None:
-            try:
-                commit_key = commit_key_fn(recovery.scope, ranges, planned_copies=planned_copies)
-            except TypeError:
-                commit_key = commit_key_fn(recovery.scope, ranges)
+            commit_key = commit_key_fn(recovery.scope, ranges, planned_copies=planned_copies)
         if commit_key is None:
             commit_key = recovery_mod.derive_commit_key(recovery.scope, ranges, planned_copies=planned_copies)
         attempt = recovery.begin_flush(
@@ -1067,13 +1091,18 @@ def _flush(
     except Exception as exc:
         if recovery is not None and attempt is not None:
             pre_submit = getattr(sink, "last_write_was_pre_submit", lambda: True)()
-            if pre_submit or isinstance(
-                exc,
-                (
-                    sink_mod.FlushHeld,
-                    recovery_mod.DestinationChangedError,
-                    recovery_mod.UnsupportedRecoveryTransformError,
-                ),
+            definitive = getattr(sink, "last_write_was_definitive_refusal", lambda: False)()
+            if (
+                pre_submit
+                or definitive
+                or isinstance(
+                    exc,
+                    (
+                        sink_mod.FlushHeld,
+                        recovery_mod.DestinationChangedError,
+                        recovery_mod.UnsupportedRecoveryTransformError,
+                    ),
+                )
             ):
                 try:
                     recovery.abort_flush(attempt)
@@ -1114,28 +1143,7 @@ def _flush(
             TopicPartition(topic, partition, last + 1)  # +1: committed offset is next-to-fetch
             for (topic, partition), (_first, last) in offsets.items()
         ]
-    for attempt in range(_COMMIT_MAX_RETRIES):
-        try:
-            kafka.commit(offsets=tp_offsets, asynchronous=False)
-            break
-        except Exception:
-            metrics.errors_total.labels(type="offset_commit").inc()
-            if attempt == _COMMIT_MAX_RETRIES - 1:
-                log.error(
-                    "Offset commit failed after %d attempts — duplicates possible on restart",
-                    _COMMIT_MAX_RETRIES,
-                    exc_info=True,
-                )
-                raise
-            delay = _COMMIT_BASE_DELAY_S * (2**attempt)
-            log.warning(
-                "Offset commit failed (attempt %d/%d), retrying in %.1fs",
-                attempt + 1,
-                _COMMIT_MAX_RETRIES,
-                delay,
-                exc_info=True,
-            )
-            time.sleep(delay)
+    _commit_kafka_offsets(kafka, tp_offsets)
 
     log.info(
         "Flush: %d records, %d bytes, %d columns, write=%.2fs, elapsed=%.1fs",
@@ -1204,7 +1212,7 @@ def _update_lag_metrics(kafka, admin, tp_offsets, auto_offset_reset):
         metrics.consumer_lag.labels(partition=str(partition)).set(max(0, high - position))
 
 
-def _recovery_message_position(recovery, msg, expected_offsets: dict[tuple[str, int], int]) -> None:
+def _recovery_message_position(recovery, msg, expected_offsets: dict[tuple[str, int], int]) -> bool:
     """Validate a delivered record's offset and record source-confirmed gaps."""
     topic = msg.topic()
     partition = msg.partition()
@@ -1224,12 +1232,21 @@ def _recovery_message_position(recovery, msg, expected_offsets: dict[tuple[str, 
             f"Kafka delivered {topic} [{partition}] at {offset} behind validated position {expected}; "
             "refusing to rewind or replay in recovery mode"
         )
+    sparse = False
     if offset > expected:
         # The broker's fetch position was validated and it returned the
         # next visible record at `offset`; the intervening positions have
         # no deliverable record (transaction marker or compaction gap).
-        recovery.record_sparse(topic, partition, range(expected, offset), source_confirmed=True)
+        recovery.record_sparse_range(
+            topic,
+            partition,
+            first_offset=expected,
+            last_offset=offset - 1,
+            source_confirmed=True,
+        )
+        sparse = True
     expected_offsets[key] = offset + 1
+    return sparse
 
 
 def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> dict[tuple[str, int], int]:
@@ -1298,11 +1315,6 @@ def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> dict[tu
             raise RuntimeError(f"recovery seed: invalid broker range [{low}, {high}] for {tp.topic} [{tp.partition}]")
         ledger_offset = ledger_offsets.get(key)
         kafka_offset = committed_by_key.get(key, -1)
-        if kafka_offset >= 0 and (kafka_offset < low or kafka_offset > high):
-            raise RuntimeError(
-                f"recovery seed: Kafka committed offset {kafka_offset} on {tp.topic} [{tp.partition}] "
-                f"is outside the broker range [{low}, {high}]; refusing automatic out-of-range reset"
-            )
         if ledger_offset is None:
             if kafka_offset >= 0:
                 raise RuntimeError(
@@ -1418,6 +1430,7 @@ def main():
     offsets: dict[tuple[str, int], tuple[int, int]] = {}
     pending_deliveries: list[tuple[str, int, int]] = []
     expected_offsets: dict[tuple[str, int], int] = {}
+    sparse_progress: set[tuple[str, int]] = set()
     last_flush = time.monotonic()
     last_lag_sample = 0.0  # force immediate first sample
     last_heartbeat = time.monotonic()
@@ -1522,7 +1535,8 @@ def main():
                         continue
                     metrics.records_consumed_total.labels(partition=str(msg.partition())).inc()
                     if recovery is not None:
-                        _recovery_message_position(recovery, msg, expected_offsets)
+                        if _recovery_message_position(recovery, msg, expected_offsets):
+                            sparse_progress.add((msg.topic(), msg.partition()))
                     if msg.value() is not None:
                         values.append(msg.value())
                         key = (msg.topic(), msg.partition())
@@ -1532,7 +1546,14 @@ def main():
                         if recovery is not None:
                             pending_deliveries.append((msg.topic(), msg.partition(), offset))
                     elif recovery is not None:
-                        recovery.record_sparse(msg.topic(), msg.partition(), (msg.offset(),), source_confirmed=True)
+                        recovery.record_sparse_range(
+                            msg.topic(),
+                            msg.partition(),
+                            first_offset=msg.offset(),
+                            last_offset=msg.offset(),
+                            source_confirmed=True,
+                        )
+                        sparse_progress.add((msg.topic(), msg.partition()))
 
                 if values:
                     table = _convert_batch(values, sink)
@@ -1615,6 +1636,8 @@ def main():
                     _update_lag_metrics(kafka, lag_admin, tp_offsets, cfg.auto_offset_reset)
                     last_lag_sample = now
 
+                for key in offsets:
+                    sparse_progress.discard(key)
                 pending.clear()
                 pending_bytes = 0
                 pending_records = 0
@@ -1622,6 +1645,21 @@ def main():
                 pending_deliveries.clear()
                 metrics.pending_bytes.set(0)
                 last_flush = time.monotonic()
+
+            if recovery is not None and recovery.token is not None and sparse_progress:
+                sparse_offsets = []
+                for topic, partition in sorted(sparse_progress):
+                    if (topic, partition) in offsets:
+                        continue
+                    recovery.advance_checkpoint(topic, partition)
+                    checkpoint = recovery.checkpoint(topic, partition)
+                    if checkpoint is not None:
+                        sparse_offsets.append(TopicPartition(topic, partition, checkpoint.committed_offset))
+                    sparse_progress.discard((topic, partition))
+                if sparse_offsets:
+                    _commit_kafka_offsets(kafka, sparse_offsets)
+                    for tp in sparse_offsets:
+                        metrics.last_committed_offset.labels(partition=str(tp.partition)).set(tp.offset)
 
     except Exception as exc:
         loop_error = exc

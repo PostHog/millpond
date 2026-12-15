@@ -2643,6 +2643,7 @@ class TestObjectPrefixViolationLive:
             assert first.value.retryable is True
             assert isinstance(first.value.__cause__, ObjectPrefixViolationError)
             assert first.value.__cause__.status_code == 422
+            assert sink.last_write_was_definitive_refusal() is True
             assert sink._prepared is None
             assert _registry_sum(metrics._hoglake_orphaned_files_total, "_total") == orphans_before + 1
             assert metrics.hoglake_orphaned_files_total.labels(reason="object_prefix_violation")._value.get() >= 1
@@ -2652,6 +2653,7 @@ class TestObjectPrefixViolationLive:
             assert second.value.retryable is False
             assert is_retryable(second.value) is False
             assert isinstance(second.value.__cause__, ObjectPrefixViolationError)
+            assert sink.last_write_was_definitive_refusal() is True
             assert _registry_sum(metrics._hoglake_orphaned_files_total, "_total") == orphans_before + 2
             assert _table(client, cfg).files() == []
             # With placement back, the same flush lands: the marker is
@@ -2659,6 +2661,7 @@ class TestObjectPrefixViolationLive:
             monkeypatch.undo()
             sink.reset_caches()
             assert sink.write(batch, kafka_offsets=offsets) == 4
+            assert sink.last_write_was_definitive_refusal() is False
             assert sink._object_prefix_rebuilt_for is None
             files = _table(client, cfg).files()
             assert len(files) == 1
@@ -3030,6 +3033,74 @@ class TestRecoveryLedgerLive:
                     require_all_rows=True,
                 )
             assert sink.last_write_was_pre_submit() is True
+            assert _record_count(client, cfg) == 0
+            ctrl.close()
+        finally:
+            sink.close()
+
+    def test_pinned_write_does_not_recreate_a_dropped_table(self, hog_stack, client, tmp_path):
+        from millpond.recovery import DestinationChangedError, RecoveryController
+
+        cfg = _fresh()
+        batch = _batch(2)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        sink = HoglakeSink(cfg)
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            scope = ctrl.ensure_bound(sink, batch.schema)
+            _table(client, cfg).drop(**_EXTERNAL_DROP)
+            sink.reset_caches()
+            with pytest.raises(DestinationChangedError, match="is missing"):
+                sink.write(
+                    batch,
+                    kafka_offsets=((topic, 0, 0, 1),),
+                    commit_key="pinned-missing",
+                    expected_table_uuid=scope.generation,
+                    require_all_rows=True,
+                )
+            with pytest.raises(NotFoundError):
+                _table(client, cfg)
+            ctrl.close()
+        finally:
+            sink.close()
+
+    def test_pinned_write_does_not_alter_a_replacement_table(self, hog_stack, client, tmp_path):
+        from millpond.recovery import DestinationChangedError, RecoveryController
+
+        cfg = _fresh(hoglake_partition_by=(("team_id", "identity", None),))
+        batch = _batch(2)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        sink = HoglakeSink(cfg)
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            scope = ctrl.ensure_bound(sink, batch.schema)
+            assert _table(client, cfg).info().partition_spec is not None
+            _table(client, cfg).drop(**_EXTERNAL_DROP)
+            ns = client.catalog(cfg.hoglake_catalog).namespace(cfg.hoglake_namespace)
+            replacement = ns.create_table(cfg.hoglake_table, table_schema_for_batch(batch.schema))
+            assert replacement.table_uuid != scope.generation
+            replacement_info = replacement.info()
+            assert replacement_info.partition_spec is None or not replacement_info.partition_spec.fields
+            sink.reset_caches()
+            with pytest.raises(DestinationChangedError):
+                ctrl.ensure_bound(sink, batch.schema)
+            live = _table(client, cfg).info()
+            assert live.table_uuid == replacement.table_uuid
+            assert live.partition_spec is None or not live.partition_spec.fields
+            sink.reset_caches()
+            with pytest.raises(DestinationChangedError, match="generation changed"):
+                sink.write(
+                    batch,
+                    kafka_offsets=((topic, 0, 0, 1),),
+                    commit_key="pinned-replacement",
+                    expected_table_uuid=scope.generation,
+                    require_all_rows=True,
+                )
+            live = _table(client, cfg).info()
+            assert live.table_uuid == replacement.table_uuid
+            assert live.partition_spec is None or not live.partition_spec.fields
             assert _record_count(client, cfg) == 0
             ctrl.close()
         finally:

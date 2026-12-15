@@ -400,6 +400,21 @@ class TestRecoveryLedgerRestartE2E:
                 return None
             return int(row[0]) if row is not None else None
 
+        def kafka_committed_offset() -> int:
+            from confluent_kafka import Consumer, TopicPartition
+
+            consumer = Consumer(
+                {
+                    "bootstrap.servers": stack.KAFKA_BOOTSTRAP,
+                    "group.id": f"millpond-hoglake-{topic}-{table}",
+                    "enable.auto.commit": False,
+                }
+            )
+            try:
+                return consumer.committed([TopicPartition(topic, 0)], timeout=10)[0].offset
+            finally:
+                consumer.close()
+
         env = _millpond_env(
             KAFKA_TOPIC=topic,
             POD_NAME="millpond-hog-e2e-recovery-0",
@@ -463,10 +478,19 @@ class TestRecoveryLedgerRestartE2E:
             produce(10, 0, tombstone_first=True)
             run_until(10, 11)
             assert _count_in(client, catalog, namespace, table) == 10
+            assert kafka_committed_offset() == 11
+
+            # A tombstone-only poll has no Hoglake append. The sparse
+            # prefix must still advance the ledger and commit to Kafka.
+            produce(0, 0, tombstone_first=True)
+            run_until(10, 12)
+            assert checkpoint_offset() == 12
+            assert kafka_committed_offset() == 12
 
             produce(5, 10)
-            run_until(15, 16)
+            run_until(15, 17)
             assert _count_in(client, catalog, namespace, table) == 15
-            assert checkpoint_offset() == 16
+            assert checkpoint_offset() == 17
+            assert kafka_committed_offset() == 17
         finally:
             client.close()

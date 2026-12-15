@@ -98,16 +98,26 @@ def _on_stats(stats_json: str) -> None:
 def _uuid_text(value: object) -> str | None:
     if value is None:
         return None
-    if hasattr(value, "get_most_significant_bits") and hasattr(value, "get_least_significant_bits"):
-        high = int(value.get_most_significant_bits()) & ((1 << 64) - 1)
-        low = int(value.get_least_significant_bits()) & ((1 << 64) - 1)
-        return str(uuid.UUID(int=(high << 64) | low))
-    if isinstance(value, uuid.UUID):
-        return str(value)
-    text = str(value).strip()
-    if not text or text == "00000000-0000-0000-0000-000000000000":
+    try:
+        if hasattr(value, "get_most_significant_bits") and hasattr(value, "get_least_significant_bits"):
+            high = int(value.get_most_significant_bits()) & ((1 << 64) - 1)
+            low = int(value.get_least_significant_bits()) & ((1 << 64) - 1)
+            parsed = uuid.UUID(int=(high << 64) | low)
+        elif isinstance(value, uuid.UUID):
+            parsed = value
+        elif isinstance(value, bytes | bytearray) and len(value) == 16:
+            parsed = uuid.UUID(bytes=bytes(value))
+        else:
+            text = str(value).strip()
+            if not text:
+                return None
+            parsed = uuid.UUID(text)
+    except (AttributeError, TypeError, ValueError):
+        text = str(value).strip()
+        return text or None
+    if parsed.int == 0:
         return None
-    return text
+    return str(parsed)
 
 
 def resolve_stream_identity(admin: AdminClient, topic: str) -> str:
@@ -295,26 +305,9 @@ def _recover_stale_committed_offsets(consumer: Consumer, cfg: Config, partitions
             n_no_watermark += 1
             continue
         low, high = watermarks[tp.partition]
-        if tp.offset > high and getattr(cfg, "recovery_state_path", None):
-            raise RuntimeError(
-                f"Committed offset on {tp.topic} [{tp.partition}] is above the broker high watermark "
-                f"(committed={tp.offset}, low={low}, high={high}); recovery ledger is enabled, "
-                "so checkpoint advancement stops until the offset is recovered from a verified source"
-            )
         if tp.offset >= low:
             n_in_retention += 1
             continue
-        # Stale: records at tp.offset are gone from the broker. With the
-        # recovery ledger enabled, advancing over the missing range would
-        # silently skip uncommitted input; stop and require verified recovery
-        # instead of inferring coverage from the reset target.
-        if getattr(cfg, "recovery_state_path", None):
-            raise RuntimeError(
-                f"Committed offset on {tp.topic} [{tp.partition}] is below retention "
-                f"(committed={tp.offset}, low={low}, high={high}); recovery ledger is enabled, "
-                "so checkpoint advancement stops until the missing range is recovered from a "
-                "verified source"
-            )
         # Commit the auto.offset.reset target so OFFSET_STORED resolves to
         # something in-range. Per-partition WARNING so an operator triaging
         # weird lag can see exactly which partition recovered and from where.
@@ -467,8 +460,13 @@ def create(cfg: Config) -> Consumer:
     # ancient out-of-retention one. Without this, quiet partitions whose
     # committed offset is below the broker's log-start-offset stay logging
     # `offset_out_of_range` on every restart and report misleading lag in
-    # millpond_consumer_lag.
-    _recover_stale_committed_offsets(consumer, cfg, my_partitions)
+    # millpond_consumer_lag. In recovery mode the ledger seed validates the
+    # intended seek first (durable progress may already cover a Kafka offset
+    # that retention has moved past), so do not preempt it here.
+    if getattr(cfg, "recovery_state_path", None):
+        log.info("Recovery ledger enabled; deferring offset validation to ledger seed")
+    else:
+        _recover_stale_committed_offsets(consumer, cfg, my_partitions)
 
     # OFFSET_STORED: resume from committed offset in __consumer_offsets.
     # Falls back to auto.offset.reset (cfg.auto_offset_reset) if no offset

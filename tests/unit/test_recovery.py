@@ -9,7 +9,6 @@ import pyarrow as pa
 import pytest
 from confluent_kafka import TopicPartition
 
-from millpond.consumer import _recover_stale_committed_offsets
 from millpond.main import _flush, _recovery_message_position, _seed_recovery_checkpoints
 from millpond.recovery import (
     AlreadyCommittedError,
@@ -47,6 +46,7 @@ class _FakeSink:
         replay=False,
         exact_problem=None,
         write_error=None,
+        definitive_refusal=False,
     ) -> None:
         self.scope = scope
         self.outcomes = list(outcomes or [])
@@ -56,6 +56,7 @@ class _FakeSink:
         self.replay = replay
         self.exact_problem = exact_problem
         self.write_error = write_error
+        self.definitive_refusal = definitive_refusal
         self.pre_submit = True
 
     def destination_scope(self):
@@ -87,6 +88,9 @@ class _FakeSink:
 
     def last_write_was_pre_submit(self):
         return self.pre_submit
+
+    def last_write_was_definitive_refusal(self):
+        return self.definitive_refusal
 
     def write(self, batch, **kwargs):
         self.writes.append((batch, kwargs))
@@ -199,6 +203,39 @@ class TestOwnershipFencing:
         assert allowed.state == "pending"
         ledger.close()
 
+    def test_pending_flush_rejects_different_plan_key_or_exactness(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        copy = _copy("events", 0, 10)
+        first = ledger.begin_flush(
+            token, [("events", 0, 10, 10)], commit_key="key-1", planned_copies=[copy], exact=True
+        )
+        with pytest.raises(OutcomeConflictError, match="different commit key"):
+            ledger.begin_flush(token, [("events", 0, 10, 10)], commit_key="key-2", planned_copies=[copy], exact=True)
+        with pytest.raises(OutcomeConflictError, match="different commit key"):
+            ledger.begin_flush(token, [("events", 0, 10, 10)], commit_key="key-1", planned_copies=[], exact=True)
+        with pytest.raises(OutcomeConflictError, match="different commit key"):
+            ledger.begin_flush(token, [("events", 0, 10, 10)], commit_key="key-1", planned_copies=[copy], exact=False)
+        same = ledger.begin_flush(token, [("events", 0, 10, 10)], commit_key="key-1", planned_copies=[copy], exact=True)
+        assert same.flush_id == first.flush_id
+        ledger.close()
+
+    def test_aborted_flush_cannot_reopen_over_committed_interval(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        aborted = ledger.begin_flush(token, [("events", 0, 10, 12)], commit_key="key-1", exact=True)
+        ledger.mark_aborted(token, aborted)
+        for offset in range(10, 14):
+            ledger.record_delivery(token, "events", 0, offset)
+        planned = [_copy("events", 0, offset) for offset in range(10, 14)]
+        committed = ledger.begin_flush(
+            token, [("events", 0, 10, 13)], commit_key="key-2", planned_copies=planned, exact=True
+        )
+        ledger.mark_committed(token, committed, published_copies=planned)
+        with pytest.raises(OverlappingCommittedRangeError):
+            ledger.begin_flush(token, [("events", 0, 10, 12)], commit_key="key-1", exact=True)
+        ledger.close()
+
     def test_begin_flush_rejects_any_overlap_with_unproven_attempt(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
         token = ledger.acquire(_scope(), "w1")
@@ -267,20 +304,20 @@ class TestCheckpointRecovery:
     def test_outcome_vocabulary_and_rejection_reason(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
         token = ledger.acquire(_scope(), "w1")
-        ledger.record_delivery(token, "events", 0, 0)
-        _mark_committed(ledger, token, "events", 0, 0)
+        ledger.record_delivery(token, "events", 0, 0, ["copy-3"])
+        _mark_committed(ledger, token, "events", 0, 0, "copy-3")
         ledger.record_delivery(token, "events", 0, 1)
         ledger.record_outside_selection(token, "events", 0, 1, reason="filter_excluded")
         ledger.record_delivery(token, "events", 0, 2)
         ledger.record_rejection(token, "events", 0, 2, "missing_team_id")
         ledger.record_delivery(token, "events", 0, 3, ["copy-3"])
-        ledger.record_already_handled(token, "events", 0, 3, "copy-3", reason="committed-range:events:0:0-0")
+        ledger.record_already_handled(token, "events", 0, 3, "copy-3", reason="committed-copy:events:0:0:copy-3")
         assert ledger.advance_checkpoint(token, "events", 0) == 4
         with pytest.raises(ValueError, match="requires a reason"):
             ledger.record_rejection(token, "events", 0, 4, "")
-        with pytest.raises(ValueError, match="existing closed committed interval"):
+        with pytest.raises(ValueError, match="same stable copy identity"):
             ledger.record_delivery(token, "events", 0, 5, ["copy-5"])
-            ledger.record_already_handled(token, "events", 0, 5, "copy-5", reason="committed-range:events:0:4-5")
+            ledger.record_already_handled(token, "events", 0, 5, "copy-5", reason="committed-copy:events:0:4:copy-5")
         with pytest.raises(InvalidExclusionError):
             ledger.record_outcome(token, "events", 0, 4, "c", "excluded")
         ledger.close()
@@ -340,6 +377,56 @@ class TestCheckpointRecovery:
             ledger.mark_committed(token, attempt, published_copies=[])
         ledger.close()
 
+    def test_already_handled_requires_same_committed_copy_and_survives_merge(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        scope = _scope()
+        token = ledger.acquire(scope, "w1")
+        ledger.record_delivery(token, "events", 0, 90, ["dup-copy"])
+        _mark_committed(ledger, token, "events", 0, 90, "dup-copy")
+        ledger.record_delivery(token, "events", 0, 91, ["other"])
+        _mark_committed(ledger, token, "events", 0, 91, "other")
+        assert ledger.committed_intervals(scope, "events", 0) == [(90, 91)]
+        ledger.record_sparse(token, "events", 0, range(92, 200), source_confirmed=True)
+        assert ledger.advance_checkpoint(token, "events", 0) == 200
+        # Pruning drops the deliveries and the flush row below the
+        # checkpoint; the committed copy reference remains durable.
+        ledger.record_delivery(token, "events", 0, 200, ["dup-copy"])
+        ledger.record_already_handled(token, "events", 0, 200, "dup-copy", reason="committed-copy:events:0:90:dup-copy")
+        assert ledger.advance_checkpoint(token, "events", 0) == 201
+        ledger.record_delivery(token, "events", 0, 201, ["other-copy"])
+        with pytest.raises(ValueError, match="same stable copy identity"):
+            ledger.record_already_handled(
+                token, "events", 0, 201, "other-copy", reason="committed-copy:events:0:90:dup-copy"
+            )
+        ledger.close()
+
+    def test_sparse_range_persists_one_span_and_advances_without_expansion(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        ledger.record_sparse_range(token, "events", 0, first_offset=10, last_offset=1_000_000, source_confirmed=True)
+        rows = ledger._conn.execute("SELECT first_offset, last_offset FROM sparse_ranges").fetchall()
+        assert rows == [(10, 1_000_000)]
+        assert ledger._conn.execute("SELECT count(*) FROM deliveries").fetchone()[0] == 0
+        assert ledger.advance_checkpoint(token, "events", 0) == 1_000_001
+        with pytest.raises(ValueError, match="source confirmation"):
+            ledger.record_sparse_range(token, "events", 0, first_offset=2, last_offset=3, source_confirmed=False)
+        ledger.close()
+
+    def test_sparse_ranges_coalesce_and_refuse_record_overlap(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        ledger.record_sparse_range(token, "events", 0, first_offset=10, last_offset=20, source_confirmed=True)
+        ledger.record_sparse_range(token, "events", 0, first_offset=21, last_offset=30, source_confirmed=True)
+        ledger.record_sparse(token, "events", 0, range(5, 10), source_confirmed=True)
+        rows = ledger._conn.execute("SELECT first_offset, last_offset FROM sparse_ranges").fetchall()
+        assert rows == [(5, 30)]
+        with pytest.raises(OutcomeConflictError, match="already recorded as sparse"):
+            ledger.record_delivery(token, "events", 0, 15, ["copy-15"])
+        ledger.record_delivery(token, "events", 0, 31, ["copy-31"])
+        with pytest.raises(OutcomeConflictError, match="overlaps a delivered record"):
+            ledger.record_sparse_range(token, "events", 0, first_offset=31, last_offset=32, source_confirmed=True)
+        ledger.close()
+
     def test_committed_intervals_cover_only_proven_offsets(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
         scope = _scope()
@@ -361,7 +448,7 @@ class TestCheckpointRecovery:
         ledger.record_delivery(token, "events", 0, 10, ["c1"])
         with pytest.raises(ValueError, match="mark_committed"):
             ledger.record_outcome(token, "events", 0, 10, "c1", "committed")
-        with pytest.raises(ValueError, match="closed committed interval"):
+        with pytest.raises(ValueError, match="same stable copy identity"):
             ledger.record_already_handled(token, "events", 0, 10, "c1", reason="arbitrary")
         attempt = ledger.begin_flush(
             token,
@@ -830,8 +917,8 @@ class TestCommitReconciliation:
         ledger = RecoveryLedger(tmp_path / "state.db")
         scope = _scope()
         token = ledger.acquire(scope, "w1")
-        ledger.record_delivery(token, "events", 0, 90)
-        copy = _copy("events", 0, 90)
+        ledger.record_delivery(token, "events", 0, 90, ["dup-copy"])
+        copy = _copy("events", 0, 90, "dup-copy")
         original = ledger.begin_flush(token, [("events", 0, 90, 90)], planned_copies=[copy], exact=True)
         ledger.mark_committed(token, original, published_copies=[copy])
         ledger.record_sparse(token, "events", 0, range(91, 200), source_confirmed=True)
@@ -839,7 +926,7 @@ class TestCommitReconciliation:
         assert ledger.is_committed(scope, "events", 0, 90)
 
         ledger.record_delivery(token, "events", 0, 200, ["dup-copy"])
-        ledger.record_already_handled(token, "events", 0, 200, "dup-copy", reason="committed-range:events:0:90-90")
+        ledger.record_already_handled(token, "events", 0, 200, "dup-copy", reason="committed-copy:events:0:90:dup-copy")
         ledger.record_delivery(token, "events", 0, 201, ["new-copy"])
         _mark_committed(ledger, token, "events", 0, 201, "new-copy")
         assert ledger.advance_checkpoint(token, "events", 0) == 202
@@ -894,8 +981,9 @@ class TestSeedRecoveryCheckpoints:
         if watermarks is None:
             watermarks = {tp.partition: (0, 100) for tp in kafka.assignment()}
         with patch("millpond.main.consumer.query_watermarks", return_value=watermarks) as query:
-            _seed_recovery_checkpoints(ctrl, kafka, cfg, admin)
+            positions = _seed_recovery_checkpoints(ctrl, kafka, cfg, admin)
             query.assert_called_once_with(admin, kafka.assignment())
+            return positions
 
     def test_advances_and_seeks_to_ledger_checkpoint(self, tmp_path):
         ctrl = self._controller_with_checkpoint(tmp_path, 11)
@@ -978,11 +1066,21 @@ class TestSeedRecoveryCheckpoints:
         assert kafka.seeks == []
         ctrl.close()
 
-    def test_refuses_kafka_committed_offset_outside_broker_range(self, tmp_path):
+    def test_allows_stale_kafka_offset_covered_by_valid_ledger_checkpoint(self, tmp_path):
+        ctrl = self._controller_with_checkpoint(tmp_path, 11)
+        assigned = [TopicPartition("events", 0)]
+        kafka = _FakeKafka(assigned, [TopicPartition("events", 0, 1)])
+        positions = self._seed(ctrl, kafka, watermarks={0: (5, 100)})
+        assert positions == {("events", 0): 11}
+        assert [(tp.topic, tp.partition, tp.offset) for tp in kafka.commits[0][0]] == [("events", 0, 11)]
+        assert [(tp.topic, tp.partition, tp.offset) for tp in kafka.seeks] == [("events", 0, 11)]
+        ctrl.close()
+
+    def test_refuses_kafka_offset_ahead_of_ledger_even_when_above_high(self, tmp_path):
         ctrl = self._controller_with_checkpoint(tmp_path, 11)
         assigned = [TopicPartition("events", 0)]
         kafka = _FakeKafka(assigned, [TopicPartition("events", 0, 150)])
-        with pytest.raises(RuntimeError, match="outside the broker range"):
+        with pytest.raises(RuntimeError, match="ahead of the recovery ledger checkpoint"):
             self._seed(ctrl, kafka, watermarks={0: (0, 100)})
         assert kafka.seeks == []
         assert kafka.commits == []
@@ -1026,34 +1124,22 @@ class TestSeedRecoveryCheckpoints:
         ctrl.close()
 
 
-class TestRetentionGuard:
-    def test_stale_offset_stops_when_recovery_ledger_is_enabled(self):
+class TestRecoverySeedStaleKafkaOffset:
+    def test_ledger_checkpoint_covers_kafka_offset_below_retention(self, tmp_path):
+        scope = _scope()
+        sink = _FakeSink(scope)
+        ctrl = RecoveryController.open(tmp_path / "state.db", sink, "w1", reconcile_wait_s=0)
+        ctrl.record_delivery("events", 0, 120)
+        assigned = [TopicPartition("events", 0)]
+        kafka = _FakeKafka(assigned, [TopicPartition("events", 0, 100)])
         cfg = MagicMock()
-        cfg.recovery_state_path = "/var/lib/millpond/recovery.db"
-        cfg.topic = "events"
         cfg.auto_offset_reset = "earliest"
-        consumer = MagicMock()
-        consumer.committed.return_value = [TopicPartition("events", 0, 50)]
-        with (
-            patch("millpond.consumer.query_watermarks", return_value={0: (100, 200)}),
-            pytest.raises(RuntimeError, match="checkpoint advancement stops"),
-        ):
-            _recover_stale_committed_offsets(consumer, cfg, [0])
-        consumer.commit.assert_not_called()
-
-    def test_committed_above_high_stops_when_recovery_ledger_is_enabled(self):
-        cfg = MagicMock()
-        cfg.recovery_state_path = "/var/lib/millpond/recovery.db"
-        cfg.topic = "events"
-        cfg.auto_offset_reset = "earliest"
-        consumer = MagicMock()
-        consumer.committed.return_value = [TopicPartition("events", 0, 250)]
-        with (
-            patch("millpond.consumer.query_watermarks", return_value={0: (100, 200)}),
-            pytest.raises(RuntimeError, match="above the broker high watermark"),
-        ):
-            _recover_stale_committed_offsets(consumer, cfg, [0])
-        consumer.commit.assert_not_called()
+        with patch("millpond.main.consumer.query_watermarks", return_value={0: (110, 200)}):
+            positions = _seed_recovery_checkpoints(ctrl, kafka, cfg, MagicMock())
+        assert positions == {("events", 0): 120}
+        assert [(tp.topic, tp.partition, tp.offset) for tp in kafka.commits[0][0]] == [("events", 0, 120)]
+        assert [(tp.topic, tp.partition, tp.offset) for tp in kafka.seeks] == [("events", 0, 120)]
+        ctrl.close()
 
 
 class TestHoglakeCommitReconciliation:
@@ -1197,18 +1283,20 @@ class TestRecoveryMessagePosition:
         msg.offset.return_value = offset
         return msg
 
-    def test_gap_records_source_confirmed_sparse_positions(self):
+    def test_gap_records_source_confirmed_sparse_range(self):
         recovery = MagicMock()
         expected = {("events", 0): 10}
-        _recovery_message_position(recovery, self._msg("events", 0, 13), expected)
-        recovery.record_sparse.assert_called_once_with("events", 0, range(10, 13), source_confirmed=True)
+        assert _recovery_message_position(recovery, self._msg("events", 0, 13), expected) is True
+        recovery.record_sparse_range.assert_called_once_with(
+            "events", 0, first_offset=10, last_offset=12, source_confirmed=True
+        )
         assert expected == {("events", 0): 14}
 
     def test_contiguous_position_records_no_sparse(self):
         recovery = MagicMock()
         expected = {("events", 0): 10}
-        _recovery_message_position(recovery, self._msg("events", 0, 10), expected)
-        recovery.record_sparse.assert_not_called()
+        assert _recovery_message_position(recovery, self._msg("events", 0, 10), expected) is False
+        recovery.record_sparse_range.assert_not_called()
         assert expected == {("events", 0): 11}
 
     def test_backwards_duplicate_and_unknown_start_fail_closed(self):
@@ -1264,6 +1352,67 @@ class TestMainFlushRecoveryPath:
         # The same range can be retried after the pre-submit failure.
         retry = ctrl.begin_flush([("events", 0, 10, 10)], planned_copies=[_copy("events", 0, 10)], exact=True)
         assert retry.state == "pending"
+        ctrl.close()
+
+    def test_flush_aborts_pending_attempt_on_definitive_refusal(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope)
+
+        class Refused(RuntimeError):
+            pass
+
+        def refuse(batch, **kwargs):
+            sink.pre_submit = False
+            sink.definitive_refusal = True
+            raise Refused("server rejected the commit")
+
+        original_write = sink.write
+        sink.write = refuse
+        sink.is_retryable = lambda exc: False
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        kafka = MagicMock()
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+            pytest.raises(Refused),
+        ):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                pa.table({"a": [1]}),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10)],
+            )
+        assert ledger.pending_flushes(scope) == []
+        # Once the server-side refusal is fixed the aborted range can be
+        # retried instead of waiting forever on a receipt that cannot exist.
+        sink.write = original_write
+        sink.definitive_refusal = False
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+        ):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                pa.table({"a": [1]}),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10)],
+            )
+        assert ctrl.checkpoint("events", 0).committed_offset == 11
         ctrl.close()
 
     def test_flush_does_not_abort_after_commit_was_submitted(self, tmp_path):

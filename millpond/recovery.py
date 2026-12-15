@@ -325,6 +325,29 @@ def _normalize_published_copies(
     return tuple(sorted(out, key=lambda c: (c.topic, c.partition, c.offset, c.copy_id)))
 
 
+def _offset_spans(offsets: Iterable[int]) -> list[tuple[int, int]]:
+    if isinstance(offsets, range):
+        if len(offsets) == 0:
+            return []
+        if offsets.step == 1:
+            first, last = offsets.start, offsets.stop - 1
+            if first < 0 or last < first:
+                raise ValueError("offset must be non-negative")
+            return [(first, last)]
+        values = sorted(set(offsets))
+    else:
+        values = sorted({int(offset) for offset in offsets})
+    spans: list[tuple[int, int]] = []
+    for value in values:
+        if value < 0:
+            raise ValueError("offset must be non-negative")
+        if spans and value == spans[-1][1] + 1:
+            spans[-1] = (spans[-1][0], value)
+        else:
+            spans.append((value, value))
+    return spans
+
+
 class RecoveryLedger:
     """Durable SQLite ledger for ownership, flush attempts, outcomes and checkpoints."""
 
@@ -376,6 +399,23 @@ class RecoveryLedger:
                     last_offset INTEGER NOT NULL,
                     flush_id TEXT NOT NULL,
                     PRIMARY KEY (scope_key, topic, partition_id, first_offset, last_offset, flush_id)
+                );
+                CREATE TABLE IF NOT EXISTS committed_copies (
+                    scope_key TEXT NOT NULL,
+                    topic TEXT NOT NULL,
+                    partition_id INTEGER NOT NULL,
+                    offset_value INTEGER NOT NULL,
+                    copy_id TEXT NOT NULL,
+                    flush_id TEXT NOT NULL,
+                    PRIMARY KEY (scope_key, topic, partition_id, offset_value, copy_id)
+                );
+                CREATE TABLE IF NOT EXISTS sparse_ranges (
+                    scope_key TEXT NOT NULL,
+                    topic TEXT NOT NULL,
+                    partition_id INTEGER NOT NULL,
+                    first_offset INTEGER NOT NULL,
+                    last_offset INTEGER NOT NULL,
+                    PRIMARY KEY (scope_key, topic, partition_id, first_offset, last_offset)
                 );
                 CREATE TABLE IF NOT EXISTS deliveries (
                     scope_key TEXT NOT NULL,
@@ -569,6 +609,12 @@ class RecoveryLedger:
             if existing is not None:
                 state = existing[3]
                 if state == "pending":
+                    stored_planned = _normalize_published_copies(json.loads(existing[5] or "[]"))
+                    if existing[2] != commit_key or bool(existing[6]) != bool(exact) or stored_planned != planned:
+                        raise OutcomeConflictError(
+                            f"pending flush range {normalized!r} has a different commit key, exactness "
+                            "or publication plan; refusing to reuse it"
+                        )
                     return self._attempt_from_row(token.scope, existing)
                 if state == "committed":
                     raise AlreadyCommittedError(
@@ -577,6 +623,10 @@ class RecoveryLedger:
                 if state == "unproven":
                     raise UnsupportedRecoveryTransformError(
                         f"flush range {normalized!r} was previously blocked as unproven"
+                    )
+                if self._committed_overlap(conn, token.scope.key, normalized):
+                    raise OverlappingCommittedRangeError(
+                        "flush ranges overlap committed intervals; subtract committed ranges before writing"
                     )
                 unproven = self._unproven_overlap(conn, token.scope.key, normalized)
                 if unproven is not None:
@@ -748,7 +798,7 @@ class RecoveryLedger:
             if outcome == "already_handled":
                 if row_copy_id != copy_id or not reason:
                     continue
-                if not self._committed_interval_reason_exists(conn, scope_key, topic, partition, reason):
+                if not self._committed_copy_exists(conn, scope_key, topic, partition, reason, copy_id):
                     continue
                 return True
             if outcome in {"outside_selection", "rejected"}:
@@ -877,6 +927,21 @@ class RecoveryLedger:
                     conn, token.scope.key, OffsetRange(topic, partition, start, end), attempt.flush_id
                 )
             for copy in published:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO committed_copies
+                        (scope_key, topic, partition_id, offset_value, copy_id, flush_id)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        token.scope.key,
+                        copy.topic,
+                        copy.partition,
+                        copy.offset,
+                        copy.copy_id,
+                        attempt.flush_id,
+                    ),
+                )
                 self._upsert_outcome(
                     conn,
                     token,
@@ -943,6 +1008,18 @@ class RecoveryLedger:
         offset: int,
         now: float,
     ) -> None:
+        self._ensure_checkpoint_span(conn, scope_key, topic, partition, offset, offset, now)
+
+    def _ensure_checkpoint_span(
+        self,
+        conn: sqlite3.Connection,
+        scope_key: str,
+        topic: str,
+        partition: int,
+        first: int,
+        last: int,
+        now: float,
+    ) -> None:
         conn.execute(
             """
             INSERT INTO checkpoints
@@ -955,7 +1032,7 @@ class RecoveryLedger:
                 ),
                 updated_at = excluded.updated_at
             """,
-            (scope_key, topic, partition, offset, offset + 1, offset, now),
+            (scope_key, topic, partition, first, last + 1, first, now),
         )
 
     def _record_delivery_row(
@@ -975,6 +1052,17 @@ class RecoveryLedger:
         copy_tuple = tuple(sorted({str(c) for c in copies if str(c)}))
         if not copy_tuple:
             raise ValueError("a delivered record requires at least one stable copy identity")
+        sparse = conn.execute(
+            """
+            SELECT 1 FROM sparse_ranges
+            WHERE scope_key = ? AND topic = ? AND partition_id = ?
+              AND first_offset <= ? AND last_offset >= ?
+            LIMIT 1
+            """,
+            (token.scope.key, topic, partition, offset, offset),
+        ).fetchone()
+        if sparse is not None:
+            raise OutcomeConflictError(f"offset {topic}:{partition}:{offset} was already recorded as sparse")
         existing = conn.execute(
             """
             SELECT kind, copies_json FROM deliveries
@@ -1030,6 +1118,77 @@ class RecoveryLedger:
                     raise ValueError(f"invalid delivery record {item!r}")
                 self._record_delivery_row(conn, token, str(topic), int(partition), int(offset), copies, now)
 
+    def _record_sparse_range_row(
+        self,
+        conn: sqlite3.Connection,
+        token: OwnershipToken,
+        topic: str,
+        partition: int,
+        first: int,
+        last: int,
+        now: float,
+    ) -> None:
+        if first < 0 or last < first:
+            raise ValueError(f"invalid sparse offset range {first}-{last}")
+        conflict = conn.execute(
+            """
+            SELECT 1 FROM deliveries
+            WHERE scope_key = ? AND topic = ? AND partition_id = ? AND kind = 'record'
+              AND offset_value BETWEEN ? AND ?
+            LIMIT 1
+            """,
+            (token.scope.key, topic, partition, first, last),
+        ).fetchone()
+        if conflict is not None:
+            raise OutcomeConflictError(f"sparse range {topic}:{partition}:{first}-{last} overlaps a delivered record")
+        rows = conn.execute(
+            """
+            SELECT first_offset, last_offset FROM sparse_ranges
+            WHERE scope_key = ? AND topic = ? AND partition_id = ?
+              AND first_offset <= ? AND last_offset >= ?
+            """,
+            (token.scope.key, topic, partition, last + 1, first - 1),
+        ).fetchall()
+        new_first, new_last = first, last
+        for old_first, old_last in rows:
+            new_first = min(new_first, int(old_first))
+            new_last = max(new_last, int(old_last))
+        if rows:
+            conn.execute(
+                """
+                DELETE FROM sparse_ranges
+                WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                  AND first_offset >= ? AND last_offset <= ?
+                """,
+                (token.scope.key, topic, partition, new_first, new_last),
+            )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO sparse_ranges
+                (scope_key, topic, partition_id, first_offset, last_offset)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (token.scope.key, topic, partition, new_first, new_last),
+        )
+        self._ensure_checkpoint_span(conn, token.scope.key, topic, partition, first, last, now)
+
+    def record_sparse_range(
+        self,
+        token: OwnershipToken,
+        topic: str,
+        partition: int,
+        *,
+        first_offset: int,
+        last_offset: int,
+        source_confirmed: bool,
+    ) -> None:
+        if not source_confirmed:
+            raise ValueError("sparse positions require explicit source confirmation")
+        now = self._now()
+        with self._tx() as conn:
+            self._require_owner(conn, token)
+            self._record_sparse_range_row(conn, token, topic, partition, first_offset, last_offset, now)
+
     def record_sparse(
         self,
         token: OwnershipToken,
@@ -1041,33 +1200,12 @@ class RecoveryLedger:
     ) -> None:
         if not source_confirmed:
             raise ValueError("sparse positions require explicit source confirmation")
+        spans = _offset_spans(offsets)
         now = self._now()
         with self._tx() as conn:
             self._require_owner(conn, token)
-            for offset in offsets:
-                if offset < 0:
-                    raise ValueError("offset must be non-negative")
-                existing = conn.execute(
-                    """
-                    SELECT kind FROM deliveries
-                    WHERE scope_key = ? AND topic = ? AND partition_id = ? AND offset_value = ?
-                    """,
-                    (token.scope.key, topic, partition, offset),
-                ).fetchone()
-                if existing is not None and existing[0] != "sparse":
-                    raise OutcomeConflictError(
-                        f"offset {topic}:{partition}:{offset} was already recorded as a delivered record"
-                    )
-                if existing is None:
-                    conn.execute(
-                        """
-                        INSERT INTO deliveries
-                            (scope_key, topic, partition_id, offset_value, kind, copies_json)
-                        VALUES (?, ?, ?, ?, 'sparse', '[]')
-                        """,
-                        (token.scope.key, topic, partition, offset),
-                    )
-                self._ensure_checkpoint_row(conn, token.scope.key, topic, partition, offset, now)
+            for first, last in spans:
+                self._record_sparse_range_row(conn, token, topic, partition, first, last, now)
 
     def record_fetch_positions(
         self,
@@ -1260,10 +1398,10 @@ class RecoveryLedger:
                 ).fetchone()
                 if delivery is None or copy_id not in json.loads(delivery[0]):
                     raise ValueError(f"already-handled copy {copy_id!r} is not a delivered record copy")
-                if not self._committed_interval_reason_exists(conn, token.scope.key, topic, partition, reason):
+                if not self._committed_copy_exists(conn, token.scope.key, topic, partition, reason, copy_id):
                     raise ValueError(
                         f"already-handled outcome for {topic}:{partition}:{offset} requires evidence "
-                        "naming an existing closed committed interval"
+                        "naming a committed publication of the same stable copy identity"
                     )
             self._upsert_outcome(
                 conn,
@@ -1367,39 +1505,63 @@ class RecoveryLedger:
             out.extend(OffsetRange.from_wire(x) for x in json.loads(ranges_json))
         return out
 
-    def _committed_interval_reason_exists(
+    def _committed_copy_exists(
         self,
         conn: sqlite3.Connection,
         scope_key: str,
         topic: str,
         partition: int,
         reason: str | None,
+        copy_id: str,
     ) -> bool:
         if not reason:
             return False
-        prefix = f"committed-range:{topic}:{partition}:"
+        prefix = f"committed-copy:{topic}:{partition}:"
         if not reason.startswith(prefix):
             return False
-        bounds = reason[len(prefix) :]
-        first_text, sep, last_text = bounds.partition("-")
-        if not sep:
+        rest = reason[len(prefix) :]
+        offset_text, sep, referenced_copy = rest.partition(":")
+        if not sep or not referenced_copy or referenced_copy != copy_id:
             return False
         try:
-            first, last = int(first_text), int(last_text)
+            referenced_offset = int(offset_text)
         except ValueError:
             return False
-        if first < 0 or last < first:
+        if referenced_offset < 0:
             return False
         row = conn.execute(
             """
-            SELECT 1 FROM committed_intervals
+            SELECT 1 FROM committed_copies
             WHERE scope_key = ? AND topic = ? AND partition_id = ?
-              AND first_offset = ? AND last_offset = ?
+              AND offset_value = ? AND copy_id = ?
             LIMIT 1
             """,
-            (scope_key, topic, partition, first, last),
+            (scope_key, topic, partition, referenced_offset, copy_id),
         ).fetchone()
         return row is not None
+
+    def _committed_plan_copies(
+        self,
+        conn: sqlite3.Connection,
+        scope_key: str,
+        flush_id: str,
+        cache: dict[str, set[tuple[str, int, int, str]] | None],
+    ) -> set[tuple[str, int, int, str]] | None:
+        if flush_id in cache:
+            return cache[flush_id]
+        flush = conn.execute(
+            "SELECT state, planned_copies_json FROM flushes WHERE flush_id = ? AND scope_key = ?",
+            (flush_id, scope_key),
+        ).fetchone()
+        if flush is None or flush[0] != "committed":
+            cache[flush_id] = None
+            return None
+        planned = {
+            (copy.topic, copy.partition, copy.offset, copy.copy_id)
+            for copy in _normalize_published_copies(json.loads(flush[1] or "[]"))
+        }
+        cache[flush_id] = planned
+        return planned
 
     def _outcome_valid(
         self,
@@ -1410,6 +1572,7 @@ class RecoveryLedger:
         offset: int,
         copy_id: str,
         now: float,
+        plan_cache: dict[str, set[tuple[str, int, int, str]] | None],
     ) -> bool:
         rows = conn.execute(
             """
@@ -1442,23 +1605,14 @@ class RecoveryLedger:
             if outcome == "committed":
                 if row is not exact or not flush_id:
                     continue
-                flush = conn.execute(
-                    "SELECT state, planned_copies_json FROM flushes WHERE flush_id = ? AND scope_key = ?",
-                    (flush_id, scope_key),
-                ).fetchone()
-                if flush is None or flush[0] != "committed":
-                    continue
-                planned = json.loads(flush[1] or "[]")
-                if not any(
-                    str(c[0]) == topic and int(c[1]) == partition and int(c[2]) == offset and str(c[3]) == copy_id
-                    for c in planned
-                ):
+                planned = self._committed_plan_copies(conn, scope_key, flush_id, plan_cache)
+                if planned is None or (topic, partition, offset, copy_id) not in planned:
                     continue
                 return True
             if outcome == "already_handled":
                 if row is not exact or not reason:
                     continue
-                if not self._committed_interval_reason_exists(conn, scope_key, topic, partition, reason):
+                if not self._committed_copy_exists(conn, scope_key, topic, partition, reason, copy_id):
                     continue
                 return True
             if outcome in {"outside_selection", "rejected"}:
@@ -1505,6 +1659,13 @@ class RecoveryLedger:
             """,
             (scope_key, topic, partition, committed_offset, *params),
         )
+        conn.execute(
+            """
+            DELETE FROM sparse_ranges
+            WHERE scope_key = ? AND topic = ? AND partition_id = ? AND last_offset < ?
+            """,
+            (scope_key, topic, partition, committed_offset),
+        )
         rows = conn.execute(
             "SELECT flush_id, ranges_json FROM flushes WHERE scope_key = ? AND state != 'pending'",
             (scope_key,),
@@ -1546,10 +1707,40 @@ class RecoveryLedger:
                 return None
             committed, next_position = int(row[0]), row[1]
             pending_ranges = self._pending_ranges(conn, token.scope.key)
+            sparse_ranges = [
+                (int(first), int(last))
+                for first, last in conn.execute(
+                    """
+                    SELECT first_offset, last_offset FROM sparse_ranges
+                    WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                    ORDER BY first_offset, last_offset
+                    """,
+                    (token.scope.key, topic, partition),
+                ).fetchall()
+            ]
+            sparse_index = 0
+            plan_cache: dict[str, set[tuple[str, int, int, str]] | None] = {}
             candidate = committed
             while True:
                 if next_position is not None and candidate >= int(next_position):
                     break
+                while sparse_index < len(sparse_ranges) and sparse_ranges[sparse_index][1] < candidate:
+                    sparse_index += 1
+                if sparse_index < len(sparse_ranges):
+                    sparse_first, sparse_last = sparse_ranges[sparse_index]
+                    if sparse_first <= candidate <= sparse_last:
+                        end = sparse_last
+                        if next_position is not None:
+                            end = min(end, int(next_position) - 1)
+                        if end < candidate:
+                            break
+                        if any(
+                            r.topic == topic and r.partition == partition and r.first <= end and candidate <= r.last
+                            for r in pending_ranges
+                        ):
+                            break
+                        candidate = end + 1
+                        continue
                 delivery = conn.execute(
                     """
                     SELECT kind, copies_json FROM deliveries
@@ -1572,7 +1763,16 @@ class RecoveryLedger:
                 if not copies:
                     break
                 if not all(
-                    self._outcome_valid(conn, token.scope.key, topic, partition, candidate, copy_id, now)
+                    self._outcome_valid(
+                        conn,
+                        token.scope.key,
+                        topic,
+                        partition,
+                        candidate,
+                        copy_id,
+                        now,
+                        plan_cache,
+                    )
                     for copy_id in copies
                 ):
                     break
@@ -1881,6 +2081,35 @@ class RecoveryController:
             return
         self.ledger.record_deliveries(self.token, batch)
 
+    def record_sparse_range(
+        self,
+        topic: str,
+        partition: int,
+        *,
+        first_offset: int,
+        last_offset: int,
+        source_confirmed: bool,
+    ) -> None:
+        if self.token is None:
+            self._buffered.append(
+                lambda: self.record_sparse_range(
+                    topic,
+                    partition,
+                    first_offset=first_offset,
+                    last_offset=last_offset,
+                    source_confirmed=source_confirmed,
+                )  # noqa: B023
+            )
+            return
+        self.ledger.record_sparse_range(
+            self.token,
+            topic,
+            partition,
+            first_offset=first_offset,
+            last_offset=last_offset,
+            source_confirmed=source_confirmed,
+        )
+
     def record_sparse(
         self,
         topic: str,
@@ -1889,13 +2118,13 @@ class RecoveryController:
         *,
         source_confirmed: bool,
     ) -> None:
-        offsets = tuple(offsets)
+        frozen: Iterable[int] = offsets if isinstance(offsets, range) else tuple(offsets)
         if self.token is None:
             self._buffered.append(
-                lambda: self.record_sparse(topic, partition, offsets, source_confirmed=source_confirmed)  # noqa: B023
+                lambda: self.record_sparse(topic, partition, frozen, source_confirmed=source_confirmed)  # noqa: B023
             )
             return
-        self.ledger.record_sparse(self.token, topic, partition, offsets, source_confirmed=source_confirmed)
+        self.ledger.record_sparse(self.token, topic, partition, frozen, source_confirmed=source_confirmed)
 
     def record_fetch_positions(
         self,
