@@ -446,10 +446,10 @@ def derive_commit_key(
 ) -> str:
     """Deterministic commit key scoped to destination and exact ranges.
 
-    When ``planned_copies`` is supplied the key also binds the recovery
-    publication plan: a receipt under this key can only belong to a
-    commit whose exact range endpoints and expected copies match this
-    plan.  The plan is encoded as canonical JSON so arbitrary copy IDs
+    When ``planned_copies`` is supplied the key also binds the exact
+    submitted copy set: a receipt under this key can only belong to a
+    commit whose range endpoints and payload copies match this plan.
+    The plan is encoded as canonical JSON so arbitrary copy IDs
     (including delimiters and newlines) cannot alias another plan.  A
     legacy filtered writer's receipt uses a different key namespace and
     cannot satisfy it.
@@ -763,12 +763,6 @@ class RecoveryLedger:
                     ON flushes(scope_key, state);
                 CREATE INDEX IF NOT EXISTS flushes_scope_key
                     ON flushes(scope_key, flush_key);
-                CREATE TABLE IF NOT EXISTS flush_publications (
-                    scope_key TEXT NOT NULL,
-                    flush_id TEXT NOT NULL,
-                    copies_json TEXT NOT NULL,
-                    PRIMARY KEY (scope_key, flush_id)
-                );
                 CREATE TABLE IF NOT EXISTS committed_intervals (
                     scope_key TEXT NOT NULL,
                     topic TEXT NOT NULL,
@@ -1445,17 +1439,20 @@ class RecoveryLedger:
         *,
         published_copies: Iterable[PublishedCopy | StagedPlanCopy | Sequence[Any]] | None = None,
     ) -> None:
-        """Mark an attempt committed and credit ONLY the proven published copies.
+        """Mark an attempt committed and credit ONLY its exact submitted copy set.
 
-        A range does not imply its deliveries were published: filters,
-        malformed values and unplaceable groups can drop rows before the
-        sink sees them.  Ordinary recovery attempts name exact four-field
-        ``(topic, partition, offset, copy_id)`` published copies; staged
-        attempts require full six-field ``(topic, partition, offset, team_id,
-        source_id, copy_id)`` entries matching the durable staged plan. Every
-        expected copy in the attempt ranges must be either published or carry
-        a verified non-commit outcome (excluded, outside selection, already
-        handled, rejected); an expired temporary exclusion leaves the
+        The durable ``planned_copies_json`` (and full staged plan for staged
+        attempts) frozen before submission is the exact payload copy set
+        bound into the commit key. A receipt under that key proves that exact
+        set was published atomically; a caller cannot substitute a different
+        subset after the fact. Ordinary recovery attempts name four-field
+        ``(topic, partition, offset, copy_id)`` copies; staged attempts
+        require full six-field ``(topic, partition, offset, team_id,
+        source_id, copy_id)`` entries matching the durable staged plan, with
+        verified duplicate deliveries handled separately. Every delivered
+        copy in the attempt ranges must be either in the exact published set
+        or carry a verified non-commit outcome (excluded, outside selection,
+        already handled, rejected); an expired temporary exclusion leaves the
         checkpoint blocked until fresh evidence arrives instead of rolling
         back a sibling copy's publication proof. Anything else unaccounted
         fails closed and credits nothing.
@@ -1498,32 +1495,50 @@ class RecoveryLedger:
             if state not in _OPEN_FLUSH_STATES:
                 raise ValueError(f"flush attempt {attempt.flush_id} has invalid state {state!r}")
             if stored_staged_plan:
-                try:
-                    published_staged = _normalize_staged_plan(published_copies)
-                except (TypeError, ValueError) as exc:
-                    raise UnsupportedRecoveryTransformError(
-                        "staged recovery publication requires full (topic, partition, offset, team_id, "
-                        "source_id, copy_id) copies matching the staged plan"
-                    ) from exc
+                staged_by_delivery = {entry.delivery_key: entry for entry in stored_staged_plan}
+                handled_delivery_keys = {_copy_delivery_key(duplicate) for duplicate, _ in stored_handled}
+                expected_published_staged = tuple(
+                    entry for entry in stored_staged_plan if entry.delivery_key not in handled_delivery_keys
+                )
+                if published_copies is None:
+                    published_staged = expected_published_staged
+                else:
+                    try:
+                        published_staged = _normalize_staged_plan(published_copies)
+                    except (TypeError, ValueError) as exc:
+                        raise UnsupportedRecoveryTransformError(
+                            "staged recovery publication requires full (topic, partition, offset, team_id, "
+                            "source_id, copy_id) copies matching the staged plan"
+                        ) from exc
                 published = tuple(entry.projection for entry in published_staged)
                 plan_entries: tuple[PublishedCopy | StagedPlanCopy, ...] = stored_staged_plan
                 plan_identity_ids = {_staged_plan_key(entry) for entry in stored_staged_plan}
                 published_identity_ids = {_staged_plan_key(entry) for entry in published_staged}
-                staged_by_delivery = {entry.delivery_key: entry for entry in stored_staged_plan}
                 validation_entries: tuple[PublishedCopy | StagedPlanCopy, ...] = published_staged
+                expected_published_identity_ids = {_staged_plan_key(entry) for entry in expected_published_staged}
             else:
-                try:
-                    published = _normalize_published_copies(published_copies)
-                except (TypeError, ValueError) as exc:
-                    raise UnsupportedRecoveryTransformError(
-                        "ordinary recovery publication requires four-field published copies"
-                    ) from exc
+                handled_delivery_keys = {_copy_delivery_key(duplicate) for duplicate, _ in stored_handled}
+                expected_published = tuple(
+                    entry for entry in stored_plan if _copy_delivery_key(entry) not in handled_delivery_keys
+                )
+                if published_copies is None:
+                    published = expected_published
+                else:
+                    try:
+                        published = _normalize_published_copies(published_copies)
+                    except (TypeError, ValueError) as exc:
+                        raise UnsupportedRecoveryTransformError(
+                            "ordinary recovery publication requires four-field published copies"
+                        ) from exc
                 published_staged = ()
                 plan_entries = stored_plan
                 plan_identity_ids = {_copy_delivery_key(entry) for entry in stored_plan}
                 published_identity_ids = {_copy_delivery_key(entry) for entry in published}
                 staged_by_delivery = {}
                 validation_entries = published
+                expected_published_identity_ids = {
+                    _copy_delivery_key(entry) for entry in expected_published
+                }
             published_ids = {_copy_delivery_key(copy) for copy in published}
             for copy in validation_entries:
                 identity_key = _staged_plan_key(copy) if stored_staged_plan else _copy_delivery_key(copy)
@@ -1546,6 +1561,11 @@ class RecoveryLedger:
                 ).fetchone()
                 if delivery is None or copy.copy_id not in json.loads(delivery[0]):
                     raise ValueError(f"published copy {copy!r} is not an expected copy of a delivered record")
+            if published_identity_ids != expected_published_identity_ids:
+                raise UnsupportedRecoveryTransformError(
+                    f"published copies for flush {attempt.flush_id} do not match the exact submitted copy set "
+                    "bound into its commit key; refusing to credit a subset"
+                )
             handled_ids: set[tuple[str, int, int, str]] = set()
             handled_identity_ids: set[tuple[Any, ...]] = set()
             for duplicate, committed in stored_handled:
@@ -1646,15 +1666,6 @@ class RecoveryLedger:
                 "UPDATE flushes SET state = 'committed', resolved_at = ? WHERE flush_id = ?",
                 (now, attempt.flush_id),
             )
-            recorded_publication = published_staged if stored_staged_plan else published
-            conn.execute(
-                """
-                INSERT INTO flush_publications (scope_key, flush_id, copies_json)
-                VALUES (?, ?, ?)
-                ON CONFLICT(scope_key, flush_id) DO UPDATE SET copies_json = excluded.copies_json
-                """,
-                (token.scope.key, attempt.flush_id, json.dumps([c.to_wire() for c in recorded_publication])),
-            )
             # Committed intervals cover only positions with a proven
             # published copy, never an unproven hole inside the flush's
             # planned range.
@@ -1731,80 +1742,6 @@ class RecoveryLedger:
                     now=now,
                 )
 
-    def record_published_copies(
-        self,
-        token: OwnershipToken,
-        attempt: FlushAttempt,
-        published_copies: Iterable[PublishedCopy | StagedPlanCopy | Sequence[Any]],
-    ) -> None:
-        with self._tx() as conn:
-            self._require_owner(conn, token)
-            row = conn.execute(
-                "SELECT state, planned_copies_json, staged_plan_json FROM flushes WHERE flush_id = ? AND scope_key = ?",
-                (attempt.flush_id, token.scope.key),
-            ).fetchone()
-            if row is None:
-                raise ValueError(f"unknown flush attempt {attempt.flush_id}")
-            if row[0] in {"committed", "aborted"}:
-                raise ValueError(f"flush attempt {attempt.flush_id} is already {row[0]}")
-            planned = _normalize_published_copies(json.loads(row[1] or "[]"))
-            staged_plan = _normalize_staged_plan(json.loads(row[2] or "[]"))
-            if staged_plan:
-                try:
-                    published_staged = _normalize_staged_plan(published_copies)
-                except (TypeError, ValueError) as exc:
-                    raise UnsupportedRecoveryTransformError(
-                        "staged recovery publication requires full (topic, partition, offset, team_id, "
-                        "source_id, copy_id) copies matching the staged plan"
-                    ) from exc
-                plan_ids = {_staged_plan_key(entry) for entry in staged_plan}
-                for entry in published_staged:
-                    if _staged_plan_key(entry) not in plan_ids:
-                        raise UnsupportedRecoveryTransformError(
-                            f"published copy {entry!r} is not in the durable publication plan for flush "
-                            f"{attempt.flush_id}; refusing to record it"
-                        )
-                recorded = published_staged
-            else:
-                try:
-                    published = _normalize_published_copies(published_copies)
-                except (TypeError, ValueError) as exc:
-                    raise UnsupportedRecoveryTransformError(
-                        "ordinary recovery publication requires four-field published copies"
-                    ) from exc
-                plan_ids = {_copy_delivery_key(copy) for copy in planned}
-                for copy in published:
-                    if _copy_delivery_key(copy) not in plan_ids:
-                        raise UnsupportedRecoveryTransformError(
-                            f"published copy {copy!r} is not in the durable publication plan for flush "
-                            f"{attempt.flush_id}; refusing to record it"
-                        )
-                recorded = published
-            conn.execute(
-                """
-                INSERT INTO flush_publications (scope_key, flush_id, copies_json)
-                VALUES (?, ?, ?)
-                ON CONFLICT(scope_key, flush_id) DO UPDATE SET copies_json = excluded.copies_json
-                """,
-                (token.scope.key, attempt.flush_id, json.dumps([c.to_wire() for c in recorded])),
-            )
-
-    def published_copies(
-        self,
-        scope_key: str,
-        flush_id: str,
-        *,
-        staged: bool = False,
-    ) -> tuple[PublishedCopy | StagedPlanCopy, ...] | None:
-        row = self._conn.execute(
-            "SELECT copies_json FROM flush_publications WHERE scope_key = ? AND flush_id = ?",
-            (scope_key, flush_id),
-        ).fetchone()
-        if row is None:
-            return None
-        value = json.loads(row[0] or "[]")
-        return _normalize_staged_plan(value) if staged else _normalize_published_copies(value)
-
     def mark_submitted(self, token: OwnershipToken, attempt: FlushAttempt) -> None:
         """Record that the catalog commit call is about to be issued.
 
@@ -1812,11 +1749,15 @@ class RecoveryLedger:
         (``preparing``: no commit request exists, so a replacement may abort
         and retry) from an uncertain submission (``uncertain``: a request may
         have reached the catalog and must be reconciled against its receipt).
+        Before transitioning it verifies that the commit key binds the
+        durable exact submitted copy set, so a receipt can only credit the
+        payload copies frozen before submission.
         """
         with self._tx() as conn:
             self._require_owner(conn, token)
             row = conn.execute(
-                "SELECT state, ranges_json, planned_copies_json FROM flushes WHERE flush_id = ? AND scope_key = ?",
+                "SELECT state, ranges_json, planned_copies_json, staged_plan_json, commit_key FROM flushes "
+                "WHERE flush_id = ? AND scope_key = ?",
                 (attempt.flush_id, token.scope.key),
             ).fetchone()
             if row is None:
@@ -1827,8 +1768,20 @@ class RecoveryLedger:
             if state != STATE_PREPARING:
                 raise ValueError(f"flush attempt {attempt.flush_id} is already {state}")
             planned = _normalize_published_copies(json.loads(row[2] or "[]"))
+            staged_plan = _normalize_staged_plan(json.loads(row[3] or "[]"))
             self._require_planned_copies_finalizable(conn, token.scope.key, planned)
             ranges = tuple(OffsetRange.from_wire(x) for x in json.loads(row[1]))
+            if staged_plan:
+                if not isinstance(row[4], str) or not row[4]:
+                    raise UnsupportedRecoveryTransformError(
+                        f"staged flush attempt {attempt.flush_id} is missing its plan-bound commit key; "
+                        "refusing to submit"
+                    )
+            elif not commit_key_matches_plan(token.scope, ranges, planned, row[4]):
+                raise UnsupportedRecoveryTransformError(
+                    f"flush attempt {attempt.flush_id} commit key does not bind its exact submitted copy set; "
+                    "refusing to submit"
+                )
             for competing_state in (STATE_PREPARING, STATE_UNCERTAIN, "unproven"):
                 overlap = self._state_overlap(
                     conn,
@@ -2499,6 +2452,11 @@ class RecoveryLedger:
         now = self._now()
         with self._tx() as conn:
             self._require_owner(conn, token)
+            if copy_id and self._copy_in_submitted_plan(conn, token.scope.key, topic, partition, offset, copy_id):
+                raise OutcomeConflictError(
+                    f"copy {copy_id!r} at {topic}:{partition}:{offset} belongs to a submitted flush plan; "
+                    f"refusing to record outcome {outcome!r}"
+                )
             if outcome == "already_handled":
                 delivery = conn.execute(
                     """
@@ -2914,10 +2872,6 @@ class RecoveryLedger:
                 (r.topic, r.partition) in checkpoints and checkpoints[(r.topic, r.partition)] > r.last for r in ranges
             ):
                 conn.execute("DELETE FROM flushes WHERE flush_id = ?", (flush_id,))
-                conn.execute(
-                    "DELETE FROM flush_publications WHERE scope_key = ? AND flush_id = ?",
-                    (scope_key, flush_id),
-                )
 
     def _advance_partition_checkpoint(
         self,
@@ -3312,15 +3266,10 @@ class RecoveryController:
                             f"pending flush {attempt.flush_id} has a commit key that is not bound to its "
                             "recovery publication plan; refusing to credit a reused receipt"
                         )
-                    persisted = self.ledger.published_copies(
-                        self.scope.key,
-                        attempt.flush_id,
-                        staged=bool(attempt.staged_plan),
-                    )
                     self.ledger.mark_committed(
                         self.token,
                         attempt,
-                        published_copies=persisted if persisted is not None else attempt.published_plan_copies,
+                        published_copies=attempt.published_plan_copies,
                     )
                     self.ledger.advance_checkpoints(
                         self.token,
@@ -3361,15 +3310,6 @@ class RecoveryController:
             exact=exact,
         )
 
-    def record_published_copies(
-        self,
-        attempt: FlushAttempt,
-        published_copies: Iterable[PublishedCopy | Sequence[Any]],
-    ) -> None:
-        if self.token is None:
-            raise RuntimeError("recovery controller is not bound to a destination scope")
-        self.ledger.record_published_copies(self.token, attempt, published_copies)
-
     def commit_flush(
         self,
         attempt: FlushAttempt,
@@ -3381,8 +3321,19 @@ class RecoveryController:
         self.ledger.mark_committed(self.token, attempt, published_copies=published_copies)
 
     def mark_submitted(self, attempt: FlushAttempt) -> None:
-        if self.token is None:
+        if self.token is None or self.scope is None:
             raise RuntimeError("recovery controller is not bound to a destination scope")
+        if attempt.staged_plan and not commit_key_matches_sink(
+            self.sink,
+            self.scope,
+            attempt.ranges,
+            attempt.key_plan,
+            attempt.commit_key,
+        ):
+            raise UnsupportedRecoveryTransformError(
+                f"staged flush attempt {attempt.flush_id} commit key does not bind its exact submitted copy set; "
+                "refusing to submit"
+            )
         self.ledger.mark_submitted(self.token, attempt)
 
     def abort_flush(self, attempt: FlushAttempt, *, verified_not_committed: bool = False) -> None:
