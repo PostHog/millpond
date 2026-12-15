@@ -1375,18 +1375,30 @@ def staged_evidence_digest(
     keys or changing an explicit null does. ``None`` is a distinct value for
     both the presence marker and the clock.
     """
-    encoded_rows: list[bytes] = []
+    rows: list[tuple[tuple[str, ...], str, str]] = []
     for key_fields, version, clock in entries:
-        fields = [_evidence_field(b"s" + str(value).encode("utf-8")) for value in key_fields]
-        version_bytes = b"n" if version is None else b"i" + str(version).encode("ascii")
-        fields.append(_evidence_field(version_bytes))
-        fields.append(_evidence_field(_evidence_clock(clock)))
-        encoded_rows.append(b"".join(fields))
-    encoded_rows.sort()
+        values = tuple(str(value) for value in key_fields)
+        version_token = "n" if version is None else "i" + str(version)
+        clock_token = _evidence_clock(clock).decode("ascii")
+        rows.append((values, version_token, clock_token))
+
+    def sort_key(row: tuple[tuple[str, ...], str, str]):
+        values, version_token, clock_token = row
+        fields = tuple((1 + len(value.encode("utf-8")), "s", value) for value in values)
+        return fields + (
+            (len(version_token), version_token[0], version_token[1:]),
+            (len(clock_token), clock_token[0], clock_token[1:]),
+        )
+
+    rows.sort(key=sort_key)
     digest = hashlib.sha256()
     digest.update(b"staged-evidence-v2\0")
-    digest.update(len(encoded_rows).to_bytes(8, "big"))
-    for row in encoded_rows:
+    digest.update(len(rows).to_bytes(8, "big"))
+    for values, version_token, clock_token in rows:
+        fields = [_evidence_field(b"s" + value.encode("utf-8")) for value in values]
+        fields.append(_evidence_field(version_token.encode("ascii")))
+        fields.append(_evidence_field(clock_token.encode("ascii")))
+        row = b"".join(fields)
         digest.update(len(row).to_bytes(8, "big"))
         digest.update(row)
     return digest.hexdigest()

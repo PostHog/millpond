@@ -3062,6 +3062,7 @@ class TestHoglakeCommitReconciliation:
         sink._required_column_types = {}
         sink._prepared = {"appends": [{"expected_table_uuid": "gen-1"}]}
         sink._prepared_offsets = (("events", 0, 10, 10),)
+        sink._prepared_reused_key = None
         sink._prepared_sends = 0
 
         def commit(*, on_commit_submit=None, expected_table_uuid=None):

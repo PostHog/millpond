@@ -2280,6 +2280,7 @@ class HoglakeSink:
         self._prepared_offsets: tuple | None = None
         self._prepared_evidence_digest: str | None = None
         self._prepared_evidence_entries: dict[tuple[object, ...], tuple[int | None, datetime | None]] | None = None
+        self._prepared_reused_key: str | None = None
         # How many times this payload has been sent. >1 on success means
         # the commit was RESOLVED BY REPLAY: the server either answered
         # from its receipt or applied it now, and either way the rows
@@ -3001,6 +3002,16 @@ class HoglakeSink:
             if commit_key is not None and self._prepared.get("idempotency_key") != commit_key:
                 self._discard_prepared("superseded by a different staged commit key", reason="superseded")
             else:
+                if (
+                    self._prepared_reused_key is not None
+                    and self._prepared_reused_key == self._prepared.get("idempotency_key")
+                ):
+                    current_digest = evidence_digest if evidence_digest is not None else self._prepared_evidence_digest
+                    return self._accept_already_published(
+                        self._prepared,
+                        self._prepared["appends"][0]["files"],
+                        evidence_digest=current_digest,
+                    )
                 if commit_key is not None and evidence_digest != self._prepared_evidence_digest:
                     raise HoglakeSinkError(
                         "prepared staged payload was built from different receipt evidence than this retry; "
@@ -4879,7 +4890,13 @@ class HoglakeSink:
             staged_evidence_changed=True,
         )
 
-    def _accept_already_published(self, payload: dict, files: list) -> int:
+    def _accept_already_published(
+        self,
+        payload: dict,
+        files: list,
+        *,
+        evidence_digest: str | None = None,
+    ) -> int:
         """The receipt exists and our request is not the one it was
         written for. Decide whether that means the rows are in the lake.
 
@@ -4953,11 +4970,35 @@ class HoglakeSink:
         offsets advance over whichever publication landed first, and the
         warning below names the key so it can be traced.
         """
+        self._prepared_reused_key = payload["idempotency_key"]
         if self._prepared_evidence_digest is not None:
+            comparison_digest = evidence_digest if evidence_digest is not None else self._prepared_evidence_digest
             self._publication_evidence_matches(
                 payload["idempotency_key"],
-                self._prepared_evidence_digest,
+                comparison_digest,
             )
+            pinned_uuid = (payload.get("appends") or [{}])[0].get("expected_table_uuid")
+            if isinstance(pinned_uuid, str) and pinned_uuid:
+                live_after_evidence = self._live_destination_table_uuid()
+                if live_after_evidence is None:
+                    raise HoglakeSinkError(
+                        "live destination table is missing after verifying staged publication evidence for "
+                        f"table_uuid {pinned_uuid}; refusing to advance offsets",
+                        generation_changed=True,
+                    )
+                if live_after_evidence != pinned_uuid:
+                    log.warning(
+                        "Live destination table changed from %s to %s while verifying staged publication evidence; "
+                        "refusing to advance offsets",
+                        pinned_uuid,
+                        live_after_evidence,
+                    )
+                    self.reset_caches()
+                    raise HoglakeSinkError(
+                        f"destination table generation changed from {pinned_uuid} to {live_after_evidence} "
+                        "while verifying staged publication evidence; refusing to advance offsets",
+                        generation_changed=True,
+                    )
         self._last_write_replayed = True
         log.warning(
             "Kafka offsets for this flush were already published to %s.%s under a different "
@@ -5008,6 +5049,7 @@ class HoglakeSink:
         self._prepared_offsets = None
         self._prepared_evidence_digest = None
         self._prepared_evidence_entries = None
+        self._prepared_reused_key = None
         self._prepared_sends = 0
         self._prepared_variant = None
         self._prepared_skipped = None
