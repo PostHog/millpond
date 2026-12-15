@@ -343,6 +343,26 @@ class TestStagedConversion:
         assert result.table is not None
         assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["s1"]
 
+    def test_memory_budget_treats_literal_and_escaped_unicode_equally(self, monkeypatch):
+        prefix = (
+            b'{"uuid":"11111111-1111-1111-1111-111111111111","event":"e","team_id":7,'
+            b'"source_id":"s","copy_id":"c","properties":{"blob":"'
+        )
+        literal = prefix + b"a" * 100_000 + "é".encode() + b'"}}'
+        escaped = prefix + b"a" * 100_000 + b"\\u00e9" + b'"}}'
+        monkeypatch.setattr(staged, "MAX_STAGED_CONVERSION_MEMORY_BYTES", 350_000)
+
+        for message in (literal, escaped):
+            accepted = staged.convert([message])
+            assert accepted.rejections == (None,)
+            assert accepted.table is not None
+            assert accepted.table.num_rows == 1
+
+        monkeypatch.setattr(staged, "MAX_STAGED_CONVERSION_MEMORY_BYTES", 200_000)
+        for message in (literal, escaped):
+            rejected = staged.convert([message])
+            assert rejected.rejections == (staged.REASON_UNSUPPORTED_PAYLOAD,)
+
     def test_raw_numeric_uuid_rounding_is_rejected_before_publication(self):
         result = staged.convert([b'{"uuid":9007199254740995.0,"team_id":7,"source_id":"s1","copy_id":"c1"}'])
 

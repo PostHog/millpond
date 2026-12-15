@@ -751,14 +751,6 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
         if not scan_failed and json_allocations + allocations > MAX_STAGED_JSON_ALLOCATIONS:
             rejections.append(REASON_UNSUPPORTED_PAYLOAD)
             continue
-        if not scan_failed and not raw_json.isascii():
-            # A non-ASCII string costs up to four bytes per code point in
-            # CPython, and flattening nested values creates a second copy
-            # while the parsed objects live. Reject the obviously over-budget
-            # case before materializing those two representations.
-            if conversion_memory_bytes + 9 * len(raw_json) > MAX_STAGED_CONVERSION_MEMORY_BYTES:
-                rejections.append(REASON_UNSUPPORTED_PAYLOAD)
-                continue
         parsed = arrow_converter.parse_message_raw(raw_json)
         if parsed is None:
             rejections.append(REASON_JSON_PARSE)

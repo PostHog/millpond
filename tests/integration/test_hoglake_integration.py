@@ -2807,6 +2807,169 @@ class TestStagedSink:
         assert rows["null-clock"]["inserted_at"] is None
         assert [row["_source_inserted_at_version"] for row in rows.values()] == [1, 1, 1]
 
+    def test_contradictory_evidence_after_lost_commit_response_never_advances_offsets(self, hog_stack, client):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        conversion = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-1",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                )
+            ]
+        )
+        assert conversion.table is not None
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        lookup_calls = []
+
+        def lookup(keys):
+            lookup_calls.append(tuple(keys))
+            inserted_at = None if len(lookup_calls) == 1 else clock
+            return [
+                staged.Receipt(
+                    int(key.team_id),
+                    key.target_generation,
+                    key.source_id,
+                    key.copy_id,
+                    inserted_at,
+                    1,
+                )
+                for key in keys
+            ]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        offsets = (("events_json", 0, 0, 0),)
+        http = inner._client._http
+        real = http.request
+        state = {"dropped": False, "posts": 0}
+
+        def request(method, url, **kwargs):
+            response = real(method, url, **kwargs)
+            if method == "POST" and "/commit" in str(url):
+                state["posts"] += 1
+                if not state["dropped"]:
+                    state["dropped"] = True
+                    raise httpx.ReadTimeout("response lost in transit", request=response.request)
+            return response
+
+        http.request = request
+        try:
+            with pytest.raises(httpx.ReadTimeout):
+                sink.write(conversion.table, kafka_offsets=offsets, trigger="size")
+            assert state["dropped"] is True
+            assert state["posts"] == 1
+            assert inner._prepared is not None
+            assert _record_count(client, cfg) == 1
+
+            with pytest.raises(staged.StagingEvidenceHeld):
+                sink.write(conversion.table, kafka_offsets=offsets, trigger="size")
+            assert len(lookup_calls) == 2
+            assert state["posts"] == 1
+            assert inner._prepared is not None
+            assert _record_count(client, cfg) == 1
+
+            kafka = MagicMock()
+            with pytest.raises(staged.StagingEvidenceHeld):
+                _flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    conversion.table,
+                    conversion.table.nbytes,
+                    1,
+                    {("events_json", 0): (0, 0)},
+                    1.0,
+                )
+            kafka.commit.assert_not_called()
+            assert len(lookup_calls) == 3
+            assert state["posts"] == 1
+            assert inner._prepared is not None
+            assert _record_count(client, cfg) == 1
+        finally:
+            inner.close()
+
+    def test_fresh_process_rebuilt_registration_verifies_stored_evidence(self, hog_stack, client):
+        cfg = _fresh()
+        conversion = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-1",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                )
+            ]
+        )
+        assert conversion.table is not None
+        clock_a = datetime(2026, 3, 1, tzinfo=UTC)
+        clock_b = datetime(2026, 3, 2, tzinfo=UTC)
+        offsets = (("events_json", 0, 0, 0),)
+
+        first = HoglakeSink(cfg)
+        first_sink = staged.StagedSink(
+            first,
+            receipt_lookup=lambda keys: [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock_a, 1)
+                for key in keys
+            ],
+        )
+        http = first._client._http
+        real = http.request
+        state = {"dropped": False}
+
+        def request(method, url, **kwargs):
+            response = real(method, url, **kwargs)
+            if method == "POST" and "/commit" in str(url) and not state["dropped"]:
+                state["dropped"] = True
+                raise httpx.ReadTimeout("response lost in transit", request=response.request)
+            return response
+
+        http.request = request
+        try:
+            with pytest.raises(httpx.ReadTimeout):
+                first_sink.write(conversion.table, kafka_offsets=offsets, trigger="size")
+        finally:
+            first.close()
+        assert state["dropped"] is True
+        assert _record_count(client, cfg) == 1
+
+        fresh = HoglakeSink(cfg)
+        fresh_sink = staged.StagedSink(
+            fresh,
+            receipt_lookup=lambda keys: [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock_b, 1)
+                for key in keys
+            ],
+        )
+        kafka = MagicMock()
+        try:
+            with pytest.raises(staged.StagingEvidenceHeld):
+                _flush(
+                    fresh_sink,
+                    cfg,
+                    kafka,
+                    conversion.table,
+                    conversion.table.nbytes,
+                    1,
+                    {("events_json", 0): (0, 0)},
+                    1.0,
+                )
+        finally:
+            fresh.close()
+
+        kafka.commit.assert_not_called()
+        rows = _read_all(client, cfg)
+        assert rows.num_rows == 1
+        assert rows.column("inserted_at").to_pylist() == [clock_a]
+
     def test_mixed_conversion_rejections_hold_before_publication_and_offset_commit(self, hog_stack, client):
         cfg = _fresh()
         inner = HoglakeSink(cfg)
