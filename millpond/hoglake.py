@@ -1057,6 +1057,28 @@ def _is_answered_refusal(exc: BaseException) -> bool:
     return isinstance(exc, HoglakeError) and exc.status_code in (409, 410, 422)
 
 
+def validate_commit_receipt(receipt: object, *, expected_operation_id: str) -> bool:
+    """Validate the required fields of a durable commit receipt response.
+
+    The server's CommitReceiptDto requires ``operation_id``,
+    ``snapshot_id`` and ``schema_version``.  A 200 with a non-object
+    body, missing fields or a different operation id is malformed or
+    belongs to another commit and must not prove this flush landed.
+    """
+    if not isinstance(receipt, dict):
+        return False
+    operation_id = receipt.get("operation_id")
+    if not isinstance(operation_id, str) or operation_id != expected_operation_id:
+        return False
+    snapshot_id = receipt.get("snapshot_id")
+    if isinstance(snapshot_id, bool) or not isinstance(snapshot_id, int) or snapshot_id < 0:
+        return False
+    schema_version = receipt.get("schema_version")
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version < 0:
+        return False
+    return True
+
+
 # How many orphan uris one warning line will carry. The fanout is one
 # file per observed partition tuple, so a `team_id`-partitioned flush can
 # orphan hundreds at once and the whole list would be the log line. The
@@ -2528,12 +2550,13 @@ class HoglakeSink:
     def reconcile_commit(self, scope: DestinationScope, attempt) -> str:
         """Look up a durable hoglake commit receipt for an outstanding flush.
 
-        Only a 200 proves the commit landed.  A 404 is ambiguous: the
-        original request may still be in flight or its receipt may have
-        expired under catalog retention, so it is reported as ``unknown``
-        and the replacement writer waits rather than marking the attempt
-        aborted.  A server without ``idempotent-append-v1`` cannot answer,
-        so its outcome is unknown too.
+        Only a valid 200 receipt proves the commit landed. A 404 is
+        ambiguous: the original request may still be in flight or its
+        receipt may have expired under catalog retention, so it is
+        reported as ``unknown`` and the replacement writer waits rather
+        than marking the attempt aborted. A server without
+        ``idempotent-append-v1`` cannot answer, so its outcome is unknown
+        too, and a malformed 200 response fails closed the same way.
         """
         key = attempt.commit_key
         if key is None:
@@ -2546,15 +2569,13 @@ class HoglakeSink:
         path = f"/catalogs/{quote(self._cfg.hoglake_catalog, safe='')}/commit/receipts/{quote(key, safe='')}"
         try:
             receipt = self._client._request("GET", path)
-            if isinstance(receipt, dict):
-                operation_id = receipt.get("operation_id")
-                if operation_id is not None and str(operation_id) != key:
-                    log.warning(
-                        "Commit receipt for idempotency key %s carries operation_id %s; refusing to credit it",
-                        key,
-                        operation_id,
-                    )
-                    return "unknown"
+            if not validate_commit_receipt(receipt, expected_operation_id=key):
+                log.warning(
+                    "Commit receipt for idempotency key %s is malformed or belongs to another operation; "
+                    "refusing to credit it",
+                    key,
+                )
+                return "unknown"
             return "committed"
         except NotFoundError:
             log.warning(

@@ -1332,7 +1332,11 @@ class TestHoglakeCommitReconciliation:
         sink = self._sink()
         scope = DestinationScope("hoglake:cat:ns:events", "uuid-1", "uuid-1", "events")
         attempt = MagicMock(commit_key="11111111-1111-5111-8111-111111111111")
-        sink._client._request.return_value = {"operation_id": attempt.commit_key}
+        sink._client._request.return_value = {
+            "operation_id": attempt.commit_key,
+            "snapshot_id": 7,
+            "schema_version": 1,
+        }
         assert sink.reconcile_commit(scope, attempt) == "committed"
         assert sink._client._request.call_args.args[0] == "GET"
         assert sink._client._request.call_args.args[1] == (
@@ -1388,7 +1392,35 @@ class TestHoglakeCommitReconciliation:
         sink = self._sink()
         scope = DestinationScope("hoglake:cat:ns:events", "uuid-1", "uuid-1", "events")
         attempt = MagicMock(commit_key="11111111-1111-5111-8111-111111111111")
-        sink._client._request.return_value = {"operation_id": "22222222-2222-5222-8222-222222222222"}
+        sink._client._request.return_value = {
+            "operation_id": "22222222-2222-5222-8222-222222222222",
+            "snapshot_id": 7,
+            "schema_version": 1,
+        }
+        assert sink.reconcile_commit(scope, attempt) == "unknown"
+
+    @pytest.mark.parametrize(
+        "receipt",
+        [
+            None,
+            [],
+            "committed",
+            {},
+            {"operation_id": None, "snapshot_id": 7, "schema_version": 1},
+            {"operation_id": "11111111-1111-5111-8111-111111111111", "schema_version": 1},
+            {"operation_id": "11111111-1111-5111-8111-111111111111", "snapshot_id": 7},
+            {"operation_id": "11111111-1111-5111-8111-111111111111", "snapshot_id": "7", "schema_version": 1},
+            {"operation_id": "11111111-1111-5111-8111-111111111111", "snapshot_id": True, "schema_version": 1},
+            {"operation_id": "11111111-1111-5111-8111-111111111111", "snapshot_id": -1, "schema_version": 1},
+            {"operation_id": "11111111-1111-5111-8111-111111111111", "snapshot_id": 7, "schema_version": None},
+            {"operation_id": "11111111-1111-5111-8111-111111111111", "snapshot_id": 7, "schema_version": True},
+        ],
+    )
+    def test_malformed_receipt_is_unknown(self, receipt):
+        sink = self._sink()
+        scope = DestinationScope("hoglake:cat:ns:events", "uuid-1", "uuid-1", "events")
+        attempt = MagicMock(commit_key="11111111-1111-5111-8111-111111111111")
+        sink._client._request.return_value = receipt
         assert sink.reconcile_commit(scope, attempt) == "unknown"
 
     def test_write_rejects_prepared_payload_pinned_to_another_generation(self):

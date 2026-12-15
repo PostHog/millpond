@@ -2875,6 +2875,53 @@ class TestRecoveryLedgerLive:
         assert len(ledger.pending_flushes(scope)) == 1
         ledger.close()
 
+    def test_malformed_receipt_blocks_replacement_without_checkpoint_advance(self, hog_stack, client, tmp_path):
+        from unittest.mock import patch
+
+        from millpond.recovery import PublishedCopy, ReconciliationPending, RecoveryController, RecoveryLedger
+
+        cfg = _fresh()
+        batch = _batch(2)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        sink = HoglakeSink(cfg)
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            ctrl.record_deliveries([(topic, 0, 0), (topic, 0, 1)])
+            scope = ctrl.ensure_bound(sink, batch.schema)
+            ranges = ((topic, 0, 0, 1),)
+            planned = [PublishedCopy(topic, 0, offset, f"{topic}:0:{offset}") for offset in (0, 1)]
+            key = sink.commit_key(scope, ranges, planned_copies=planned)
+            attempt = ctrl.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
+            ctrl.mark_submitted(attempt)
+            assert ctrl.checkpoint(topic, 0).committed_offset == 0
+        finally:
+            sink.close()
+
+        replacement = HoglakeSink(cfg)
+        original_request = replacement._client._request
+
+        def malformed_receipt_request(method, path, *args, **kwargs):
+            if "/commit/receipts/" in path:
+                return {}
+            return original_request(method, path, *args, **kwargs)
+
+        try:
+            with patch.object(replacement._client, "_request", side_effect=malformed_receipt_request):
+                with pytest.raises(ReconciliationPending):
+                    RecoveryController.open(state, replacement, "w2", reconcile_wait_s=0)
+        finally:
+            replacement.close()
+        ledger = RecoveryLedger(state)
+        try:
+            assert [a.state for a in ledger.pending_flushes(scope)] == ["uncertain"]
+            assert ledger.checkpoint(scope, topic, 0).committed_offset == 0
+            assert not ledger.is_committed(scope, topic, 0, 0)
+            assert not ledger.is_committed(scope, topic, 0, 1)
+        finally:
+            ledger.close()
+        assert _record_count(client, cfg) == 0
+
     def test_restart_after_hard_stop_during_preparation_aborts_and_retries(self, hog_stack, client, tmp_path):
         from millpond.recovery import PublishedCopy, RecoveryController
 
