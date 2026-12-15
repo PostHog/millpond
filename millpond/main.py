@@ -972,6 +972,23 @@ def _held_lag_positions(offsets: dict[tuple[str, int], tuple[int, int]]) -> list
     return [TopicPartition(topic, partition, first) for (topic, partition), (first, _last) in offsets.items()]
 
 
+def _staged_hold_lag_positions(
+    offsets: dict[tuple[str, int], tuple[int, int]],
+    deliveries: list[tuple[str, int, int]],
+) -> list[TopicPartition]:
+    """Lag positions while raw staged messages are held in conversion.
+
+    Report the earliest uncommitted offset for every affected partition,
+    including partitions that only exist in the held raw deliveries.
+    """
+    earliest = {key: first for key, (first, _last) in offsets.items()}
+    for topic, partition, offset in deliveries:
+        key = (topic, partition)
+        if key not in earliest or offset < earliest[key]:
+            earliest[key] = offset
+    return [TopicPartition(topic, partition, offset) for (topic, partition), offset in sorted(earliest.items())]
+
+
 def _flush_deadline(sink) -> tuple[float, float] | None:
     """(wall-clock budget for one flush, seconds to reserve per attempt),
     or None when this sink does not bound its flushes by the clock.
@@ -1417,6 +1434,14 @@ def main():
                     table = _convert_staged_buffer(staged_buffer, sink, cfg, offsets)
                 except sink_mod.FlushHeld as held:
                     hold.enter(kafka, held, now)
+                    if now - last_lag_sample >= _LAG_SAMPLE_INTERVAL_S:
+                        _update_lag_metrics(
+                            kafka,
+                            lag_admin,
+                            _staged_hold_lag_positions(offsets, staged_buffer.deliveries),
+                            cfg.auto_offset_reset,
+                        )
+                        last_lag_sample = now
                 else:
                     if table is not None and len(table) > 0:
                         append_staged(table)
@@ -1449,7 +1474,16 @@ def main():
                             try:
                                 table = _convert_staged_buffer(staged_buffer, sink, cfg, offsets)
                             except sink_mod.FlushHeld as held:
-                                hold.enter(kafka, held, time.monotonic())
+                                now = time.monotonic()
+                                hold.enter(kafka, held, now)
+                                if now - last_lag_sample >= _LAG_SAMPLE_INTERVAL_S:
+                                    _update_lag_metrics(
+                                        kafka,
+                                        lag_admin,
+                                        _staged_hold_lag_positions(offsets, staged_buffer.deliveries),
+                                        cfg.auto_offset_reset,
+                                    )
+                                    last_lag_sample = now
                                 continue
                             else:
                                 if table is not None and len(table) > 0:
@@ -1474,6 +1508,15 @@ def main():
                             metrics.records_skipped_total.labels(reason="json_parse").inc(skipped)
 
             if staged_mode and staged_buffer.held:
+                now = time.monotonic()
+                if now - last_lag_sample >= _LAG_SAMPLE_INTERVAL_S:
+                    _update_lag_metrics(
+                        kafka,
+                        lag_admin,
+                        _staged_hold_lag_positions(offsets, staged_buffer.deliveries),
+                        cfg.auto_offset_reset,
+                    )
+                    last_lag_sample = now
                 continue
 
             # Check flush triggers

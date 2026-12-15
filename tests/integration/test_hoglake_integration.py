@@ -3400,6 +3400,68 @@ class TestStagedSink:
         assert len(lookup_calls) == 1
         assert _record_count(client, cfg) == 1
 
+    def test_lost_commit_response_then_recreated_table_holds_without_commit(self, hog_stack, client):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        conversion = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-1",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                )
+            ]
+        )
+        assert conversion.table is not None
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        lookup_calls = []
+
+        def lookup(keys):
+            lookup_calls.append(tuple(keys))
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        offsets = {("events_json", 0): (0, 0)}
+        http = inner._client._http
+        real = http.request
+        state = {"dropped": False}
+
+        def request(method, url, **kwargs):
+            response = real(method, url, **kwargs)
+            if method == "POST" and "/commit" in str(url) and not state["dropped"]:
+                state["dropped"] = True
+                old_uuid = _table(client, cfg).table_uuid
+                _table(client, cfg).drop(**_EXTERNAL_DROP)
+                ns = client.catalog(cfg.hoglake_catalog).namespace(cfg.hoglake_namespace)
+                reborn = ns.create_table(
+                    cfg.hoglake_table,
+                    table_schema_for_batch(pa.table({"uuid": ["x"], "event": ["x"], "team_id": [7]}).schema),
+                )
+                assert reborn.table_uuid != old_uuid
+                raise httpx.ReadTimeout("response lost in transit", request=response.request)
+            return response
+
+        http.request = request
+        kafka = MagicMock()
+        try:
+            with pytest.raises(staged.StagingGenerationHeld):
+                _flush(sink, cfg, kafka, conversion.table, 100, 1, offsets, 1.0)
+            assert inner._prepared is not None
+        finally:
+            inner.close()
+
+        kafka.commit.assert_not_called()
+        assert state["dropped"] is True
+        assert len(lookup_calls) == 1
+        assert _record_count(client, cfg) == 0
+
     def test_failed_commit_send_before_publication_holds_when_evidence_expired(self, hog_stack, client):
         cfg = _fresh()
         inner = HoglakeSink(cfg)

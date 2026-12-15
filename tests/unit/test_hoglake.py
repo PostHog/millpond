@@ -8070,6 +8070,74 @@ class TestStagedPreparedReconciliation:
         assert catalog.commit_prepared.call_count == 1
         assert inner._prepared is None
 
+    @patch("millpond.main.time")
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
+    def test_lost_response_then_recreated_table_holds_without_commit(self, mock_metrics, mock_server, mock_time):
+        from millpond import main
+
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        recreated = "0e0b6c8e-0000-0000-0000-000000000099"
+        columns = self._columns()
+
+        def lost_response(*_args, **_kwargs):
+            _set_info(table, _FakeInfo(columns=tuple(columns), table_uuid=recreated))
+            table.table_uuid = recreated
+            raise httpx.ReadTimeout("response lost")
+
+        catalog.commit_prepared.side_effect = lost_response
+        lookup_calls = []
+
+        def lookup(keys):
+            lookup_calls.append(tuple(keys))
+            return [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        kafka = MagicMock()
+
+        with pytest.raises(staged.StagingGenerationHeld):
+            main._flush(
+                sink,
+                _cfg(),
+                kafka,
+                conversion.table,
+                100,
+                1,
+                {("events_json", 0): (0, 0)},
+                1.0,
+            )
+
+        kafka.commit.assert_not_called()
+        assert inner._prepared is not None
+        assert catalog.commit_prepared.call_count == 1
+        assert table.prepare_append_tables.call_count == 1
+        assert len(lookup_calls) == 1
+
+    def test_reconcile_prepared_missing_destination_does_not_create_table(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("response lost")]
+        conversion = self._conversion()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)],
+        )
+        offsets = (("events_json", 0, 0, 0),)
+
+        with pytest.raises(httpx.ReadTimeout):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        inner.reset_caches()
+        ns.table.side_effect = NotFoundError("missing", status_code=404)
+
+        with pytest.raises(hoglake.HoglakeSinkError, match="live destination table is missing"):
+            inner.reconcile_prepared(offsets)
+
+        ns.create_table.assert_not_called()
+        assert inner._prepared is not None
+
     def test_unknown_receipt_confirmation_fails_closed_without_resend(self):
         inner, client, catalog, ns, table = _sink(columns=self._columns())
         catalog.commit_prepared.side_effect = [httpx.ReadTimeout("response lost")]

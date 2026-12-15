@@ -16,13 +16,13 @@ from millpond import main as main_module
 from millpond import staged
 from millpond.main import (
     _RETRY_AFTER_MAX_S,
-    _StagedConversionBuffer,
     _build_sink,
     _convert_batch,
     _convert_staged_batch,
     _convert_staged_buffer,
     _flush,
     _sink_write_kwargs,
+    _StagedConversionBuffer,
     _update_lag_metrics,
     _write_with_retry,
 )
@@ -573,7 +573,7 @@ class _RecordingSink:
         self.closed = True
 
 
-def _run_staged_main(monkeypatch, polls, *, shutdown_on_call, flush_size, receipt_lookup=None):
+def _run_staged_main(monkeypatch, polls, *, shutdown_on_call, flush_size, receipt_lookup=None, lag_calls=None):
     handlers = {}
 
     def capture_signal(sig, handler):
@@ -617,7 +617,14 @@ def _run_staged_main(monkeypatch, polls, *, shutdown_on_call, flush_size, receip
     monkeypatch.setattr(main_module, "backpressure", MagicMock())
     monkeypatch.setattr(main_module, "include_values", MagicMock())
     monkeypatch.setattr(main_module, "_build_sink", lambda cfg, *, stream_identity=None: sink)
-    monkeypatch.setattr(main_module, "_update_lag_metrics", lambda *args, **kwargs: None)
+    if lag_calls is not None:
+
+        def record_lag(_kafka, _admin, positions, _reset):
+            lag_calls.append([(tp.topic, tp.partition, tp.offset) for tp in positions])
+
+        monkeypatch.setattr(main_module, "_update_lag_metrics", record_lag)
+    else:
+        monkeypatch.setattr(main_module, "_update_lag_metrics", lambda *args, **kwargs: None)
     monkeypatch.setattr(signal, "signal", capture_signal)
 
     assert main_module.main() == 0
@@ -889,6 +896,24 @@ class TestStagedMainWiring:
         assert inner.writes == []
         assert "held in conversion" in caplog.text
         assert "Skipping final flush" in caplog.text
+
+    def test_main_samples_lag_while_raw_conversion_is_held(self, monkeypatch):
+        monkeypatch.setattr(main_module.time, "monotonic", lambda: 100.0)
+        poll = [_StagedMessage("events_json", 0, 0, b"not json")]
+        lag_calls = []
+
+        kafka, inner = _run_staged_main(
+            monkeypatch,
+            [poll],
+            shutdown_on_call=2,
+            flush_size=10**9,
+            lag_calls=lag_calls,
+        )
+
+        assert kafka.commits == []
+        assert inner.writes == []
+        assert lag_calls
+        assert ("events_json", 0, 0) in lag_calls[0]
 
     def test_main_final_flush_holds_incompatible_poll_schemas_without_commit(self, monkeypatch, caplog):
         poll1 = [
@@ -2879,3 +2904,15 @@ class TestFlushHold:
 
         positions = {(tp.partition, tp.offset) for tp in _held_lag_positions({("t", 0): (5, 9), ("t", 3): (100, 140)})}
         assert positions == {(0, 5), (3, 100)}
+
+    def test_staged_hold_lag_uses_earliest_buffered_delivery_per_partition(self):
+        from millpond.main import _staged_hold_lag_positions
+
+        positions = {
+            (tp.topic, tp.partition, tp.offset)
+            for tp in _staged_hold_lag_positions(
+                {("t", 0): (5, 9)},
+                [("t", 0, 7), ("t", 0, 4), ("t", 2, 12), ("t", 2, 11)],
+            )
+        }
+        assert positions == {("t", 0, 4), ("t", 2, 11)}

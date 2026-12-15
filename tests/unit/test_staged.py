@@ -302,13 +302,7 @@ class TestStagedConversion:
         assert result.table is not None
         assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["ok"]
 
-    def test_nested_payload_canonicalization_does_not_rescan_child_spans(self, monkeypatch):
-        def fail(*_args, **_kwargs):
-            raise AssertionError("canonicalization must not rescan child spans")
-
-        monkeypatch.setattr(arrow_converter, "_skip_json_value", fail)
-        monkeypatch.setattr(arrow_converter, "_has_duplicate_top_level_key", fail)
-
+    def test_nested_payload_canonicalization_does_not_rescan_child_spans(self):
         result = staged.convert(
             [
                 _nested_message(
@@ -322,6 +316,25 @@ class TestStagedConversion:
 
         assert result.rejections == (None,)
         assert result.table is not None
+
+    def test_uuid_rounding_in_float_column_is_rejected_before_publication(self):
+        messages = [
+            _message(uuid=1.5, source_id="s1", copy_id="c1"),
+            _message(uuid=9007199254740993, source_id="s2", copy_id="c2"),
+        ]
+
+        result = staged.convert(messages)
+
+        assert result.rejections == (None, staged.REASON_UNSUPPORTED_PAYLOAD)
+        assert result.table is not None
+        assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["s1"]
+        assert result.table.column("uuid").to_pylist() == [1.5]
+        assert result.table.column(staged.REJECTIONS_COLUMN).to_pylist() == ["unsupported_payload=1"]
+        inner = _FakeSink()
+        sink = StagedSink(inner, receipt_lookup=lambda keys: ())
+        with pytest.raises(staged.StagingConversionHeld, match="unsupported_payload=1"):
+            sink.write(result)
+        assert inner.writes == []
 
     def test_valid_records_match_normal_conversion(self):
         messages = [

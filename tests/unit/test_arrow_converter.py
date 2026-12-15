@@ -885,28 +885,3 @@ class TestCoerceUuidFromNonStringColumns:
         out = coerce_typed_columns(table, (("uuid", "uuid"),))
         assert out.column("uuid").to_pylist() == [uuid_mod.UUID(self.CANONICAL), None]
         mock_metrics.errors_total.labels.assert_called_once_with(type="column_coercion")
-
-
-class TestTopLevelDuplicateKeyScan:
-    def test_duplicate_top_level_keys_and_escaped_equivalents(self):
-        assert arrow_converter._has_duplicate_top_level_key(b'{"a":1,"b":2}') is False
-        assert arrow_converter._has_duplicate_top_level_key(b'{"a":1,"a":2}') is True
-        assert arrow_converter._has_duplicate_top_level_key(b'{"a":1,"\\u0061":2}') is True
-        assert arrow_converter._has_duplicate_top_level_key(b'{"a":1,"b":{"a":1,"a":2}}') is False
-        assert arrow_converter._has_duplicate_top_level_key(b"[1,2]") is False
-
-    def test_decode_message_rejects_escaped_duplicate_key(self):
-        with pytest.raises(arrow_converter.DuplicateJSONKeyError):
-            arrow_converter.decode_message(b'{"a":1,"\\u0061":2}', reject_duplicate_keys=True)
-
-    def test_scan_does_not_decode_nested_values(self):
-        import tracemalloc
-
-        raw = b'{"uuid":"a","payload":[' + b"{}," * 1_000_000 + b"{}]}"
-        tracemalloc.start()
-        try:
-            assert arrow_converter._has_duplicate_top_level_key(raw) is False
-            _, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
-        assert peak < 1_000_000

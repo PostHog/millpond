@@ -2066,6 +2066,18 @@ class HoglakeSink:
             raise HoglakeSinkError("could not resolve hoglake table uuid after ensure")
         return self._table_uuid
 
+    def _live_destination_table_uuid(self) -> str | None:
+        """Read the current destination incarnation by name without creating it."""
+        table = self._table
+        try:
+            if table is None:
+                table = _namespace_handle(self._catalog, self._cfg.hoglake_namespace).table(self._cfg.hoglake_table)
+            info = table.info(totals=False)
+        except NotFoundError:
+            return None
+        table_uuid = getattr(info, "table_uuid", None)
+        return table_uuid if isinstance(table_uuid, str) and table_uuid else None
+
     def _prepared_receipt_status(self, key: str) -> str:
         """Read-only receipt state: confirmed, absent, malformed or unknown.
 
@@ -2118,6 +2130,27 @@ class HoglakeSink:
         if commit_key is not None and key != commit_key:
             return None
         if not isinstance(key, str) or not key:
+            return None
+        prepared_for = (self._prepared.get("appends") or [{}])[0].get("expected_table_uuid")
+        if not isinstance(prepared_for, str) or not prepared_for:
+            raise HoglakeSinkError(
+                f"prepared payload for idempotency key {key} has no table_uuid; "
+                "refusing to confirm its receipt or advance offsets"
+            )
+        live_uuid = self._live_destination_table_uuid()
+        if live_uuid is None:
+            raise HoglakeSinkError(
+                f"live destination table is missing; refusing to confirm prepared receipt for idempotency key {key}",
+                retryable=True,
+            )
+        if live_uuid != prepared_for:
+            log.warning(
+                "Prepared payload targets table_uuid %s, but live destination resolves to %s; "
+                "refusing to confirm its receipt",
+                prepared_for,
+                live_uuid,
+            )
+            self.reset_caches()
             return None
         status = self._prepared_receipt_status(key)
         if status == "absent":
