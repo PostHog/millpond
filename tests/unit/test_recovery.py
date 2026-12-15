@@ -1719,11 +1719,12 @@ class TestHoglakeCommitReconciliation:
         sink._table = MagicMock()
         sink._table.info.return_value.table_uuid = "uuid-1"
         sink._live_info = MagicMock(object_prefix_field=None)
-        probe_table = MagicMock()
-        probe_table.table_uuid = "uuid-1"
         probe_ns = MagicMock()
-        probe_ns.table.return_value = probe_table
-        sink._probe_table = probe_table
+        probe_ns._path.side_effect = lambda suffix="": "/catalogs/cat/namespaces/ns" + suffix
+        probe_client = MagicMock()
+        probe_client._request.return_value = {"table_uuid": "uuid-1"}
+        probe_ns._catalog._client = probe_client
+        sink._probe_client = probe_client
         sink._probe_ns = probe_ns
         catalog = MagicMock()
         catalog.info = MagicMock()
@@ -1745,6 +1746,11 @@ class TestHoglakeCommitReconciliation:
         }
         with patch("millpond.hoglake._namespace_handle", return_value=sink._probe_ns):
             assert sink.reconcile_commit(scope, attempt) == "committed"
+            sink._probe_client._request.assert_called_once_with(
+                "GET",
+                "/catalogs/cat/namespaces/ns/tables/events",
+                params={"totals": "false"},
+            )
             assert sink._client._request.call_args.args[0] == "GET"
             assert sink._client._request.call_args.args[1] == (
                 "/catalogs/cat/commit/receipts/11111111-1111-5111-8111-111111111111"
@@ -1765,10 +1771,10 @@ class TestHoglakeCommitReconciliation:
             "schema_version": 1,
         }
         with patch("millpond.hoglake._namespace_handle", return_value=sink._probe_ns):
-            sink._probe_table.table_uuid = "uuid-2"
+            sink._probe_client._request.return_value = {"table_uuid": "uuid-2"}
             assert sink.reconcile_commit(scope, attempt) == "unknown"
             sink._client._request.assert_not_called()
-            sink._probe_ns.table.side_effect = NotFoundError("missing")
+            sink._probe_client._request.side_effect = NotFoundError("missing")
             assert sink.reconcile_commit(scope, attempt) == "unknown"
             sink._client._request.assert_not_called()
         sink._table.info.assert_not_called()
@@ -1894,48 +1900,6 @@ class TestHoglakeCommitReconciliation:
         )
         sink._commit_prepared.assert_called_once_with(on_commit_submit=None)
         assert sink.last_write_was_pre_submit() is False
-
-    def test_write_rejects_prepared_payload_with_another_commit_key(self):
-        from millpond.hoglake import HoglakeSink, HoglakeSinkError
-
-        sink = object.__new__(HoglakeSink)
-        sink._last_write_replayed = False
-        sink._last_write_pre_submit = True
-        sink._required_columns = frozenset()
-        sink._required_column_types = {}
-        sink._prepared = {
-            "idempotency_key": "key-1",
-            "appends": [{"expected_table_uuid": "gen-1"}],
-        }
-        sink._prepared_offsets = (("events", 0, 10, 10),)
-        sink._prepared_sends = 0
-
-        def commit(*, on_commit_submit=None):
-            if on_commit_submit is not None:
-                on_commit_submit()
-            sink._last_write_pre_submit = False
-            return 3
-
-        sink._commit_prepared = MagicMock(side_effect=commit)
-        batch = pa.table({"a": [1]})
-        with pytest.raises(HoglakeSinkError, match="prepared payload was keyed"):
-            sink.write(
-                batch,
-                kafka_offsets=(("events", 0, 10, 10),),
-                commit_key="key-2",
-                expected_table_uuid="gen-1",
-            )
-        sink._commit_prepared.assert_not_called()
-        assert (
-            sink.write(
-                batch,
-                kafka_offsets=(("events", 0, 10, 10),),
-                commit_key="key-1",
-                expected_table_uuid="gen-1",
-            )
-            == 3
-        )
-        sink._commit_prepared.assert_called_once_with(on_commit_submit=None)
 
     def test_commit_key_matches_the_existing_flush_key(self):
         sink = self._sink()

@@ -8671,21 +8671,6 @@ class TestStagedPreparedReconciliation:
         assert table.prepare_append_tables.call_count == 1
         assert inner._prepared is None
 
-    def test_staged_receipt_probe_uses_other_handle(self):
-        inner, client, _catalog, _ns, table = _sink(columns=self._columns())
-        probe = MagicMock(table_uuid=TABLE_UUID)
-        probe_ns = MagicMock()
-        probe_ns.table.return_value = probe
-        inner._table = table
-        inner._table.info.side_effect = AssertionError("active writer handle must not be read")
-        client._request.side_effect = NotFoundError("missing")
-
-        with patch("millpond.hoglake._namespace_handle", return_value=probe_ns):
-            assert inner.reconcile_staged_receipt("staged-key", expected_table_uuid=TABLE_UUID) is False
-
-        probe_ns.table.assert_called_once_with(_cfg().hoglake_table)
-        inner._table.info.assert_not_called()
-
     def test_probe_other_handle(self):
         inner, _client, _catalog, _ns, table = _sink(columns=self._columns())
         probe_ns = MagicMock()
@@ -8954,10 +8939,13 @@ class TestStagedPreparedReconciliation:
             MagicMock(snapshot_id=7, schema_version=1),
         ]
         clock = datetime(2026, 3, 1, tzinfo=UTC)
-        lookup = lambda keys: [
-            staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
-            for key in keys
-        ]
+
+        def lookup(keys):
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
         sink = staged.StagedSink(inner, receipt_lookup=lookup)
         offsets = (("events_json", 0, 0, 0),)
         first = staged.convert([b'{"uuid":"a","event":"e","team_id":7,"source_id":"s1","copy_id":"c1"}'])

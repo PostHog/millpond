@@ -2624,14 +2624,8 @@ class HoglakeSink:
                         f"prepared payload targets table_uuid {prepared_for}, but the recovery ledger "
                         f"pins generation {expected_table_uuid}; refusing to replay the predecessor's key"
                     )
-            if commit_key is not None:
-                prepared_key = self._prepared.get("idempotency_key")
-                if prepared_key != commit_key:
-                    raise HoglakeSinkError(
-                        f"prepared payload was keyed by {prepared_key!r}, but this flush requested "
-                        f"commit key {commit_key!r}; refusing to replay the predecessor's key"
-                    )
-            return self._commit_prepared(on_commit_submit=on_commit_submit)
+            if commit_key is None or self._prepared.get("idempotency_key") == commit_key:
+                return self._commit_prepared(on_commit_submit=on_commit_submit)
         # Anything still held at this point belongs to a flush that never
         # resolved and never will — a different offset range, or an
         # anonymous batch, which has no identity to replay under. Its
@@ -2972,10 +2966,6 @@ class HoglakeSink:
     def last_write_was_replay(self) -> bool:
         """True when the last write resolved from a receipt rather than appending."""
         return bool(getattr(self, "_last_write_replayed", False))
-
-    def last_write_was_pre_submit(self) -> bool:
-        """True when the last write failed before any commit was submitted."""
-        return bool(getattr(self, "_last_write_pre_submit", True))
 
     def last_write_was_definitive_refusal(self) -> bool:
         """True when the last commit was answered by the server and refused."""

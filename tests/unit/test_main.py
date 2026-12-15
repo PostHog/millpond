@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 import duckdb
 import pyarrow as pa
 import pytest
-from confluent_kafka import KafkaException
+from confluent_kafka import KafkaError, KafkaException
 
 from millpond import main as main_module
 from millpond import staged
@@ -624,7 +624,16 @@ class _FakeStagedRecovery:
         pass
 
 
-def _run_staged_main(monkeypatch, polls, *, shutdown_on_call, flush_size, receipt_lookup=None, lag_calls=None):
+def _run_staged_main(
+    monkeypatch,
+    polls,
+    *,
+    shutdown_on_call,
+    flush_size,
+    receipt_lookup=None,
+    lag_calls=None,
+    flush_calls=None,
+):
     handlers = {}
 
     def capture_signal(sig, handler):
@@ -670,6 +679,14 @@ def _run_staged_main(monkeypatch, polls, *, shutdown_on_call, flush_size, receip
     monkeypatch.setattr(main_module, "backpressure", MagicMock())
     monkeypatch.setattr(main_module, "include_values", MagicMock())
     monkeypatch.setattr(main_module, "_build_sink", lambda cfg, *, stream_identity=None: sink)
+    if flush_calls is not None:
+
+        def capture_flush(_sink, _cfg, _kafka, consolidated, *_args, **_kwargs):
+            flush_calls.append(
+                consolidated.table if isinstance(consolidated, staged.StagedConversion) else consolidated
+            )
+
+        monkeypatch.setattr(main_module, "_flush", capture_flush)
     recovery = _FakeStagedRecovery()
     monkeypatch.setattr(main_module.recovery_mod.RecoveryController, "open", lambda *args, **kwargs: recovery)
 
@@ -677,6 +694,8 @@ def _run_staged_main(monkeypatch, polls, *, shutdown_on_call, flush_size, receip
         positions = {}
         for poll in polls:
             for msg in poll:
+                if msg.error() is not None:
+                    continue
                 key = (msg.topic(), msg.partition())
                 positions[key] = min(positions.get(key, msg.offset()), msg.offset())
         return positions
@@ -890,6 +909,33 @@ class TestStagedMainWiring:
 
         with patch("millpond.main.sink_mod.make_sink", return_value=inner):
             assert _build_sink(cfg) is inner
+
+    def test_main_ignores_partition_eof_and_processes_following_record(self, monkeypatch):
+        class _EofMessage(_StagedMessage):
+            def error(self):
+                return KafkaError(KafkaError._PARTITION_EOF)
+
+        poll = [
+            _EofMessage("events_json", 0, 0, None),
+            _StagedMessage(
+                "events_json",
+                0,
+                1,
+                b'{"uuid":"a","event":"e","team_id":7,"source_id":"s1","copy_id":"c1"}',
+            ),
+        ]
+        flush_calls = []
+        kafka, inner = _run_staged_main(
+            monkeypatch,
+            [poll],
+            shutdown_on_call=2,
+            flush_size=10**9,
+            flush_calls=flush_calls,
+        )
+
+        assert kafka.calls == 2
+        assert inner.writes == []
+        assert [table.num_rows for table in flush_calls] == [1]
 
     def test_staged_mode_without_durable_recovery_refuses_startup(self, monkeypatch):
         cfg = MagicMock(
