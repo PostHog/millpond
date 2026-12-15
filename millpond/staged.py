@@ -707,12 +707,24 @@ class StagedConversionBuffer:
             elif len(self._tables) == 1:
                 table = self._tables[0]
             else:
-                try:
-                    table = pa.concat_tables(self._tables, promote_options="default")
-                except (pa.ArrowException, ValueError):
+                union_names: set[str] = set()
+                for buffered in self._tables:
+                    union_names.update(buffered.column_names)
+                total_rows = sum(buffered.num_rows for buffered in self._tables)
+                if (
+                    len(union_names) > MAX_STAGED_PROJECTED_FIELDS
+                    or total_rows * len(union_names) > MAX_STAGED_PROJECTED_CELLS
+                ):
                     self._schema_conflict = True
-                    self._incompatible_rows = sum(table.num_rows for table in self._tables)
+                    self._incompatible_rows = total_rows
                     table = self._tables[0]
+                else:
+                    try:
+                        table = pa.concat_tables(self._tables, promote_options="default")
+                    except (pa.ArrowException, ValueError):
+                        self._schema_conflict = True
+                        self._incompatible_rows = total_rows
+                        table = self._tables[0]
         rejections = self._effective_rejections()
         counts = Counter(reason for reason in rejections if reason is not None)
         if table is not None and counts:
@@ -1093,6 +1105,17 @@ class StagedSink:
                     if getattr(exc, "generation_changed", False):
                         raise StagingGenerationHeld(str(exc)) from None
                     raise
+                if generation != expected:
+                    raise StagingGenerationHeld(
+                        f"destination table generation changed from {expected} to {generation}; "
+                        "refusing staged publication against a recreated destination"
+                    )
+                return self._accept_generation(generation)
+            getter = getattr(self._sink, "staged_generation", None)
+            if callable(getter):
+                generation = getter()
+                if generation is None:
+                    raise StagingGenerationHeld("live destination table is missing; refusing staged publication")
                 if generation != expected:
                     raise StagingGenerationHeld(
                         f"destination table generation changed from {expected} to {generation}; "

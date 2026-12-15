@@ -615,6 +615,30 @@ class TestStagedConversion:
             sink.write(only)
         assert inner.writes == []
 
+    def test_conversion_buffer_holds_combined_projection_over_budget(self):
+        first = staged.convert(
+            [
+                orjson.dumps(
+                    {"uuid": "a", "team_id": 7, "source_id": "s1", "copy_id": "c1", **{f"a{i}": i for i in range(6000)}}
+                )
+            ]
+        )
+        second = staged.convert(
+            [
+                orjson.dumps(
+                    {"uuid": "b", "team_id": 7, "source_id": "s2", "copy_id": "c2", **{f"b{i}": i for i in range(6000)}}
+                )
+            ]
+        )
+        assert first.table is not None and second.table is not None
+        buffer = staged.StagedConversionBuffer()
+        buffer.add(first)
+        buffer.add(second)
+        consolidated = buffer.consolidate()
+        assert consolidated.table is not None
+        assert consolidated.rejection_counts() == {staged.REASON_INCOMPATIBLE_SCHEMA: 2}
+        assert consolidated.table.column(staged.REJECTIONS_COLUMN).to_pylist() == ["incompatible_schema=2"] * 1
+
     def test_conversion_buffer_holds_incompatible_schema_across_polls(self):
         inner = _FakeSink()
         sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
@@ -1442,3 +1466,41 @@ class TestStagedSink:
         assert inner.reset_count == 1
         assert inner.closed is True
         assert sink.is_retryable(RuntimeError("x")) is False
+
+    def test_staged_sink_checks_getter_only_generation_against_configured_and_bound_pins(self):
+        class _GetterOnlySink(_FakeSink):
+            def __init__(self, generation):
+                super().__init__()
+                self.generation = generation
+
+            def staged_generation(self):
+                return self.generation
+
+        inner = _GetterOnlySink("events-v2")
+        lookup_calls = []
+        sink = StagedSink(
+            inner,
+            target_generation="events-v1",
+            receipt_lookup=lambda keys: lookup_calls.append(tuple(keys)) or (),
+        )
+        conversion = staged.convert([_message()])
+        assert conversion.table is not None
+        with pytest.raises(staged.StagingGenerationHeld):
+            sink.write(conversion.table)
+        assert lookup_calls == []
+        assert inner.writes == []
+
+        inner.generation = "events-v1"
+        receipt = _receipt()
+        bound_sink = StagedSink(
+            inner,
+            receipt_lookup=lambda keys: lookup_calls.append(tuple(keys)) or [receipt],
+        )
+        assert bound_sink.write(conversion.table) == 1
+        assert lookup_calls
+        inner.generation = "events-v2"
+        lookup_calls.clear()
+        with pytest.raises(staged.StagingGenerationHeld):
+            bound_sink.write(conversion.table)
+        assert lookup_calls == []
+        assert len(inner.writes) == 1
