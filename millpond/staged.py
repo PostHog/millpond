@@ -27,6 +27,7 @@ COPY_ID_COLUMN = "copy_id"
 TEAM_ID_COLUMN = "team_id"
 EVENT_UUID_COLUMN = "uuid"
 SOURCE_PAYLOAD_COLUMN = "_source_payload_digest"
+REJECTIONS_COLUMN = "_staged_rejections"
 REJECTIONS_METADATA_KEY = b"millpond.staged_rejections"
 INSERTED_AT_COLUMN = "inserted_at"
 SOURCE_INSERTED_AT_VERSION_COLUMN = "_source_inserted_at_version"
@@ -38,8 +39,8 @@ SOURCE_INSERTED_AT_VERSION_TYPE = pa.int16()
 
 RESERVED_INPUT_COLUMNS = frozenset({INSERTED_AT_COLUMN, SOURCE_INSERTED_AT_VERSION_COLUMN, SINK_INSERTED_AT_COLUMN})
 _RESERVED_FOLDED = frozenset(name.casefold() for name in RESERVED_INPUT_COLUMNS)
-_INTERNAL_FOLDED = frozenset({SOURCE_PAYLOAD_COLUMN.casefold()})
-_PRIVATE_COLUMNS = (SOURCE_ID_COLUMN, COPY_ID_COLUMN, SOURCE_PAYLOAD_COLUMN)
+_INTERNAL_FOLDED = frozenset({SOURCE_PAYLOAD_COLUMN.casefold(), REJECTIONS_COLUMN.casefold()})
+_PRIVATE_COLUMNS = (SOURCE_ID_COLUMN, COPY_ID_COLUMN, SOURCE_PAYLOAD_COLUMN, REJECTIONS_COLUMN)
 _IDENTITY_COLUMNS = frozenset({SOURCE_ID_COLUMN, COPY_ID_COLUMN, TEAM_ID_COLUMN})
 _IDENTITY_BY_FOLDED = {name.casefold(): name for name in _IDENTITY_COLUMNS}
 
@@ -335,6 +336,11 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
         )
         counts = Counter(reason for reason in rejections if reason is not None)
         if counts:
+            summary = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
+            table = table.append_column(
+                pa.field(REJECTIONS_COLUMN, pa.string(), nullable=False),
+                pa.array([summary] * table.num_rows, type=pa.string()),
+            )
             metadata = dict(table.schema.metadata or {})
             metadata[REJECTIONS_METADATA_KEY] = json.dumps(dict(sorted(counts.items())), separators=(",", ":")).encode()
             table = table.replace_schema_metadata(metadata)
@@ -386,6 +392,11 @@ def _validate_table(table: pa.Table) -> None:
         payload_type = table.schema.field(payload_index).type
         if not (pa.types.is_string(payload_type) or pa.types.is_large_string(payload_type)):
             raise ValueError("staged source payload comparison column must be a string")
+    rejection_index = table.schema.get_field_index(REJECTIONS_COLUMN)
+    if rejection_index >= 0:
+        rejection_type = table.schema.field(rejection_index).type
+        if not (pa.types.is_string(rejection_type) or pa.types.is_large_string(rejection_type)):
+            raise ValueError("staged rejection marker column must be a string")
 
 
 def _row_keys(table: pa.Table, target_generation: str) -> list[tuple[ReceiptKey | None, str | None]]:
@@ -534,20 +545,30 @@ class StagingConversionHeld(FlushHeld):
 
 
 def _rejection_summary_from_table(table: pa.Table) -> str | None:
+    summaries: list[str] = []
     metadata = table.schema.metadata or {}
     raw = metadata.get(REJECTIONS_METADATA_KEY)
-    if raw is None:
-        return None
-    try:
-        counts = json.loads(raw)
-    except Exception:
-        return raw.decode("utf-8", errors="replace")
-    if isinstance(counts, dict) and all(
-        isinstance(reason, str) and isinstance(count, int) and not isinstance(count, bool)
-        for reason, count in counts.items()
-    ):
-        return ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
-    return raw.decode("utf-8", errors="replace")
+    if raw is not None:
+        try:
+            counts = json.loads(raw)
+        except Exception:
+            summaries.append(raw.decode("utf-8", errors="replace"))
+        else:
+            if isinstance(counts, dict) and all(
+                isinstance(reason, str) and isinstance(count, int) and not isinstance(count, bool)
+                for reason, count in counts.items()
+            ):
+                summaries.append(", ".join(f"{reason}={count}" for reason, count in sorted(counts.items())))
+            else:
+                summaries.append(raw.decode("utf-8", errors="replace"))
+    if REJECTIONS_COLUMN in table.column_names:
+        values = table.column(REJECTIONS_COLUMN).to_pylist()
+        column_summaries = sorted({value for value in values if isinstance(value, str) and value})
+        summaries.extend(column_summaries)
+        if any(value is not None and not isinstance(value, str) for value in values):
+            summaries.append("invalid rejection marker")
+    unique = list(dict.fromkeys(summary for summary in summaries if summary))
+    return "; ".join(unique) if unique else None
 
 
 class StagedSink:
@@ -580,6 +601,9 @@ class StagedSink:
         self._require_columns_when_present = getattr(sink, "require_columns_when_present", None)
         if self._require_columns_when_present is not None:
             self._require_columns_when_present((EVENT_UUID_COLUMN,))
+        require_row_exact = getattr(sink, "require_row_exact_writes", None)
+        if require_row_exact is not None:
+            require_row_exact()
         self._sink = sink
         self._target_generation = target_generation
         self._receipt_lookup = receipt_lookup

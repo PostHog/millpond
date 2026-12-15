@@ -1,4 +1,3 @@
-import json
 import logging
 import math
 from collections.abc import Collection
@@ -666,16 +665,90 @@ class DuplicateJSONKeyError(ValueError):
     """A JSON object repeats a top-level key."""
 
 
+_JSON_WHITESPACE = b" \t\r\n"
+
+
+def _skip_json_whitespace(raw: bytes, index: int) -> int:
+    while index < len(raw) and raw[index] in _JSON_WHITESPACE:
+        index += 1
+    return index
+
+
+def _skip_json_string(raw: bytes, index: int) -> int:
+    index += 1  # opening quote
+    while index < len(raw):
+        byte = raw[index]
+        if byte == 0x22:
+            return index + 1
+        if byte == 0x5C:
+            index += 2
+            continue
+        index += 1
+    raise ValueError("unterminated JSON string")
+
+
+def _skip_json_value(raw: bytes, index: int) -> int:
+    index = _skip_json_whitespace(raw, index)
+    if index >= len(raw):
+        raise ValueError("missing JSON value")
+    byte = raw[index]
+    if byte == 0x22:
+        return _skip_json_string(raw, index)
+    if byte in (0x7B, 0x5B):
+        depth = 0
+        while index < len(raw):
+            byte = raw[index]
+            if byte == 0x22:
+                index = _skip_json_string(raw, index)
+                continue
+            if byte in (0x7B, 0x5B):
+                depth += 1
+            elif byte in (0x7D, 0x5D):
+                depth -= 1
+                if depth == 0:
+                    return index + 1
+            index += 1
+        raise ValueError("unterminated JSON container")
+    while index < len(raw) and raw[index] not in b" \t\r\n,}]":
+        index += 1
+    return index
+
+
 def _has_duplicate_top_level_key(raw: bytes) -> bool:
-    duplicate_flags: list[bool] = []
-
-    def pairs_hook(pairs: list[tuple[str, object]]) -> dict:
-        keys = [key for key, _ in pairs]
-        duplicate_flags.append(len(keys) != len(set(keys)))
-        return dict(pairs)
-
-    json.loads(raw, object_pairs_hook=pairs_hook)
-    return bool(duplicate_flags and duplicate_flags[-1])
+    """Scan top-level object keys without decoding nested values a second time."""
+    index = _skip_json_whitespace(raw, 0)
+    if index >= len(raw) or raw[index] != 0x7B:
+        return False
+    index = _skip_json_whitespace(raw, index + 1)
+    if index < len(raw) and raw[index] == 0x7D:
+        return False
+    seen: set[str] = set()
+    while index < len(raw):
+        index = _skip_json_whitespace(raw, index)
+        if index >= len(raw) or raw[index] != 0x22:
+            raise ValueError("expected top-level JSON object key")
+        key_end = _skip_json_string(raw, index)
+        key = orjson.loads(raw[index:key_end])
+        if not isinstance(key, str):
+            raise ValueError("JSON object key is not a string")
+        if key in seen:
+            return True
+        seen.add(key)
+        index = _skip_json_whitespace(raw, key_end)
+        if index >= len(raw) or raw[index] != 0x3A:
+            raise ValueError("expected colon after JSON object key")
+        index = _skip_json_value(raw, index + 1)
+        index = _skip_json_whitespace(raw, index)
+        if index >= len(raw):
+            raise ValueError("unterminated JSON object")
+        byte = raw[index]
+        if byte == 0x2C:
+            index += 1
+            continue
+        if byte == 0x7D:
+            return False
+        raise ValueError("expected comma or closing brace")
+    raise ValueError("unterminated JSON object")
 
 
 def decode_message(raw: bytes, *, reject_duplicate_keys: bool = False) -> dict | None:

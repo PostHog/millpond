@@ -329,6 +329,7 @@ class TestStagedConversion:
             assert result.table is not None
             assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["s2"]
             assert staged.SOURCE_PAYLOAD_COLUMN in result.table.column_names
+            assert result.table.column(staged.REJECTIONS_COLUMN).to_pylist() == ["unsupported_payload=1"]
             metadata = result.table.schema.metadata or {}
             assert metadata[staged.REJECTIONS_METADATA_KEY] == b'{"unsupported_payload":1}'
 
@@ -906,12 +907,34 @@ class TestStagedSink:
         )
         assert conversion.table is not None
         assert staged.REJECTIONS_METADATA_KEY in conversion.table.schema.metadata
+        assert staged.REJECTIONS_COLUMN in conversion.table.column_names
 
         for candidate in (conversion.table, conversion):
             with pytest.raises(staged.StagingConversionHeld) as held:
                 sink.write(candidate, kafka_offsets=(("events", 0, 0, 1),), trigger="size")
             assert held.value.hold_reason == "staging_conversion"
             assert "unsupported_payload=1" in str(held.value)
+        assert inner.writes == []
+
+    def test_clean_then_mixed_consolidation_keeps_rejection_marker(self):
+        inner = _FakeSink()
+        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        clean = staged.convert([_message(source_id="s1", copy_id="c1")])
+        mixed = staged.convert(
+            [
+                _message(source_id="s2", copy_id="c2"),
+                _nested_message(300, source_id="deep", copy_id="c3"),
+            ]
+        )
+        assert clean.table is not None and mixed.table is not None
+        consolidated = pa.concat_tables([clean.table, mixed.table], promote_options="default")
+        assert staged.REJECTIONS_METADATA_KEY not in (consolidated.schema.metadata or {})
+        assert consolidated.column(staged.REJECTIONS_COLUMN).to_pylist() == [None, "unsupported_payload=1"]
+
+        with pytest.raises(staged.StagingConversionHeld) as held:
+            sink.write(consolidated, kafka_offsets=(("events", 0, 0, 2),), trigger="size")
+
+        assert "unsupported_payload=1" in str(held.value)
         assert inner.writes == []
 
     def test_copies_colliding_after_conversion_hold_across_batches(self):

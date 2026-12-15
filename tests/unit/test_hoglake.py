@@ -6453,6 +6453,22 @@ class TestObjectPrefixUnplaceableGroups:
     REASON = "unplaceable_object_prefix_value"
 
     @patch("millpond.hoglake.metrics")
+    def test_staged_row_exact_write_holds_before_upload_when_any_group_is_skipped(self, mock_metrics):
+        s, client, catalog, ns, table = _prefixed_sink()
+        s.require_row_exact_writes()
+        batch = pa.table({"uuid": ["a", "b"], "team_id": [1, None]})
+
+        with pytest.raises(hoglake.StagedRowsSkippedError) as held:
+            s.write(batch, kafka_offsets=self.OFFSETS)
+
+        assert held.value.hold_reason == "hoglake_staged_rows_skipped"
+        assert "1 row(s)" in str(held.value)
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+        mock_metrics.records_skipped_total.labels.assert_not_called()
+        assert s._prepared is None and s._prepared_skipped is None
+
+    @patch("millpond.hoglake.metrics")
     def test_only_placeable_groups_reach_prepare_and_the_rest_are_counted(self, mock_metrics, caplog):
         s, client, catalog, ns, table = _prefixed_sink()
         # 2**63 does not fit the `long` column (pyarrow refuses the cast),

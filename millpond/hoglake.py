@@ -1674,6 +1674,13 @@ class RequiredColumnsRefusedError(HoglakeSinkError, FlushHeld):
     hold_reason = "hoglake_required_columns"
 
 
+class StagedRowsSkippedError(HoglakeSinkError, FlushHeld):
+    """A staged flush would skip rows instead of publishing every received row."""
+
+    errors_total_type = "hoglake_staged_rows_skipped"
+    hold_reason = "hoglake_staged_rows_skipped"
+
+
 def _is_authorization_refusal(exc: BaseException) -> bool:
     """403: the server authenticated the credential and refused it this
     operation (hoglake's `forbidden` / `insufficient_scope`, and
@@ -1879,6 +1886,7 @@ class HoglakeSink:
         self._required_columns: frozenset[str] = frozenset()
         self._required_when_present: frozenset[str] = frozenset()
         self._required_column_types: dict[str, pa.DataType] = {}
+        self._require_row_exact = False
         self._live_columns: dict[str, Column] = {}
         # The last `TableInfo` read for the destination — the columns AND
         # the specs the flush path builds against. Held here rather than
@@ -1990,6 +1998,10 @@ class HoglakeSink:
     def require_columns_when_present(self, columns: Iterable[str]) -> None:
         """Declare batch columns that must not be dropped when the batch carries them."""
         self._required_when_present = frozenset(columns)
+
+    def require_row_exact_writes(self) -> None:
+        """Hold instead of publishing if any received row would be skipped."""
+        self._require_row_exact = True
 
     def write(
         self,
@@ -2718,6 +2730,13 @@ class HoglakeSink:
         aligned = batch.select(list(target.names)).cast(grouping)
         self._check_required_schema(aligned.schema)
         groups, skipped = _skip_unplaceable_groups(_partition_groups(aligned, info), info)
+        if skipped and self._require_row_exact:
+            rows = sum(skipped.values())
+            field = info.object_prefix_field or "<field>"
+            raise StagedRowsSkippedError(
+                f"staged flush would skip {rows} row(s) in {len(skipped)} partition group(s) "
+                f"whose {field!r} names no object prefix; refusing to publish"
+            )
         if grouping is not target:
             groups = [(values, part.cast(target)) for values, part in groups]
         self._prepared_skipped = skipped or None

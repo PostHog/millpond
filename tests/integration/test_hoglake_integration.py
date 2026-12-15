@@ -46,6 +46,7 @@ from millpond.hoglake import (
     HoglakeSink,
     HoglakeSinkError,
     RequiredColumnsRefusedError,
+    StagedRowsSkippedError,
     is_retryable,
     table_schema_for_batch,
 )
@@ -2837,6 +2838,131 @@ class TestStagedSink:
             assert "unsupported_payload=1" in str(held.value)
             kafka.commit.assert_not_called()
             assert _snapshots(client, cfg) == []
+        finally:
+            inner.close()
+
+    def test_consolidated_clean_then_mixed_conversion_holds_through_flush(self, hog_stack, client):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        clean = staged.convert(
+            [orjson.dumps({"uuid": "a", "event": "e", "team_id": 7, "source_id": "s1", "copy_id": "c1"})]
+        )
+        record = {"uuid": "b", "event": "e", "team_id": 7, "source_id": "s2", "copy_id": "c2"}
+        valid = orjson.dumps(record)
+        deep_base = orjson.dumps({**record, "source_id": "deep", "copy_id": "c3"})
+        deep = deep_base[:-1] + b',"x":' + b"[" * 300 + b"0" + b"]" * 300 + b"}"
+        mixed = staged.convert([valid, deep])
+        assert clean.table is not None and mixed.table is not None
+        consolidated = pa.concat_tables([clean.table, mixed.table], promote_options="default")
+        assert staged.REJECTIONS_METADATA_KEY not in (consolidated.schema.metadata or {})
+        assert consolidated.column(staged.REJECTIONS_COLUMN).to_pylist() == [None, "unsupported_payload=1"]
+
+        sink = staged.StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        kafka = MagicMock()
+        try:
+            with pytest.raises(staged.StagingConversionHeld) as held:
+                _flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    consolidated,
+                    100,
+                    2,
+                    {("events_json", 0): (0, 2)},
+                    1.0,
+                )
+            assert held.value.hold_reason == "staging_conversion"
+            assert "unsupported_payload=1" in str(held.value)
+            kafka.commit.assert_not_called()
+            assert _snapshots(client, cfg) == []
+        finally:
+            inner.close()
+
+    def test_staged_null_object_prefix_holds_through_flush_without_offset_commit(self, hog_stack, client):
+        from pyhoglake import ops
+
+        cfg = _fresh(
+            hoglake_partition_by=(("project_id", "identity", None),),
+            hoglake_deferred_stats=False,
+        )
+        inner = HoglakeSink(cfg)
+        cat = client.catalog(cfg.hoglake_catalog)
+        try:
+            ns = cat.namespace(cfg.hoglake_namespace)
+        except NotFoundError:
+            ns = cat.create_namespace(cfg.hoglake_namespace, author="setup", message="staged prefix setup")
+        table = ns.create_table(
+            cfg.hoglake_table,
+            pa.schema(
+                [
+                    pa.field("uuid", pa.string()),
+                    pa.field("event", pa.string()),
+                    pa.field("team_id", pa.int64()),
+                    pa.field("project_id", pa.int64(), nullable=True),
+                    pa.field("inserted_at", pa.timestamp("us", tz="UTC"), nullable=True),
+                    pa.field("_source_inserted_at_version", pa.int16(), nullable=False),
+                ]
+            ),
+            partition_fields=[ops.NamedPartitionField("project_id", "identity")],
+            author="setup",
+            message="staged prefix setup",
+        )
+        table.alter(
+            [ops.set_object_prefix_field("project_id")],
+            author="setup",
+            message="staged prefix setup",
+        )
+        conversion = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "a",
+                        "event": "e",
+                        "team_id": 7,
+                        "project_id": 42,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                ),
+                orjson.dumps(
+                    {
+                        "uuid": "b",
+                        "event": "e",
+                        "team_id": 7,
+                        "project_id": None,
+                        "source_id": "s2",
+                        "copy_id": "c2",
+                    }
+                ),
+            ]
+        )
+        assert conversion.table is not None
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        sink = staged.StagedSink(
+            inner,
+            target_generation="events-v1",
+            receipt_lookup=lambda keys: [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ],
+        )
+        kafka = MagicMock()
+        try:
+            with pytest.raises(StagedRowsSkippedError) as held:
+                _flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    conversion.table,
+                    100,
+                    2,
+                    {("events_json", 0): (0, 1)},
+                    1.0,
+                )
+            assert held.value.hold_reason == "hoglake_staged_rows_skipped"
+            kafka.commit.assert_not_called()
+            assert _snapshots(client, cfg) == []
+            assert _record_count(client, cfg) == 0
         finally:
             inner.close()
 
