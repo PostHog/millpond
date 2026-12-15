@@ -35,6 +35,7 @@ RESERVED_INPUT_COLUMNS = frozenset({INSERTED_AT_COLUMN, SOURCE_INSERTED_AT_VERSI
 _RESERVED_FOLDED = frozenset(name.casefold() for name in RESERVED_INPUT_COLUMNS)
 _PRIVATE_COLUMNS = (SOURCE_ID_COLUMN, COPY_ID_COLUMN)
 _IDENTITY_COLUMNS = frozenset({SOURCE_ID_COLUMN, COPY_ID_COLUMN, TEAM_ID_COLUMN})
+_IDENTITY_BY_FOLDED = {name.casefold(): name for name in _IDENTITY_COLUMNS}
 
 REASON_JSON_PARSE = "json_parse"
 REASON_INVALID_SOURCE_ID = "invalid_source_id"
@@ -181,8 +182,15 @@ def _normalize_inserted_at(value: object) -> tuple[bool, datetime | None]:
 
 
 def _validate_source_record(record: dict) -> str | None:
-    if any(isinstance(key, str) and key.casefold() in _RESERVED_FOLDED for key in record):
-        return REASON_RESERVED_COLUMN
+    for key in record:
+        if not isinstance(key, str):
+            continue
+        folded = key.casefold()
+        if folded in _RESERVED_FOLDED:
+            return REASON_RESERVED_COLUMN
+        canonical = _IDENTITY_BY_FOLDED.get(folded)
+        if canonical is not None and key != canonical:
+            return REASON_RESERVED_COLUMN
     source_id = record.get(SOURCE_ID_COLUMN, _MISSING)
     if not isinstance(source_id, str) or source_id == "":
         return REASON_INVALID_SOURCE_ID
@@ -245,13 +253,22 @@ def _resolve_evidence(outcomes: list[_Evidence]) -> tuple[str | None, datetime |
 
 
 def _validate_table(table: pa.Table) -> None:
-    names = set(table.column_names)
+    names = table.column_names
+    if len(names) != len(set(names)):
+        raise ValueError("staged table contains duplicate column names")
     for required in (TEAM_ID_COLUMN, SOURCE_ID_COLUMN, COPY_ID_COLUMN):
         if required not in names:
             raise ValueError(f"staged table is missing required column {required!r}")
-    forbidden = [name for name in table.column_names if name.casefold() in _RESERVED_FOLDED]
+    forbidden = [name for name in names if name.casefold() in _RESERVED_FOLDED]
     if forbidden:
         raise ValueError(f"staged table must not contain evidence or sink columns: {sorted(forbidden)}")
+    aliases = [
+        name
+        for name in names
+        if (canonical := _IDENTITY_BY_FOLDED.get(name.casefold())) is not None and name != canonical
+    ]
+    if aliases:
+        raise ValueError(f"staged table must not contain noncanonical identity columns: {sorted(aliases)}")
 
 
 def _row_keys(table: pa.Table, target_generation: str) -> list[tuple[ReceiptKey | None, str | None]]:

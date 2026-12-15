@@ -173,6 +173,25 @@ class TestStagedConversion:
         assert result.table is not None
         assert result.table.num_rows == 1
 
+    def test_noncanonical_identity_column_aliases_are_rejected(self):
+        messages = [
+            _message(SOURCE_ID="alias"),
+            _message(Source_ID="alias"),
+            _message(COPY_ID="alias"),
+            _message(Copy_Id="alias"),
+            _message(TEAM_ID=7),
+            _message(Team_Id=7),
+            orjson.dumps({"SOURCE_ID": "only", "team_id": 7}),
+            _message(source_id="ok", copy_id="c", team_id=7),
+        ]
+
+        result = staged.convert(messages)
+
+        assert result.rejections == (staged.REASON_RESERVED_COLUMN,) * 7 + (None,)
+        assert result.table is not None
+        assert result.table.num_rows == 1
+        assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["ok"]
+
     def test_valid_records_match_normal_conversion(self):
         messages = [
             _message(uuid="a", source_id="s1", copy_id="c1", properties={"k": "v"}),
@@ -489,6 +508,28 @@ class TestReceiptJoin:
             table = conversion.table.append_column(column, pa.array(["x"]))
             with pytest.raises(ValueError, match="evidence or sink columns"):
                 join_receipts(table, [], target_generation="events-v1")
+
+    def test_join_rejects_noncanonical_identity_aliases_and_duplicate_columns(self):
+        conversion = staged.convert([_message()])
+        assert conversion.table is not None
+        for alias in ("SOURCE_ID", "Source_Id", "COPY_ID", "Copy_Id", "TEAM_ID", "Team_Id"):
+            table = conversion.table.append_column(alias, pa.array(["alias"] * conversion.table.num_rows))
+            with pytest.raises(ValueError, match="noncanonical identity"):
+                join_receipts(table, [], target_generation="events-v1")
+            with pytest.raises(ValueError, match="noncanonical identity"):
+                receipt_keys(table, target_generation="events-v1")
+
+        duplicate = pa.Table.from_arrays(
+            [
+                conversion.table.column("team_id"),
+                conversion.table.column(SOURCE_ID_COLUMN),
+                conversion.table.column(SOURCE_ID_COLUMN),
+                conversion.table.column(COPY_ID_COLUMN),
+            ],
+            names=["team_id", SOURCE_ID_COLUMN, SOURCE_ID_COLUMN, COPY_ID_COLUMN],
+        )
+        with pytest.raises(ValueError, match="duplicate column names"):
+            join_receipts(duplicate, [], target_generation="events-v1")
 
     def test_join_rejects_missing_identity_columns(self):
         table = pa.table({"team_id": [7]})
