@@ -101,6 +101,21 @@ class TestLoad:
         cfg = load()
         assert cfg.clock_receipts_dsn == "postgresql://readonly/db"
 
+    @pytest.mark.parametrize(
+        ("typed", "defaults"),
+        [
+            ("INSERTED_AT:timestamptz", "INSERTED_AT=1970-01-01 00:00:00"),
+            ("_SOURCE_INSERTED_AT_VERSION:bigint", "_SOURCE_INSERTED_AT_VERSION=1"),
+        ],
+    )
+    def test_staged_rejects_receipt_column_defaults_case_insensitively(self, monkeypatch, typed, defaults):
+        self._enable_hoglake(monkeypatch)
+        monkeypatch.setenv("MILLPOND_CLOCK_RECEIPTS_DSN", "postgresql://readonly/db")
+        monkeypatch.setenv("MILLPOND_TYPED_COLUMNS", typed)
+        monkeypatch.setenv("MILLPOND_COLUMN_DEFAULTS", defaults)
+        with pytest.raises(RuntimeError, match="receipt-owned column"):
+            load()
+
     def test_http_port_default(self):
         # The health/metrics port lives on Config with every other knob —
         # server.start() no longer reads the environment behind config's back.

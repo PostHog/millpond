@@ -73,6 +73,7 @@ matters at 3am:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import random
@@ -443,6 +444,66 @@ _WRITE_BASE_DELAY_S = 1.0
 # Never change it: doing so re-randomizes every in-flight flush's
 # identity and reopens the duplicate window for exactly one restart.
 _IDEMPOTENCY_NAMESPACE = uuid.UUID("6f1b6d2e-4c5a-5f3e-9b7a-2d8c1e0a4f77")
+STAGED_COMMIT_KEY_VERSION = "staged-v1"
+
+
+def derive_staged_commit_key(
+    *,
+    catalog: str,
+    namespace: str,
+    table: str,
+    table_uuid: str | None,
+    kafka_offsets: Iterable[Iterable[object]] | None,
+    identities: Iterable[Iterable[object]] | None = None,
+) -> str | None:
+    """Derive the versioned staged-only commit key from generation and delivered identities."""
+    if not isinstance(table_uuid, str) or not table_uuid or not kafka_offsets:
+        return None
+    offsets = sorted(
+        (str(topic), int(partition), int(first), int(last)) for topic, partition, first, last in kafka_offsets
+    )
+    normalized_identities: list[list[object]] = []
+    for item in identities or ():
+        normalized_identities.append(
+            [part if isinstance(part, (str, int)) and not isinstance(part, bool) else str(part) for part in item]
+        )
+    normalized_identities.sort(
+        key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    )
+    payload = {
+        "version": STAGED_COMMIT_KEY_VERSION,
+        "catalog": catalog,
+        "namespace": namespace,
+        "table": table,
+        "table_uuid": table_uuid,
+        "kafka_offsets": [list(item) for item in offsets],
+        "identities": normalized_identities,
+    }
+    name = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return str(uuid.uuid5(_IDEMPOTENCY_NAMESPACE, name))
+
+
+def staged_commit_key_matches(
+    commit_key: str | None,
+    *,
+    catalog: str,
+    namespace: str,
+    table: str,
+    table_uuid: str | None,
+    kafka_offsets: Iterable[Iterable[object]] | None,
+    identities: Iterable[Iterable[object]] | None = None,
+) -> bool:
+    """Whether ``commit_key`` names this exact staged publication plan."""
+    expected = derive_staged_commit_key(
+        catalog=catalog,
+        namespace=namespace,
+        table=table,
+        table_uuid=table_uuid,
+        kafka_offsets=kafka_offsets,
+        identities=identities,
+    )
+    return commit_key is not None and expected is not None and commit_key == expected
+
 
 # The server's 422 when a key is replayed with a payload that is not the
 # one the receipt was written for: "idempotency_key reused with a
@@ -2078,6 +2139,79 @@ class HoglakeSink:
         table_uuid = getattr(info, "table_uuid", None)
         return table_uuid if isinstance(table_uuid, str) and table_uuid else None
 
+    def live_staged_generation(self) -> str | None:
+        """Read the live destination table UUID without creating a missing table."""
+        return self._live_destination_table_uuid()
+
+    def staged_commit_key(
+        self,
+        table_uuid: str | None,
+        kafka_offsets: tuple[tuple[str, int, int, int], ...] | None,
+        identities: Sequence[Sequence[object]] | None = None,
+    ) -> str | None:
+        """Versioned staged-only commit key bound to live generation and delivered identities."""
+        return derive_staged_commit_key(
+            catalog=self._cfg.hoglake_catalog,
+            namespace=self._cfg.hoglake_namespace,
+            table=self._cfg.hoglake_table,
+            table_uuid=table_uuid,
+            kafka_offsets=kafka_offsets,
+            identities=identities,
+        )
+
+    def staged_commit_key_matches(
+        self,
+        table_uuid: str | None,
+        kafka_offsets: tuple[tuple[str, int, int, int], ...] | None,
+        identities: Sequence[Sequence[object]] | None,
+        commit_key: str | None,
+    ) -> bool:
+        """Whether a key names this exact staged publication plan."""
+        return staged_commit_key_matches(
+            commit_key,
+            catalog=self._cfg.hoglake_catalog,
+            namespace=self._cfg.hoglake_namespace,
+            table=self._cfg.hoglake_table,
+            table_uuid=table_uuid,
+            kafka_offsets=kafka_offsets,
+            identities=identities,
+        )
+
+    def reconcile_staged_receipt(self, commit_key: str, *, expected_table_uuid: str | None = None) -> bool:
+        """Read-only check of a durable staged publication receipt against the live table."""
+        if not isinstance(commit_key, str) or not commit_key:
+            raise HoglakeSinkError("staged commit key must be a non-empty string")
+        live_uuid = self._live_destination_table_uuid()
+        if live_uuid is None:
+            raise HoglakeSinkError(
+                "live destination table is missing; refusing to confirm staged commit receipt",
+                retryable=True,
+            )
+        if expected_table_uuid is not None and live_uuid != expected_table_uuid:
+            log.warning(
+                "Staged commit receipt expected table_uuid %s, but live destination resolves to %s; "
+                "refusing to confirm it",
+                expected_table_uuid,
+                live_uuid,
+            )
+            self.reset_caches()
+            return False
+        status = self._prepared_receipt_status(commit_key)
+        if status == "confirmed":
+            return True
+        if status == "absent":
+            return False
+        if status == "malformed":
+            raise HoglakeSinkError(
+                f"malformed staged commit receipt for idempotency key {commit_key}; "
+                "refusing to publish or advance offsets"
+            )
+        raise HoglakeSinkError(
+            f"could not confirm staged commit receipt for idempotency key {commit_key}; "
+            "refusing to publish or advance offsets",
+            retryable=True,
+        )
+
     def _prepared_receipt_status(self, key: str) -> str:
         """Read-only receipt state: confirmed, absent, malformed or unknown.
 
@@ -2178,6 +2312,7 @@ class HoglakeSink:
         *,
         kafka_offsets: tuple[tuple[str, int, int, int], ...] | None = None,
         trigger: str | None = None,
+        commit_key: str | None = None,
     ) -> int:
         """Publish `batch` as ONE idempotent commit.
 
@@ -2248,7 +2383,8 @@ class HoglakeSink:
             # payload's name onto a table it was not prepared for. The
             # payload carries its own `expected_table_uuid`; the commit
             # is where that gets judged.
-            return self._commit_prepared()
+            if commit_key is None or self._prepared.get("idempotency_key") == commit_key:
+                return self._commit_prepared()
         # Anything still held at this point belongs to a flush that never
         # resolved and never will — a different offset range, or an
         # anonymous batch, which has no identity to replay under. Its
@@ -2257,7 +2393,7 @@ class HoglakeSink:
 
         batch = self._stamp_inserted_at(batch)
         table = self._ensure_table(batch.schema)
-        key = self._flush_key(self._table_uuid, kafka_offsets)
+        key = commit_key or self._flush_key(self._table_uuid, kafka_offsets)
         batch = self._evolve_and_align(table, batch)
         # `_evolve_and_align` holds the flush while any change it was held
         # for is not live; past it, every one is in the table.
@@ -4873,6 +5009,8 @@ class HoglakeSink:
                 continue
             field = target.field(name)
             column = batch.column(name)
+            if not field.nullable and column.null_count:
+                raise self._required_columns_null_held(name)
             if _is_variant_arrow_type(field.type):
                 if column.null_count < len(column):
                     raise self._required_columns_preserved_held(
