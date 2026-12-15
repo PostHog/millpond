@@ -135,6 +135,41 @@ class _FakeKafka:
         self.seeks.append(tp)
 
 
+class _CountingCursor:
+    def __init__(self, cursor, owner):
+        self._cursor = cursor
+        self._owner = owner
+
+    def fetchone(self):
+        row = self._cursor.fetchone()
+        if row is not None:
+            self._owner.rows_read += 1
+        return row
+
+    def fetchall(self):
+        rows = self._cursor.fetchall()
+        self._owner.rows_read += len(rows)
+        return rows
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
+class _CountingConnection:
+    def __init__(self, conn):
+        self._conn = conn
+        self.rows_read = 0
+
+    def execute(self, sql, params=()):
+        cursor = self._conn.execute(sql, params)
+        if sql.lstrip().upper().startswith("SELECT"):
+            return _CountingCursor(cursor, self)
+        return cursor
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
 def _scope(stream: str = "events", table_id: str = "table-1", generation: str = "gen-1") -> DestinationScope:
     return DestinationScope("catalog", table_id, generation, stream)
 
@@ -571,46 +606,48 @@ class TestCheckpointRecovery:
                 ledger._merge_committed_interval(conn, scope.key, OffsetRange("events", 0, offset, offset), f"seed-{i}")
         assert len(ledger.committed_intervals(scope, "events", 0)) == count
 
-        class _CountingCursor:
-            def __init__(self, cursor, owner):
-                self._cursor = cursor
-                self._owner = owner
-
-            def fetchone(self):
-                row = self._cursor.fetchone()
-                if row is not None:
-                    self._owner.rows_read += 1
-                return row
-
-            def fetchall(self):
-                rows = self._cursor.fetchall()
-                self._owner.rows_read += len(rows)
-                return rows
-
-            def __getattr__(self, name):
-                return getattr(self._cursor, name)
-
-        class _CountingConnection:
-            def __init__(self, conn):
-                self._conn = conn
-                self.rows_read = 0
-
-            def execute(self, sql, params=()):
-                cursor = self._conn.execute(sql, params)
-                if sql.lstrip().upper().startswith("SELECT"):
-                    return _CountingCursor(cursor, self)
-                return cursor
-
-            def __getattr__(self, name):
-                return getattr(self._conn, name)
-
         counting = _CountingConnection(ledger._conn)
         ledger._conn = counting
         tip = (count - 1) * 2 + 1
         with ledger._tx() as conn:
             ledger._merge_committed_interval(conn, scope.key, OffsetRange("events", 0, tip, tip), "tip")
         assert counting.rows_read <= 2
+        ledger._conn = counting._conn
         assert ledger.committed_intervals(scope, "events", 0)[-1] == (tip - 1, tip)
+        ledger.close()
+
+    def test_committed_overlap_lookup_at_tip_is_bounded_and_partition_scoped(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        scope = _scope()
+        ledger.acquire(scope, "w1")
+        count = 500
+        with ledger._tx() as conn:
+            for i in range(count):
+                offset = i * 2
+                ledger._merge_committed_interval(conn, scope.key, OffsetRange("events", 0, offset, offset), f"seed-{i}")
+            ledger._merge_committed_interval(conn, scope.key, OffsetRange("events", 1, 10, 20), "other")
+        statements = []
+        ledger._conn.set_trace_callback(statements.append)
+        try:
+            with ledger._tx() as conn:
+                assert ledger._committed_overlap(
+                    conn, scope.key, (OffsetRange("events", 0, 2 * (count - 1), 2 * (count - 1)),)
+                )
+                assert not ledger._committed_overlap(
+                    conn, scope.key, (OffsetRange("events", 0, 2 * (count - 1) + 1, 2 * (count - 1) + 2),)
+                )
+                assert ledger._committed_overlap(conn, scope.key, (OffsetRange("events", 1, 10, 10),))
+        finally:
+            ledger._conn.set_trace_callback(None)
+        selects = [s for s in statements if "committed_intervals" in s and "SELECT" in s.upper()]
+        assert len(selects) == 3
+        for stmt in selects:
+            assert "ORDER BY first_offset DESC" in stmt
+            assert "LIMIT 1" in stmt
+            assert "last_offset >=" not in stmt
+        assert ledger.is_committed(scope, "events", 0, 0)
+        assert not ledger.is_committed(scope, "events", 0, 2 * (count - 1) + 1)
+        assert ledger.is_committed(scope, "events", 1, 10)
         ledger.close()
 
     def test_generic_outcome_requires_plan_and_interval_evidence(self, tmp_path):
@@ -1039,6 +1076,23 @@ class TestCommitReconciliation:
         assert ledger.pending_flushes(scope) == []
         ledger.close()
 
+    def test_unproven_attempt_requires_definitive_proof_to_abort(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope)
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        ctrl.ensure_bound(sink)
+        attempt = ctrl.begin_flush([("events", 0, 10, 20)], exact=True)
+        ctrl.mark_unproven(attempt)
+        with pytest.raises(OutcomeConflictError, match="unproven"):
+            ctrl.abort_flush(attempt)
+        with pytest.raises(UnsupportedRecoveryTransformError, match="overlaps unproven"):
+            ctrl.begin_flush([("events", 0, 10, 25)], exact=True)
+        ctrl.abort_flush(attempt, verified_not_committed=True)
+        retry = ctrl.begin_flush([("events", 0, 10, 25)], exact=True)
+        assert retry.state == "preparing"
+        ctrl.close()
+
     def test_legacy_pending_commit_key_reconciles(self, tmp_path):
         scope = _scope()
         ledger = RecoveryLedger(tmp_path / "state.db")
@@ -1403,6 +1457,28 @@ class TestSeedRecoveryCheckpoints:
                 _seed_recovery_checkpoints(ctrl, kafka, cfg, admin)
         assert resolve.call_count == 2
         assert kafka.commits == []
+        assert kafka.seeks == []
+        ctrl.close()
+
+    def test_seed_surfaces_kafka_commit_partition_error(self, tmp_path):
+        from types import SimpleNamespace
+
+        expected = "kafka:cluster-A:events:topic-1"
+        ctrl = self._controller_with_checkpoint(tmp_path, 11, stream_identity=expected)
+        assigned = [TopicPartition("events", 0)]
+        kafka = _FakeKafka(assigned, [TopicPartition("events", 0, 10)])
+        kafka.commit = MagicMock(
+            return_value=[SimpleNamespace(topic="events", partition=0, offset=11, error="not leader")]
+        )
+        cfg = MagicMock()
+        cfg.auto_offset_reset = "earliest"
+        admin = MagicMock()
+        with (
+            patch("millpond.main.consumer.query_watermarks", return_value={0: (0, 100)}),
+            patch("millpond.main.consumer.resolve_stream_identity", return_value=expected),
+        ):
+            with pytest.raises(RuntimeError, match=r"events\[0\]@11: not leader"):
+                _seed_recovery_checkpoints(ctrl, kafka, cfg, admin)
         assert kafka.seeks == []
         ctrl.close()
 
@@ -1915,6 +1991,113 @@ class TestMainFlushRecoveryPath:
         assert ctrl.checkpoint("events", 0).committed_offset == 11
         ctrl.close()
 
+    def test_flush_aborts_after_definitive_refusal_then_pre_submit_hold(self, tmp_path):
+        from millpond.sink import FlushHeld
+
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope)
+
+        class Refused(RuntimeError):
+            pass
+
+        calls = 0
+
+        def write(batch, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                sink.pre_submit = False
+                on_submit = kwargs.get("on_commit_submit")
+                if on_submit is not None:
+                    on_submit()
+                sink.definitive_refusal = True
+                raise Refused("retryable refusal")
+            sink.pre_submit = True
+            sink.definitive_refusal = False
+            raise FlushHeld("source receipt held")
+
+        sink.write = write
+        sink.is_retryable = lambda exc: isinstance(exc, Refused)
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        kafka = MagicMock()
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+            pytest.raises(FlushHeld),
+        ):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                pa.table({"a": [1]}),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10)],
+            )
+        assert calls == 2
+        assert ledger.pending_flushes(scope) == []
+        retry = ctrl.begin_flush([("events", 0, 10, 10)], planned_copies=[_copy("events", 0, 10)], exact=True)
+        assert retry.state == "preparing"
+        ctrl.close()
+
+    def test_flush_keeps_pending_after_ambiguous_submission_then_pre_submit_hold(self, tmp_path):
+        from millpond.sink import FlushHeld
+
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope)
+
+        class LostResponse(RuntimeError):
+            pass
+
+        calls = 0
+
+        def write(batch, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                sink.pre_submit = False
+                on_submit = kwargs.get("on_commit_submit")
+                if on_submit is not None:
+                    on_submit()
+                sink.definitive_refusal = False
+                raise LostResponse("commit response lost")
+            sink.pre_submit = True
+            sink.definitive_refusal = False
+            raise FlushHeld("source receipt held")
+
+        sink.write = write
+        sink.is_retryable = lambda exc: isinstance(exc, LostResponse)
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        kafka = MagicMock()
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+            pytest.raises(FlushHeld),
+        ):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                pa.table({"a": [1]}),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10)],
+            )
+        assert calls == 2
+        pending = ledger.pending_flushes(scope)
+        assert len(pending) == 1 and pending[0].state == "uncertain"
+        ctrl.close()
+
     def test_flush_keeps_attempt_pending_when_retry_refused_after_uncertain_submission(self, tmp_path):
         scope = _scope()
         ledger = RecoveryLedger(tmp_path / "state.db")
@@ -2239,6 +2422,41 @@ class TestBootstrapSparseEvidence:
         assert restarted.ledger.bootstrap_sparse_ranges("fake-bootstrap") == []
         assert restarted.advance_checkpoint("events", 0) == 0
         restarted.close()
+
+    def test_bootstrap_sparse_update_leaves_other_partitions_untouched(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        key = "bootstrap"
+        ledger.record_bootstrap_sparse(key, [("events", 1, 100, 200)], source_confirmed=True)
+        other_rowid = ledger._conn.execute(
+            "SELECT rowid FROM bootstrap_sparse_ranges WHERE partition_id = 1"
+        ).fetchone()[0]
+        ledger.record_bootstrap_sparse(key, [("events", 0, 0, 0), ("events", 0, 2, 2)], source_confirmed=True)
+        assert (
+            ledger._conn.execute("SELECT rowid FROM bootstrap_sparse_ranges WHERE partition_id = 1").fetchone()[0]
+            == other_rowid
+        )
+        ledger.record_bootstrap_sparse(key, [("events", 0, 1, 1)], source_confirmed=True)
+        assert ledger.bootstrap_sparse_ranges(key) == [("events", 0, 0, 2), ("events", 1, 100, 200)]
+        assert (
+            ledger._conn.execute("SELECT rowid FROM bootstrap_sparse_ranges WHERE partition_id = 1").fetchone()[0]
+            == other_rowid
+        )
+        ledger.close()
+
+    def test_bootstrap_sparse_update_reads_bounded_neighbors_at_tip(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        key = "bootstrap"
+        count = 500
+        spans = [("events", 0, i * 2, i * 2) for i in range(count)]
+        ledger.record_bootstrap_sparse(key, spans, source_confirmed=True)
+        counting = _CountingConnection(ledger._conn)
+        ledger._conn = counting
+        tip = (count - 1) * 2 + 1
+        ledger.record_bootstrap_sparse(key, [("events", 0, tip, tip)], source_confirmed=True)
+        assert counting.rows_read <= 2
+        ledger._conn = counting._conn
+        assert ledger.bootstrap_sparse_ranges(key)[-1] == ("events", 0, tip - 1, tip)
+        ledger.close()
 
     def test_batched_sparse_ranges_use_one_transaction(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")

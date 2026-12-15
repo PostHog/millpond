@@ -9,7 +9,7 @@ from importlib.metadata import PackageNotFoundError, version
 
 import pyarrow as pa
 import pyarrow.compute as pc
-from confluent_kafka import TopicPartition
+from confluent_kafka import KafkaError, KafkaException, TopicPartition
 
 from millpond import (
     arrow_converter,
@@ -1009,12 +1009,45 @@ def _sink_write_kwargs(
     return kwargs
 
 
+def _commit_partition_errors(result) -> list[str]:
+    """Describe per-partition errors returned by a synchronous Kafka commit."""
+    if result is None:
+        return []
+    try:
+        items = list(result)
+    except TypeError:
+        return []
+    failures = []
+    for tp in items:
+        error = getattr(tp, "error", None)
+        if error is None:
+            continue
+        failures.append(
+            f"{getattr(tp, 'topic', '?')}[{getattr(tp, 'partition', '?')}]@{getattr(tp, 'offset', '?')}: {error}"
+        )
+    return failures
+
+
+def _is_partition_eof(error) -> bool:
+    """Whether a Kafka message error is a normal end-of-partition notification."""
+    code = getattr(error, "code", None)
+    if callable(code):
+        try:
+            return code() == KafkaError._PARTITION_EOF
+        except Exception:  # noqa: BLE001 - malformed error objects are real errors
+            return False
+    return error == KafkaError._PARTITION_EOF
+
+
 def _commit_kafka_offsets(kafka, tp_offsets: list[TopicPartition]) -> None:
     if not tp_offsets:
         return
     for attempt in range(_COMMIT_MAX_RETRIES):
         try:
-            kafka.commit(offsets=tp_offsets, asynchronous=False)
+            result = kafka.commit(offsets=tp_offsets, asynchronous=False)
+            failures = _commit_partition_errors(result)
+            if failures:
+                raise KafkaException("Kafka offset commit failed: " + "; ".join(failures))
             return
         except Exception:
             metrics.errors_total.labels(type="offset_commit").inc()
@@ -1113,9 +1146,10 @@ def _flush(
 
             write_kwargs["on_commit_submit"] = mark_submitted
     uncertain_submission = bool(attempt is not None and attempt.state == recovery_mod.STATE_UNCERTAIN)
+    definitive_refusal_seen = False
 
     def note_write_failure(_exc):
-        nonlocal uncertain_submission
+        nonlocal uncertain_submission, definitive_refusal_seen
         if uncertain_submission:
             return
         if isinstance(_exc, sink_mod.FlushHeld):
@@ -1126,7 +1160,9 @@ def _flush(
             return
         pre_submit = getattr(sink, "last_write_was_pre_submit", lambda: True)()
         definitive = getattr(sink, "last_write_was_definitive_refusal", lambda: False)()
-        if not pre_submit and not definitive:
+        if definitive:
+            definitive_refusal_seen = True
+        elif not pre_submit:
             uncertain_submission = True
 
     try:
@@ -1144,6 +1180,7 @@ def _flush(
             if not uncertain_submission and (
                 pre_submit
                 or definitive
+                or definitive_refusal_seen
                 or isinstance(
                     exc,
                     (
@@ -1154,7 +1191,10 @@ def _flush(
                 )
             ):
                 try:
-                    recovery.abort_flush(attempt, verified_not_committed=bool(definitive))
+                    recovery.abort_flush(
+                        attempt,
+                        verified_not_committed=bool(definitive or definitive_refusal_seen),
+                    )
                 except Exception:
                     log.warning(
                         "Could not abort recovery attempt %s after a pre-submit failure",
@@ -1473,7 +1513,10 @@ def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> dict[tu
         positions[key] = ledger_offset
     if to_commit:
         verify_stream_identity()
-        kafka.commit(offsets=to_commit, asynchronous=False)
+        result = kafka.commit(offsets=to_commit, asynchronous=False)
+        failures = _commit_partition_errors(result)
+        if failures:
+            raise RuntimeError("recovery seed: Kafka offset commit failed for " + "; ".join(failures))
         log.info("Recovery ledger: advanced %d Kafka offset(s) to durable checkpoints", len(to_commit))
     if to_seek:
         verify_stream_identity()
@@ -1657,13 +1700,15 @@ def main():
                 values = []
                 sparse_spans: list[tuple[str, int, int, int]] = []
                 for msg in msgs:
-                    if msg.error():
+                    error = msg.error()
+                    if error:
+                        if _is_partition_eof(error):
+                            continue
                         metrics.errors_total.labels(type="kafka").inc()
-                        log.warning("Kafka error: %s", msg.error())
+                        log.warning("Kafka error: %s", error)
                         if recovery is not None:
                             raise recovery_mod.UnsupportedRecoveryTransformError(
-                                f"Kafka position error in recovery mode for {msg.topic()} "
-                                f"[{msg.partition()}]: {msg.error()}"
+                                f"Kafka position error in recovery mode for {msg.topic()} [{msg.partition()}]: {error}"
                             )
                         continue
                     metrics.records_consumed_total.labels(partition=str(msg.partition())).inc()
