@@ -282,6 +282,7 @@ def _convert_accepted_records(
     except Exception:
         good_records: list[dict] = []
         good_payloads: list[str] = []
+        good_indices: list[int] = []
         for record, payload, index in zip(records, payloads, accepted_indices, strict=True):
             try:
                 arrow_converter.convert_records([record], json_text_columns=json_text_columns)
@@ -290,9 +291,32 @@ def _convert_accepted_records(
                 continue
             good_records.append(record)
             good_payloads.append(payload)
+            good_indices.append(index)
         if not good_records:
             return None, []
-        return arrow_converter.convert_records(good_records, json_text_columns=json_text_columns), good_payloads
+        try:
+            return arrow_converter.convert_records(good_records, json_text_columns=json_text_columns), good_payloads
+        except Exception:
+            for index in good_indices:
+                rejections[index] = REASON_UNSUPPORTED_PAYLOAD
+            return None, []
+
+
+def _rejection_summary(counts: Mapping[str, int]) -> str:
+    return ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
+
+
+def _attach_rejection_marker(table: pa.Table, counts: Mapping[str, int]) -> pa.Table:
+    summary = _rejection_summary(counts)
+    metadata = dict(table.schema.metadata or {})
+    metadata[REJECTIONS_METADATA_KEY] = json.dumps(dict(sorted(counts.items())), separators=(",", ":")).encode()
+    marker = pa.array([summary] * table.num_rows, type=pa.string())
+    field = pa.field(REJECTIONS_COLUMN, pa.string(), nullable=False)
+    if REJECTIONS_COLUMN in table.column_names:
+        table = table.set_column(table.schema.get_field_index(REJECTIONS_COLUMN), field, marker)
+    else:
+        table = table.append_column(field, marker)
+    return table.replace_schema_metadata(metadata)
 
 
 def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> StagedConversion:
@@ -336,15 +360,40 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
         )
         counts = Counter(reason for reason in rejections if reason is not None)
         if counts:
-            summary = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
-            table = table.append_column(
-                pa.field(REJECTIONS_COLUMN, pa.string(), nullable=False),
-                pa.array([summary] * table.num_rows, type=pa.string()),
-            )
-            metadata = dict(table.schema.metadata or {})
-            metadata[REJECTIONS_METADATA_KEY] = json.dumps(dict(sorted(counts.items())), separators=(",", ":")).encode()
-            table = table.replace_schema_metadata(metadata)
+            table = _attach_rejection_marker(table, counts)
     return StagedConversion(table=table, rejections=tuple(rejections))
+
+
+class StagedConversionBuffer:
+    """Accumulates conversion outcomes without losing zero-row rejections.
+
+    Callers buffering multiple polls add every ``StagedConversion``, including
+    outcomes whose ``table`` is ``None``. ``consolidate`` keeps the rejection
+    state and marks any consolidated table so table-only consumers also hold.
+    """
+
+    def __init__(self) -> None:
+        self._tables: list[pa.Table] = []
+        self._rejections: list[str | None] = []
+
+    def add(self, conversion: StagedConversion) -> None:
+        if not isinstance(conversion, StagedConversion):
+            raise TypeError("StagedConversionBuffer.add requires a StagedConversion")
+        if conversion.table is not None:
+            self._tables.append(conversion.table)
+        self._rejections.extend(conversion.rejections)
+
+    def consolidate(self) -> StagedConversion:
+        if len(self._tables) == 1:
+            table = self._tables[0]
+        elif self._tables:
+            table = pa.concat_tables(self._tables, promote_options="default")
+        else:
+            table = None
+        counts = Counter(reason for reason in self._rejections if reason is not None)
+        if table is not None and counts:
+            table = _attach_rejection_marker(table, counts)
+        return StagedConversion(table=table, rejections=tuple(self._rejections))
 
 
 def _coerce_receipt(raw: Receipt | Mapping[str, object]) -> Receipt | None:

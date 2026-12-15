@@ -337,6 +337,60 @@ class TestStagedConversion:
         assert all_bad.table is None
         assert all_bad.rejections == (staged.REASON_UNSUPPORTED_PAYLOAD,)
 
+    def test_mixed_integer_and_boolean_batch_failure_holds_without_raising(self):
+        for records in (
+            ({"event": 1}, {"event": True}),
+            ({"a": 1, "b": True}, {"a": True, "b": 1}),
+            ({"a": True, "b": 1}, {"a": 1, "b": True}),
+        ):
+            messages = [
+                _message(source_id=f"s{index}", copy_id=f"c{index}", **record)
+                for index, record in enumerate(records, start=1)
+            ]
+            result = staged.convert(messages)
+
+            assert result.table is None
+            assert result.rejections == (staged.REASON_UNSUPPORTED_PAYLOAD,) * 2
+            inner = _FakeSink()
+            sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+            with pytest.raises(staged.StagingConversionHeld, match="unsupported_payload=2"):
+                sink.write(result)
+            assert inner.writes == []
+
+        reverse = staged.convert([_message(event=True), _message(event=1)])
+        assert reverse.rejections == (None, None)
+        assert reverse.table is not None
+        assert reverse.table.column("event").to_pylist() == ["True", "1"]
+
+    def test_conversion_buffer_keeps_fully_rejected_poll_for_table_consumers(self):
+        inner = _FakeSink()
+        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        buffer = staged.StagedConversionBuffer()
+        clean = staged.convert([_message(source_id="s1", copy_id="c1")])
+        rejected = staged.convert([b"not json"])
+        assert rejected.table is None
+
+        buffer.add(clean)
+        buffer.add(rejected)
+        consolidated = buffer.consolidate()
+
+        assert consolidated.table is not None
+        assert consolidated.rejection_counts() == {staged.REASON_JSON_PARSE: 1}
+        assert consolidated.table.column(staged.REJECTIONS_COLUMN).to_pylist() == ["json_parse=1"]
+        assert (consolidated.table.schema.metadata or {})[staged.REJECTIONS_METADATA_KEY] == b'{"json_parse":1}'
+        for candidate in (consolidated, consolidated.table):
+            with pytest.raises(staged.StagingConversionHeld, match="json_parse=1"):
+                sink.write(candidate)
+
+        only_rejected = staged.StagedConversionBuffer()
+        only_rejected.add(rejected)
+        only = only_rejected.consolidate()
+        assert only.table is None
+        assert only.rejections == (staged.REASON_JSON_PARSE,)
+        with pytest.raises(staged.StagingConversionHeld, match="json_parse=1"):
+            sink.write(only)
+        assert inner.writes == []
+
     def test_empty_input(self):
         result = staged.convert([])
 
