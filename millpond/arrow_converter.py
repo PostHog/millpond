@@ -661,6 +661,57 @@ def _decode_value(raw: bytes, limit: int | None = None) -> bytes:
     return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
+def decode_message(raw: bytes) -> dict | None:
+    """Decode one Kafka message value into a JSON object, or None if unusable.
+
+    Decompresses LZ4-framed values (see `_decode_value`) and parses JSON via
+    orjson. Undecodable frames, malformed JSON and non-object JSON are logged
+    and skipped, the same way `convert` has always handled them. Callers that
+    need per-message outcomes (rather than just a table) use this directly and
+    then `convert_records`.
+    """
+    try:
+        raw = _decode_value(raw)
+    except (OSError, OversizedValueError) as e:
+        # Counted with the unparseable values (records_skipped_total
+        # reason=json_parse): the caller counts every value convert drops.
+        log.warning("Skipping undecodable LZ4-framed value (%d bytes): %s", len(raw), e)
+        return None
+    try:
+        parsed = orjson.loads(raw)
+    except orjson.JSONDecodeError:
+        log.warning("Skipping malformed JSON value (%d bytes)", len(raw))
+        return None
+    if not isinstance(parsed, dict):
+        log.warning("Skipping non-dict JSON value: %s", type(parsed).__name__)
+        return None
+    return parsed
+
+
+def convert_records(records: list[dict], json_text_columns: Collection[str] = ()) -> pa.Table | None:
+    """Build an Arrow table from already-parsed JSON objects.
+
+    The record-to-table half of `convert`: flattens nested values to JSON text,
+    builds the union schema, handles mixed-type fields and numeric
+    normalization. Returns None for an empty list.
+    """
+    if not records:
+        return None
+
+    records = _flatten_nested_to_json(records)
+    records = _jsonify_json_text_columns(records, json_text_columns)
+    schema = _build_schema(records)
+    patched = _stringify_mixed_type_values(records, schema)
+    if patched is not records:
+        # Mixed types were found and coerced — re-infer schema with string types
+        schema = _build_schema(patched)
+    patched = _floatify_integers_in_float_fields(patched, schema)
+    table = pa.Table.from_pylist(patched, schema=schema)
+    table = _normalize_numeric_types(table)
+    table = _drop_null_typed_columns(table)
+    return table
+
+
 def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> pa.Table | None:
     """Convert raw Kafka message values to an Arrow table.
 
@@ -678,35 +729,7 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> p
     """
     records = []
     for raw in messages:
-        try:
-            raw = _decode_value(raw)
-        except (OSError, OversizedValueError) as e:
-            # Counted with the unparseable values (records_skipped_total
-            # reason=json_parse): the caller counts every value convert drops.
-            log.warning("Skipping undecodable LZ4-framed value (%d bytes): %s", len(raw), e)
-            continue
-        try:
-            parsed = orjson.loads(raw)
-        except orjson.JSONDecodeError:
-            log.warning("Skipping malformed JSON: %s", raw[:200])
-            continue
-        if not isinstance(parsed, dict):
-            log.warning("Skipping non-dict JSON value: %s", type(parsed).__name__)
-            continue
-        records.append(parsed)
-
-    if not records:
-        return None
-
-    records = _flatten_nested_to_json(records)
-    records = _jsonify_json_text_columns(records, json_text_columns)
-    schema = _build_schema(records)
-    patched = _stringify_mixed_type_values(records, schema)
-    if patched is not records:
-        # Mixed types were found and coerced — re-infer schema with string types
-        schema = _build_schema(patched)
-    patched = _floatify_integers_in_float_fields(patched, schema)
-    table = pa.Table.from_pylist(patched, schema=schema)
-    table = _normalize_numeric_types(table)
-    table = _drop_null_typed_columns(table)
-    return table
+        parsed = decode_message(raw)
+        if parsed is not None:
+            records.append(parsed)
+    return convert_records(records, json_text_columns)

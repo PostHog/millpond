@@ -205,10 +205,10 @@ _last_committed_offset = Gauge(
 # 1 while a flush is held (main.py `_FlushHold`, raised by a sink as
 # `sink.FlushHeld`): the pending batch is kept, its offsets are not
 # committed and consumption is paused until the sink accepts it. `reason`
-# is the sink's closed `hold_reason` (today only
-# `hoglake_schema_change_refused`: a new column the catalog credential
-# may not add). Lag keeps being sampled during a hold, so the two read
-# together: held, and how far behind.
+# is the sink's closed `hold_reason` (`hoglake_schema_change_refused` for a
+# new column the catalog credential may not add, `staging_evidence` while a
+# staged flush waits for receipt evidence). Lag keeps being sampled during a
+# hold, so the two read together: held, and how far behind.
 _flush_held = Gauge(
     "millpond_flush_held",
     "1 while the pending flush is held (offsets uncommitted, consumption paused) until the sink accepts it",

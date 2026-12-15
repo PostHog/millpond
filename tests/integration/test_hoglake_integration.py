@@ -27,6 +27,7 @@ from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import httpx
+import orjson
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -40,6 +41,7 @@ from pyhoglake import (
 )
 from pyhoglake.types import columns_to_arrow_schema
 
+from millpond import staged
 from millpond.hoglake import HoglakeSink, HoglakeSinkError, is_retryable, table_schema_for_batch
 from millpond.main import _flush
 from tests.hoglake_stack import stack
@@ -2722,3 +2724,71 @@ class TestObjectPrefixNotNullLive:
         objects = [o for o in _list_objects(DATA_PATH, cfg) if o.endswith(".parquet")]
         assert len(objects) == 2
         assert _registry_sum(metrics._hoglake_orphaned_files_total, "_total") == orphans_before
+
+
+class TestStagedSink:
+    def test_missing_evidence_holds_whole_flush_and_published_rows_hide_private_ids(self, hog_stack, client):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        clock_a = datetime(2026, 3, 1, 12, 0, 0, 123456, tzinfo=UTC)
+        clock_b = datetime(2026, 3, 1, 12, 0, 1, 654321, tzinfo=UTC)
+        shared_uuid = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+
+        def message(source_id, copy_id, event):
+            return orjson.dumps(
+                {
+                    "uuid": shared_uuid,
+                    "event": event,
+                    "team_id": 7,
+                    "source_id": source_id,
+                    "copy_id": copy_id,
+                }
+            )
+
+        conversion = staged.convert(
+            [
+                message("s1", "c1", "early"),
+                message("s2", "c2", "late"),
+                message("s3", "c3", "null-clock"),
+            ]
+        )
+        assert conversion.table is not None
+        receipts = {
+            staged.ReceiptKey("7", "events-v1", "s1", "c1"): staged.Receipt(7, "events-v1", "s1", "c1", clock_a, 1),
+            staged.ReceiptKey("7", "events-v1", "s3", "c3"): staged.Receipt(7, "events-v1", "s3", "c3", None, 1),
+        }
+
+        def lookup(keys):
+            return [receipts[key] for key in keys if key in receipts]
+
+        sink = staged.StagedSink(inner, target_generation="events-v1", receipt_lookup=lookup)
+        offsets = (("events_json", 0, 0, 2),)
+        try:
+            with pytest.raises(staged.StagingEvidenceHeld) as held:
+                sink.write(conversion.table, kafka_offsets=offsets, trigger="size")
+            assert isinstance(held.value, staged.StagingEvidenceHeld)
+            assert held.value.hold_reason == "staging_evidence"
+            assert "missing_receipt=1" in str(held.value)
+            assert _snapshots(client, cfg) == []
+
+            receipts[staged.ReceiptKey("7", "events-v1", "s2", "c2")] = staged.Receipt(
+                7, "events-v1", "s2", "c2", clock_b, 1
+            )
+            assert sink.write(conversion.table, kafka_offsets=offsets, trigger="size") == 3
+        finally:
+            inner.close()
+
+        table = _read_all(client, cfg)
+        assert table.num_rows == 3
+        assert "source_id" not in table.column_names
+        assert "copy_id" not in table.column_names
+        assert "_inserted_at" in table.column_names
+        assert table.column("_inserted_at").null_count == 0
+        rows = {row["event"]: row for row in table.to_pylist()}
+        assert rows["early"]["uuid"] == shared_uuid
+        assert rows["late"]["uuid"] == shared_uuid
+        assert rows["null-clock"]["uuid"] == shared_uuid
+        assert rows["early"]["inserted_at"] == clock_a
+        assert rows["late"]["inserted_at"] == clock_b
+        assert rows["null-clock"]["inserted_at"] is None
+        assert [row["_source_inserted_at_version"] for row in rows.values()] == [1, 1, 1]

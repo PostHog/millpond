@@ -87,6 +87,13 @@ class TestConvert:
         table = convert(messages)
         assert table is None
 
+    def test_malformed_json_is_not_logged_raw(self, caplog):
+        marker = "sensitive-payload-marker"
+        with caplog.at_level(logging.WARNING, logger="millpond.arrow_converter"):
+            assert convert([marker.encode() + b"{"]) is None
+        assert marker not in caplog.text
+        assert "Skipping malformed JSON value" in caplog.text
+
     def test_empty_returns_none(self):
         table = convert([])
         assert table is None

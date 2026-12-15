@@ -1,0 +1,627 @@
+"""Unit tests for staged row conversion, identity, receipt join and staged sink."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta, timezone
+
+import orjson
+import pyarrow as pa
+import pytest
+
+from millpond import arrow_converter, staged
+from millpond.sink import FlushHeld
+from millpond.staged import (
+    COPY_ID_COLUMN,
+    INSERTED_AT_COLUMN,
+    SOURCE_ID_COLUMN,
+    SOURCE_INSERTED_AT_VERSION_COLUMN,
+    Receipt,
+    ReceiptKey,
+    StagedSink,
+    StagingEvidenceHeld,
+    join_receipts,
+    receipt_keys,
+)
+
+CLOCK_A = datetime(2026, 3, 1, 12, 0, 0, 123456, tzinfo=UTC)
+CLOCK_B = datetime(2026, 3, 1, 12, 0, 1, 654321, tzinfo=UTC)
+VERSION_KEY = "_source_inserted_at_version"
+
+
+def _message(**overrides) -> bytes:
+    record = {
+        "uuid": "11111111-1111-1111-1111-111111111111",
+        "event": "$pageview",
+        "team_id": 7,
+        "source_id": "source-1",
+        "copy_id": "copy-1",
+    }
+    record.update(overrides)
+    return orjson.dumps(record)
+
+
+def _receipt(**overrides) -> dict:
+    receipt = {
+        "team_id": 7,
+        "target_generation": "events-v1",
+        "source_id": "source-1",
+        "copy_id": "copy-1",
+        "inserted_at": CLOCK_A,
+        VERSION_KEY: 1,
+    }
+    receipt.update(overrides)
+    return receipt
+
+
+class _FakeSink:
+    def __init__(self):
+        self.writes = []
+        self.reset_count = 0
+        self.closed = False
+        self.is_retryable = lambda exc: False
+
+    def write(self, batch, **kwargs):
+        self.writes.append((batch, kwargs))
+        return batch.num_rows
+
+    def reset_caches(self):
+        self.reset_count += 1
+
+    def close(self):
+        self.closed = True
+
+
+class TestStagedConversion:
+    def test_conversion_preserves_identity_and_uses_normal_converter(self):
+        messages = [
+            _message(
+                uuid="aaaaaaaa-1111-1111-1111-111111111111",
+                source_id="source-a",
+                copy_id="copy-a",
+                properties={"plan": "pro", "nested": {"x": 1}},
+                score=3,
+            ),
+            _message(
+                uuid="bbbbbbbb-2222-2222-2222-222222222222",
+                source_id="source-b",
+                copy_id="copy-b",
+                properties={"plan": "free"},
+                score=4,
+            ),
+        ]
+
+        result = staged.convert(messages)
+
+        assert result.rejections == (None, None)
+        table = result.table
+        assert table is not None
+        assert table.column(SOURCE_ID_COLUMN).to_pylist() == ["source-a", "source-b"]
+        assert table.column(COPY_ID_COLUMN).to_pylist() == ["copy-a", "copy-b"]
+        assert table.schema.field(SOURCE_ID_COLUMN).type == pa.string()
+        assert table.schema.field(COPY_ID_COLUMN).type == pa.string()
+        assert table.schema.field("team_id").type == pa.int64()
+        assert table.schema.field("properties").type == pa.string()
+        assert orjson.loads(table.column("properties")[0].as_py()) == {"plan": "pro", "nested": {"x": 1}}
+        assert table.schema.field("score").type == pa.int64()
+        assert table.column("score").to_pylist() == [3, 4]
+
+    def test_rejections_are_aligned_and_accepted_rows_keep_order(self):
+        messages = [
+            _message(source_id="keep-1", copy_id="c1"),
+            b"not json",
+            orjson.dumps(["not", "a", "dict"]),
+            _message(source_id="", copy_id="c2"),
+            _message(source_id=42, copy_id="c3"),
+            _message(source_id="keep-2", copy_id=""),
+            _message(source_id="keep-2", copy_id=17),
+            _message(source_id="keep-2", copy_id="c4", team_id=None),
+            _message(source_id="keep-2", copy_id="c4", team_id="7"),
+            _message(source_id="keep-2", copy_id="c4", team_id=True),
+            _message(source_id="keep-2", copy_id="c4", team_id=0),
+            _message(source_id="keep-2", copy_id="c4", team_id=-3),
+            _message(source_id="keep-2", copy_id="c5", inserted_at="2026-03-01 00:00:00"),
+            _message(source_id="keep-2", copy_id="c6", _source_inserted_at_version=1),
+            _message(source_id="keep-2", copy_id="c7", _inserted_at="2026-03-01 00:00:00"),
+            _message(source_id="keep-2", copy_id="c8"),
+        ]
+
+        result = staged.convert(messages)
+
+        assert result.rejections == (
+            None,
+            staged.REASON_JSON_PARSE,
+            staged.REASON_JSON_PARSE,
+            staged.REASON_INVALID_SOURCE_ID,
+            staged.REASON_INVALID_SOURCE_ID,
+            staged.REASON_INVALID_COPY_ID,
+            staged.REASON_INVALID_COPY_ID,
+            staged.REASON_MISSING_TEAM_ID,
+            staged.REASON_INVALID_TEAM_ID,
+            staged.REASON_INVALID_TEAM_ID,
+            staged.REASON_INVALID_TEAM_ID,
+            staged.REASON_INVALID_TEAM_ID,
+            staged.REASON_RESERVED_COLUMN,
+            staged.REASON_RESERVED_COLUMN,
+            staged.REASON_RESERVED_COLUMN,
+            None,
+        )
+        assert result.rejection_counts() == {
+            "json_parse": 2,
+            "invalid_source_id": 2,
+            "invalid_copy_id": 2,
+            "missing_team_id": 1,
+            "invalid_team_id": 4,
+            "reserved_column": 3,
+        }
+        table = result.table
+        assert table is not None
+        assert table.num_rows == 2
+        assert table.column(SOURCE_ID_COLUMN).to_pylist() == ["keep-1", "keep-2"]
+        assert table.column(COPY_ID_COLUMN).to_pylist() == ["c1", "c8"]
+
+    def test_case_folded_reserved_columns_are_rejected(self):
+        messages = [
+            _message(Inserted_At="x"),
+            _message(_INSERTED_AT="x"),
+            _message(_Source_Inserted_At_Version=1),
+            _message(source_id="ok", copy_id="c"),
+        ]
+
+        result = staged.convert(messages)
+
+        assert result.rejections == (staged.REASON_RESERVED_COLUMN,) * 3 + (None,)
+        assert result.table is not None
+        assert result.table.num_rows == 1
+
+    def test_valid_records_match_normal_conversion(self):
+        messages = [
+            _message(uuid="a", source_id="s1", copy_id="c1", properties={"k": "v"}),
+            _message(uuid="b", source_id="s2", copy_id="c2", extra=[1, 2]),
+        ]
+
+        staged_table = staged.convert(messages).table
+        normal_table = arrow_converter.convert(messages)
+
+        assert staged_table is not None
+        assert normal_table is not None
+        assert staged_table.equals(normal_table)
+
+    def test_no_accepted_rows_returns_none_table(self):
+        result = staged.convert([b"bad", _message(source_id="")])
+
+        assert result.table is None
+        assert result.rejections == (staged.REASON_JSON_PARSE, staged.REASON_INVALID_SOURCE_ID)
+
+    def test_empty_input(self):
+        result = staged.convert([])
+
+        assert result.table is None
+        assert result.rejections == ()
+
+    def test_identity_columns_cannot_be_json_text_columns(self):
+        with pytest.raises(ValueError, match="identity columns"):
+            staged.convert([_message()], json_text_columns={SOURCE_ID_COLUMN})
+
+    def test_forwarding_retry_keeps_source_and_copy_identity(self):
+        raw = _message(source_id="original-source", copy_id="original-copy")
+
+        first = staged.convert([raw])
+        second = staged.convert([raw])
+
+        assert first.table is not None and second.table is not None
+        assert first.table.column(SOURCE_ID_COLUMN).to_pylist() == ["original-source"]
+        assert second.table.column(SOURCE_ID_COLUMN).to_pylist() == ["original-source"]
+        assert first.table.column(COPY_ID_COLUMN).to_pylist() == ["original-copy"]
+        assert second.table.column(COPY_ID_COLUMN).to_pylist() == ["original-copy"]
+
+
+class TestReceiptJoin:
+    def test_exact_clock_explicit_null_and_presence_marker(self):
+        conversion = staged.convert(
+            [
+                _message(uuid="a", source_id="s1", copy_id="c1"),
+                _message(uuid="b", source_id="s2", copy_id="c2"),
+            ]
+        )
+        assert conversion.table is not None
+
+        result = join_receipts(
+            conversion.table,
+            [
+                _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A),
+                _receipt(source_id="s2", copy_id="c2", inserted_at=None),
+            ],
+            target_generation="events-v1",
+        )
+
+        assert result.blocked is None
+        assert result.reasons == ()
+        ready = result.ready
+        assert ready is not None
+        assert ready.schema.field(INSERTED_AT_COLUMN).type == pa.timestamp("us", tz="UTC")
+        assert ready.schema.field(SOURCE_INSERTED_AT_VERSION_COLUMN).type == pa.int16()
+        assert not ready.schema.field(SOURCE_INSERTED_AT_VERSION_COLUMN).nullable
+        assert INSERTED_AT_COLUMN not in conversion.table.column_names
+        assert SOURCE_INSERTED_AT_VERSION_COLUMN not in conversion.table.column_names
+        assert "_inserted_at" not in ready.column_names
+        assert ready.column(INSERTED_AT_COLUMN).to_pylist() == [CLOCK_A, None]
+        assert ready.column(INSERTED_AT_COLUMN).null_count == 1
+        assert ready.column(SOURCE_INSERTED_AT_VERSION_COLUMN).to_pylist() == [1, 1]
+
+    def test_clock_is_normalized_to_utc_without_losing_microseconds(self):
+        conversion = staged.convert([_message(source_id="s1", copy_id="c1")])
+        assert conversion.table is not None
+        local = datetime(2026, 3, 1, 14, 0, 0, 123456, tzinfo=timezone(timedelta(hours=2)))
+
+        result = join_receipts(
+            conversion.table,
+            [Receipt(7, "events-v1", "s1", "c1", local, 1)],
+            target_generation="events-v1",
+        )
+
+        assert result.ready is not None
+        assert result.ready.column(INSERTED_AT_COLUMN).to_pylist() == [CLOCK_A]
+
+    def test_receipt_requires_explicit_presence_marker(self):
+        with pytest.raises(TypeError):
+            Receipt(7, "events-v1", "s1", "c1", CLOCK_A)
+
+        conversion = staged.convert([_message(source_id="s1", copy_id="c1")])
+        assert conversion.table is not None
+        result = join_receipts(
+            conversion.table,
+            [Receipt(7, "events-v1", "s1", "c1", CLOCK_A, None)],
+            target_generation="events-v1",
+        )
+        assert result.ready is None
+        assert result.reasons == (staged.REASON_MISSING_PRESENCE,)
+
+    def test_out_of_order_and_identical_duplicate_receipts(self):
+        conversion = staged.convert(
+            [
+                _message(source_id="s1", copy_id="c1"),
+                _message(source_id="s2", copy_id="c2"),
+                _message(source_id="s3", copy_id="c3"),
+            ]
+        )
+        assert conversion.table is not None
+        receipts = [
+            _receipt(source_id="s3", copy_id="c3", inserted_at=CLOCK_B),
+            _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A),
+            _receipt(source_id="s2", copy_id="c2", inserted_at=None),
+            _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A),
+        ]
+
+        result = join_receipts(conversion.table, receipts, target_generation="events-v1")
+
+        assert result.blocked is None
+        assert result.ready is not None
+        assert result.ready.column(SOURCE_ID_COLUMN).to_pylist() == ["s1", "s2", "s3"]
+        assert result.ready.column(INSERTED_AT_COLUMN).to_pylist() == [CLOCK_A, None, CLOCK_B]
+        assert result.ready.column(SOURCE_INSERTED_AT_VERSION_COLUMN).to_pylist() == [1, 1, 1]
+
+    def test_missing_evidence_blocks_and_explicit_null_is_valid(self):
+        cases = {
+            "no-receipt": [],
+            "missing-marker": [_receipt(source_id="missing-marker", copy_id="c", **{VERSION_KEY: None})],
+            "no-marker-key": [
+                {
+                    key: value
+                    for key, value in _receipt(source_id="no-marker-key", copy_id="c").items()
+                    if key != VERSION_KEY
+                }
+            ],
+            "old-marker-key": [
+                {
+                    key: value
+                    for key, value in _receipt(source_id="old-marker-key", copy_id="c").items()
+                    if key != VERSION_KEY
+                }
+                | {"source_inserted_at_version": 1}
+            ],
+            "unsupported-version": [_receipt(source_id="unsupported-version", copy_id="c", **{VERSION_KEY: 2})],
+            "missing-inserted-at": [
+                {
+                    key: value
+                    for key, value in _receipt(source_id="missing-inserted-at", copy_id="c").items()
+                    if key != "inserted_at"
+                }
+            ],
+            "naive-clock": [
+                _receipt(
+                    source_id="naive-clock",
+                    copy_id="c",
+                    inserted_at=datetime(2026, 3, 1, 12, 0, 0, 123456),
+                )
+            ],
+            "invalid-clock": [_receipt(source_id="invalid-clock", copy_id="c", inserted_at="2026-03-01T12:00:00Z")],
+            "explicit-null": [_receipt(source_id="explicit-null", copy_id="c", inserted_at=None)],
+        }
+        messages = [_message(source_id=source_id, copy_id="c") for source_id in cases]
+        conversion = staged.convert(messages)
+        assert conversion.table is not None
+        receipts = [receipt for values in cases.values() for receipt in values]
+
+        result = join_receipts(conversion.table, receipts, target_generation="events-v1")
+
+        assert result.ready is not None
+        assert result.ready.column(SOURCE_ID_COLUMN).to_pylist() == ["explicit-null"]
+        assert result.ready.column(INSERTED_AT_COLUMN).to_pylist() == [None]
+        assert result.ready.column(SOURCE_INSERTED_AT_VERSION_COLUMN).to_pylist() == [1]
+        assert result.blocked is not None
+        assert result.blocked.column(SOURCE_ID_COLUMN).to_pylist() == [
+            "no-receipt",
+            "missing-marker",
+            "no-marker-key",
+            "old-marker-key",
+            "unsupported-version",
+            "missing-inserted-at",
+            "naive-clock",
+            "invalid-clock",
+        ]
+        assert result.reasons == (
+            staged.REASON_MISSING_RECEIPT,
+            staged.REASON_MISSING_PRESENCE,
+            staged.REASON_MISSING_PRESENCE,
+            staged.REASON_MISSING_PRESENCE,
+            staged.REASON_UNSUPPORTED_PRESENCE_VERSION,
+            staged.REASON_MISSING_INSERTED_AT,
+            staged.REASON_INVALID_INSERTED_AT,
+            staged.REASON_INVALID_INSERTED_AT,
+        )
+
+    def test_conflicting_receipts_block(self):
+        conversion = staged.convert(
+            [
+                _message(source_id="different-clocks", copy_id="c"),
+                _message(source_id="null-vs-clock", copy_id="c"),
+                _message(source_id="valid-vs-missing-marker", copy_id="c"),
+            ]
+        )
+        assert conversion.table is not None
+        receipts = [
+            _receipt(source_id="different-clocks", copy_id="c", inserted_at=CLOCK_A),
+            _receipt(source_id="different-clocks", copy_id="c", inserted_at=CLOCK_B),
+            _receipt(source_id="null-vs-clock", copy_id="c", inserted_at=None),
+            _receipt(source_id="null-vs-clock", copy_id="c", inserted_at=CLOCK_A),
+            _receipt(source_id="valid-vs-missing-marker", copy_id="c", inserted_at=CLOCK_A),
+            _receipt(source_id="valid-vs-missing-marker", copy_id="c", **{VERSION_KEY: None}),
+        ]
+
+        result = join_receipts(conversion.table, receipts, target_generation="events-v1")
+
+        assert result.ready is None
+        assert result.blocked is not None
+        assert result.reasons == (staged.REASON_CONFLICTING_RECEIPTS,) * 3
+
+    def test_duplicate_uuids_join_by_copy_identity_not_uuid(self):
+        shared_uuid = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+        messages = [
+            _message(uuid=shared_uuid, source_id="same-source", copy_id="early-copy"),
+            _message(uuid=shared_uuid, source_id="same-source", copy_id="late-copy"),
+            _message(uuid=shared_uuid, source_id="same-source", copy_id="missing-copy"),
+        ]
+        conversion = staged.convert(messages)
+        assert conversion.table is not None
+        receipts = [
+            _receipt(source_id="same-source", copy_id="late-copy", inserted_at=CLOCK_B),
+            _receipt(source_id="same-source", copy_id="early-copy", inserted_at=CLOCK_A),
+        ]
+
+        result = join_receipts(conversion.table, receipts, target_generation="events-v1")
+
+        assert result.ready is not None
+        assert result.ready.column("uuid").to_pylist() == [shared_uuid, shared_uuid]
+        assert result.ready.column(COPY_ID_COLUMN).to_pylist() == ["early-copy", "late-copy"]
+        assert result.ready.column(INSERTED_AT_COLUMN).to_pylist() == [CLOCK_A, CLOCK_B]
+        assert result.blocked is not None
+        assert result.blocked.column(COPY_ID_COLUMN).to_pylist() == ["missing-copy"]
+        assert result.reasons == (staged.REASON_MISSING_RECEIPT,)
+
+    def test_key_requires_matching_team_generation_source_and_copy(self):
+        conversion = staged.convert(
+            [
+                _message(team_id=7, source_id="s1", copy_id="c1"),
+                _message(team_id=8, source_id="s1", copy_id="c1"),
+            ]
+        )
+        assert conversion.table is not None
+        receipts = [
+            _receipt(team_id=7, source_id="s1", copy_id="c1", inserted_at=CLOCK_A),
+            _receipt(team_id=8, target_generation="events-v2", source_id="s1", copy_id="c1", inserted_at=CLOCK_B),
+            _receipt(team_id=0, source_id="s1", copy_id="c1", inserted_at=CLOCK_B),
+        ]
+
+        result = join_receipts(conversion.table, receipts, target_generation="events-v1")
+
+        assert result.ready is not None
+        assert result.ready.column("team_id").to_pylist() == [7]
+        assert result.ready.column(INSERTED_AT_COLUMN).to_pylist() == [CLOCK_A]
+        assert result.blocked is not None
+        assert result.blocked.column("team_id").to_pylist() == [8]
+        assert result.reasons == (staged.REASON_MISSING_RECEIPT,)
+
+    def test_string_team_id_receipt_matches_integer_row(self):
+        conversion = staged.convert([_message(team_id=7, source_id="s1", copy_id="c1")])
+        assert conversion.table is not None
+        receipt = Receipt("7", "events-v1", "s1", "c1", CLOCK_A, 1)
+
+        result = join_receipts(conversion.table, [receipt], target_generation="events-v1")
+
+        assert result.ready is not None
+        assert result.ready.column(INSERTED_AT_COLUMN).to_pylist() == [CLOCK_A]
+
+    def test_receipt_key_rejects_nonpositive_and_invalid_team_ids(self):
+        assert Receipt(7, "gen", "src", "copy", None, 1).key == ReceiptKey("7", "gen", "src", "copy")
+        for team_id in (0, -1, True, "0", "-1", "07", "team"):
+            with pytest.raises(ValueError):
+                _ = Receipt(team_id, "gen", "src", "copy", None, 1).key
+        with pytest.raises(ValueError):
+            _ = Receipt(7, "gen", "", "copy", None, 1).key
+
+    def test_duplicate_source_copy_rows_publish_once_or_block_when_different(self):
+        conversion = staged.convert(
+            [
+                _message(uuid="same", source_id="dup-identical", copy_id="c1"),
+                _message(uuid="same", source_id="dup-identical", copy_id="c1"),
+                _message(uuid="one", source_id="dup-different", copy_id="c1"),
+                _message(uuid="two", source_id="dup-different", copy_id="c1"),
+            ]
+        )
+        assert conversion.table is not None
+        receipts = [
+            _receipt(source_id="dup-identical", copy_id="c1", inserted_at=CLOCK_A),
+            _receipt(source_id="dup-different", copy_id="c1", inserted_at=CLOCK_B),
+        ]
+
+        result = join_receipts(conversion.table, receipts, target_generation="events-v1")
+
+        assert result.ready is not None
+        assert result.ready.column(SOURCE_ID_COLUMN).to_pylist() == ["dup-identical"]
+        assert result.blocked is not None
+        assert result.blocked.column(SOURCE_ID_COLUMN).to_pylist() == ["dup-different", "dup-different"]
+        assert result.reasons == (staged.REASON_CONFLICTING_DUPLICATES,) * 2
+
+    def test_join_rejects_case_folded_evidence_or_sink_columns(self):
+        conversion = staged.convert([_message()])
+        assert conversion.table is not None
+        for column in ("Inserted_At", "_SOURCE_INSERTED_AT_VERSION", "_INSERTED_AT"):
+            table = conversion.table.append_column(column, pa.array(["x"]))
+            with pytest.raises(ValueError, match="evidence or sink columns"):
+                join_receipts(table, [], target_generation="events-v1")
+
+    def test_join_rejects_missing_identity_columns(self):
+        table = pa.table({"team_id": [7]})
+        with pytest.raises(ValueError, match="missing required column"):
+            join_receipts(table, [], target_generation="events-v1")
+
+    def test_join_rejects_empty_target_generation(self):
+        conversion = staged.convert([_message()])
+        assert conversion.table is not None
+        with pytest.raises(ValueError, match="target_generation"):
+            join_receipts(conversion.table, [], target_generation="")
+
+    def test_join_handles_none_and_empty_table(self):
+        assert join_receipts(None, [], target_generation="events-v1") == staged.ReceiptJoin(None, None, ())
+        empty = pa.table(
+            {
+                "team_id": pa.array([], type=pa.int64()),
+                SOURCE_ID_COLUMN: pa.array([], type=pa.string()),
+                COPY_ID_COLUMN: pa.array([], type=pa.string()),
+            }
+        )
+        assert join_receipts(empty, [], target_generation="events-v1") == staged.ReceiptJoin(None, None, ())
+
+    def test_rows_with_invalid_identity_or_team_are_blocked(self):
+        table = pa.table(
+            {
+                "team_id": [7, None, 0, 7],
+                SOURCE_ID_COLUMN: ["s", "s", "s", ""],
+                COPY_ID_COLUMN: ["c", "c", "c", "c"],
+            }
+        )
+
+        result = join_receipts(
+            table,
+            [_receipt(team_id=7, source_id="s", copy_id="c", inserted_at=CLOCK_A)],
+            target_generation="events-v1",
+        )
+
+        assert result.ready is not None
+        assert result.ready.column(INSERTED_AT_COLUMN).to_pylist() == [CLOCK_A]
+        assert result.blocked is not None
+        assert result.reasons == (
+            staged.REASON_INVALID_TEAM_ID,
+            staged.REASON_INVALID_TEAM_ID,
+            staged.REASON_INVALID_IDENTITY,
+        )
+
+    def test_receipt_keys_are_unique_and_skip_invalid_rows(self):
+        conversion = staged.convert(
+            [
+                _message(team_id=7, source_id="s1", copy_id="c1"),
+                _message(team_id=7, source_id="s1", copy_id="c1"),
+                _message(team_id=7, source_id="s2", copy_id="c2"),
+                _message(team_id=0, source_id="s3", copy_id="c3"),
+            ]
+        )
+        assert conversion.table is not None
+
+        assert receipt_keys(conversion.table, target_generation="events-v1") == (
+            ReceiptKey("7", "events-v1", "s1", "c1"),
+            ReceiptKey("7", "events-v1", "s2", "c2"),
+        )
+
+
+class TestStagedSink:
+    def test_missing_evidence_holds_whole_flush_then_publishes_without_private_ids(self):
+        inner = _FakeSink()
+        store = {
+            ReceiptKey("7", "events-v1", "s1", "c1"): _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A),
+        }
+        lookup_calls = []
+
+        def lookup(keys):
+            lookup_calls.append(tuple(keys))
+            return [store[key] for key in keys if key in store]
+
+        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lookup)
+        conversion = staged.convert(
+            [
+                _message(uuid="a", source_id="s1", copy_id="c1"),
+                _message(uuid="b", source_id="s2", copy_id="c2"),
+            ]
+        )
+        assert conversion.table is not None
+
+        with pytest.raises(StagingEvidenceHeld) as held:
+            sink.write(conversion.table, kafka_offsets=(("events", 0, 0, 1),), trigger="size")
+
+        assert isinstance(held.value, FlushHeld)
+        assert held.value.hold_reason == "staging_evidence"
+        assert "missing_receipt=1" in str(held.value)
+        assert inner.writes == []
+
+        store[ReceiptKey("7", "events-v1", "s2", "c2")] = _receipt(source_id="s2", copy_id="c2", inserted_at=None)
+        written = sink.write(conversion.table, kafka_offsets=(("events", 0, 0, 1),), trigger="size")
+
+        assert written == 2
+        assert len(inner.writes) == 1
+        published, kwargs = inner.writes[0]
+        assert kwargs == {"kafka_offsets": (("events", 0, 0, 1),), "trigger": "size"}
+        assert SOURCE_ID_COLUMN not in published.column_names
+        assert COPY_ID_COLUMN not in published.column_names
+        assert published.column(INSERTED_AT_COLUMN).to_pylist() == [CLOCK_A, None]
+        assert published.column(SOURCE_INSERTED_AT_VERSION_COLUMN).to_pylist() == [1, 1]
+        assert len(lookup_calls) == 2
+
+    def test_staged_sink_deduplicates_identical_rows_before_publish(self):
+        inner = _FakeSink()
+        receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)
+        sink = StagedSink(
+            inner,
+            target_generation="events-v1",
+            receipt_lookup=lambda keys: [receipt],
+        )
+        conversion = staged.convert(
+            [
+                _message(uuid="same", source_id="s1", copy_id="c1"),
+                _message(uuid="same", source_id="s1", copy_id="c1"),
+            ]
+        )
+        assert conversion.table is not None
+
+        assert sink.write(conversion.table) == 1
+        published, _kwargs = inner.writes[0]
+        assert published.num_rows == 1
+
+    def test_staged_sink_delegates_sink_protocol_and_hooks(self):
+        inner = _FakeSink()
+        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+
+        sink.reset_caches()
+        sink.close()
+
+        assert inner.reset_count == 1
+        assert inner.closed is True
+        assert sink.is_retryable(RuntimeError("x")) is False

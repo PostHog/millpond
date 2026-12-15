@@ -1,0 +1,432 @@
+"""Staged row conversion and receipt join for deletion coverage.
+
+Staged rows preserve the source record's immutable opaque ``source_id`` and
+``copy_id`` and only publish once a receipt establishes the source
+``inserted_at``, including an explicit null. Receipts are keyed by
+``(team_id, target_generation, source_id, copy_id)``; matching never uses event
+UUIDs or the sink's flush-time ``_inserted_at``.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+import pyarrow as pa
+
+from millpond import arrow_converter
+from millpond.sink import FlushHeld
+
+SOURCE_ID_COLUMN = "source_id"
+COPY_ID_COLUMN = "copy_id"
+TEAM_ID_COLUMN = "team_id"
+INSERTED_AT_COLUMN = "inserted_at"
+SOURCE_INSERTED_AT_VERSION_COLUMN = "_source_inserted_at_version"
+SINK_INSERTED_AT_COLUMN = "_inserted_at"
+SOURCE_INSERTED_AT_VERSION = 1
+
+INSERTED_AT_TYPE = pa.timestamp("us", tz="UTC")
+SOURCE_INSERTED_AT_VERSION_TYPE = pa.int16()
+
+RESERVED_INPUT_COLUMNS = frozenset({INSERTED_AT_COLUMN, SOURCE_INSERTED_AT_VERSION_COLUMN, SINK_INSERTED_AT_COLUMN})
+_RESERVED_FOLDED = frozenset(name.casefold() for name in RESERVED_INPUT_COLUMNS)
+_PRIVATE_COLUMNS = (SOURCE_ID_COLUMN, COPY_ID_COLUMN)
+_IDENTITY_COLUMNS = frozenset({SOURCE_ID_COLUMN, COPY_ID_COLUMN, TEAM_ID_COLUMN})
+
+REASON_JSON_PARSE = "json_parse"
+REASON_INVALID_SOURCE_ID = "invalid_source_id"
+REASON_INVALID_COPY_ID = "invalid_copy_id"
+REASON_MISSING_TEAM_ID = "missing_team_id"
+REASON_INVALID_TEAM_ID = "invalid_team_id"
+REASON_RESERVED_COLUMN = "reserved_column"
+
+REASON_MISSING_RECEIPT = "missing_receipt"
+REASON_MISSING_PRESENCE = "missing_presence"
+REASON_MISSING_INSERTED_AT = "missing_inserted_at"
+REASON_UNSUPPORTED_PRESENCE_VERSION = "unsupported_presence_version"
+REASON_INVALID_INSERTED_AT = "invalid_inserted_at"
+REASON_CONFLICTING_RECEIPTS = "conflicting_receipts"
+REASON_INVALID_IDENTITY = "invalid_identity"
+REASON_CONFLICTING_DUPLICATES = "conflicting_duplicates"
+
+_INT64_MAX = 2**63 - 1
+_TEAM_ID_RE = re.compile(r"^[1-9][0-9]*$")
+_MISSING = object()
+
+
+@dataclass(frozen=True)
+class ReceiptKey:
+    """Exact join key: canonical positive team ID plus opaque copy identifiers."""
+
+    team_id: str
+    target_generation: str
+    source_id: str
+    copy_id: str
+
+
+@dataclass(frozen=True)
+class Receipt:
+    """Typed receipt boundary for one committed source copy.
+
+    ``inserted_at`` is the exact UTC stored clock or ``None`` for an explicit
+    source null. ``inserted_at_present`` distinguishes a wire record that
+    omitted the field from one carrying an explicit null. The presence marker
+    must be supplied explicitly and equal ``_source_inserted_at_version = 1``.
+    """
+
+    team_id: int | str
+    target_generation: str
+    source_id: str
+    copy_id: str
+    inserted_at: datetime | None
+    source_inserted_at_version: int | None
+    inserted_at_present: bool = True
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, object]) -> Receipt:
+        try:
+            team_id = raw[TEAM_ID_COLUMN]
+            target_generation = raw["target_generation"]
+            source_id = raw[SOURCE_ID_COLUMN]
+            copy_id = raw[COPY_ID_COLUMN]
+        except KeyError:
+            raise ValueError("receipt is missing a key field") from None
+        return cls(
+            team_id=team_id,
+            target_generation=target_generation,
+            source_id=source_id,
+            copy_id=copy_id,
+            inserted_at=raw.get(INSERTED_AT_COLUMN),
+            source_inserted_at_version=raw.get(SOURCE_INSERTED_AT_VERSION_COLUMN),
+            inserted_at_present=INSERTED_AT_COLUMN in raw,
+        )
+
+    @property
+    def key(self) -> ReceiptKey:
+        team_id = _team_key(self.team_id)
+        if team_id is None:
+            raise ValueError("invalid receipt team_id")
+        for name in ("target_generation", "source_id", "copy_id"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or value == "":
+                raise ValueError(f"invalid receipt {name}")
+        return ReceiptKey(team_id, self.target_generation, self.source_id, self.copy_id)
+
+    def evidence(self) -> _Evidence:
+        version = self.source_inserted_at_version
+        if version is None:
+            return _Evidence(False, REASON_MISSING_PRESENCE)
+        if type(version) is not int or version != SOURCE_INSERTED_AT_VERSION:
+            return _Evidence(False, REASON_UNSUPPORTED_PRESENCE_VERSION)
+        if not self.inserted_at_present:
+            return _Evidence(False, REASON_MISSING_INSERTED_AT)
+        ok, inserted_at = _normalize_inserted_at(self.inserted_at)
+        if not ok:
+            return _Evidence(False, REASON_INVALID_INSERTED_AT)
+        return _Evidence(True, inserted_at=inserted_at)
+
+
+@dataclass(frozen=True)
+class StagedConversion:
+    """Converted rows plus per-message rejection reasons aligned to the input."""
+
+    table: pa.Table | None
+    rejections: tuple[str | None, ...] = ()
+
+    def rejection_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for reason in self.rejections:
+            if reason is not None:
+                counts[reason] = counts.get(reason, 0) + 1
+        return counts
+
+
+@dataclass(frozen=True)
+class ReceiptJoin:
+    """Publishable rows and held rows with reasons aligned to ``blocked``."""
+
+    ready: pa.Table | None
+    blocked: pa.Table | None
+    reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _Evidence:
+    valid: bool
+    reason: str | None = None
+    inserted_at: datetime | None = None
+
+
+def _team_key(value: object) -> str | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value) if 1 <= value <= _INT64_MAX else None
+    if isinstance(value, str) and _TEAM_ID_RE.fullmatch(value) and int(value) <= _INT64_MAX:
+        return value
+    return None
+
+
+def _normalize_inserted_at(value: object) -> tuple[bool, datetime | None]:
+    if value is None:
+        return True, None
+    if not isinstance(value, datetime):
+        return False, None
+    if value.tzinfo is None or value.utcoffset() is None:
+        return False, None
+    return True, value.astimezone(UTC)
+
+
+def _validate_source_record(record: dict) -> str | None:
+    if any(isinstance(key, str) and key.casefold() in _RESERVED_FOLDED for key in record):
+        return REASON_RESERVED_COLUMN
+    source_id = record.get(SOURCE_ID_COLUMN, _MISSING)
+    if not isinstance(source_id, str) or source_id == "":
+        return REASON_INVALID_SOURCE_ID
+    copy_id = record.get(COPY_ID_COLUMN, _MISSING)
+    if not isinstance(copy_id, str) or copy_id == "":
+        return REASON_INVALID_COPY_ID
+    team_id = record.get(TEAM_ID_COLUMN, _MISSING)
+    if team_id is _MISSING or team_id is None:
+        return REASON_MISSING_TEAM_ID
+    if type(team_id) is not int or not (1 <= team_id <= _INT64_MAX):
+        return REASON_INVALID_TEAM_ID
+    return None
+
+
+def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> StagedConversion:
+    """Convert raw Kafka values into staged rows with immutable identities."""
+    reserved_columns = set(json_text_columns) & _IDENTITY_COLUMNS
+    if reserved_columns:
+        raise ValueError(f"identity columns cannot be JSON-text columns: {sorted(reserved_columns)}")
+
+    records: list[dict] = []
+    rejections: list[str | None] = []
+    for raw in messages:
+        parsed = arrow_converter.decode_message(raw)
+        if parsed is None:
+            rejections.append(REASON_JSON_PARSE)
+            continue
+        reason = _validate_source_record(parsed)
+        if reason is not None:
+            rejections.append(reason)
+            continue
+        records.append(parsed)
+        rejections.append(None)
+
+    table = arrow_converter.convert_records(records, json_text_columns=json_text_columns)
+    return StagedConversion(table=table, rejections=tuple(rejections))
+
+
+def _coerce_receipt(raw: Receipt | Mapping[str, object]) -> Receipt | None:
+    if isinstance(raw, Receipt):
+        return raw
+    if isinstance(raw, Mapping):
+        try:
+            return Receipt.from_mapping(raw)
+        except ValueError:
+            return None
+    return None
+
+
+def _resolve_evidence(outcomes: list[_Evidence]) -> tuple[str | None, datetime | None]:
+    valid = {outcome.inserted_at for outcome in outcomes if outcome.valid}
+    invalid = {outcome.reason for outcome in outcomes if not outcome.valid}
+    if invalid:
+        if valid or len(invalid) > 1:
+            return REASON_CONFLICTING_RECEIPTS, None
+        return next(iter(invalid)), None
+    if len(valid) > 1:
+        return REASON_CONFLICTING_RECEIPTS, None
+    return None, next(iter(valid))
+
+
+def _validate_table(table: pa.Table) -> None:
+    names = set(table.column_names)
+    for required in (TEAM_ID_COLUMN, SOURCE_ID_COLUMN, COPY_ID_COLUMN):
+        if required not in names:
+            raise ValueError(f"staged table is missing required column {required!r}")
+    forbidden = [name for name in table.column_names if name.casefold() in _RESERVED_FOLDED]
+    if forbidden:
+        raise ValueError(f"staged table must not contain evidence or sink columns: {sorted(forbidden)}")
+
+
+def _row_keys(table: pa.Table, target_generation: str) -> list[tuple[ReceiptKey | None, str | None]]:
+    team_ids = table.column(TEAM_ID_COLUMN).to_pylist()
+    source_ids = table.column(SOURCE_ID_COLUMN).to_pylist()
+    copy_ids = table.column(COPY_ID_COLUMN).to_pylist()
+    keys: list[tuple[ReceiptKey | None, str | None]] = []
+    for team_id, source_id, copy_id in zip(team_ids, source_ids, copy_ids, strict=True):
+        team_key = _team_key(team_id) if type(team_id) is int else None
+        if team_key is None:
+            keys.append((None, REASON_INVALID_TEAM_ID))
+            continue
+        if not isinstance(source_id, str) or source_id == "" or not isinstance(copy_id, str) or copy_id == "":
+            keys.append((None, REASON_INVALID_IDENTITY))
+            continue
+        keys.append((ReceiptKey(team_key, target_generation, source_id, copy_id), None))
+    return keys
+
+
+def receipt_keys(table: pa.Table | None, *, target_generation: str) -> tuple[ReceiptKey, ...]:
+    """Unique receipt keys referenced by a staged table, in first-seen order."""
+    if not isinstance(target_generation, str) or target_generation == "":
+        raise ValueError("target_generation must be a non-empty string")
+    if table is None:
+        return ()
+    _validate_table(table)
+    seen: dict[ReceiptKey, None] = {}
+    for key, _reason in _row_keys(table, target_generation):
+        if key is not None:
+            seen.setdefault(key, None)
+    return tuple(seen)
+
+
+def join_receipts(
+    table: pa.Table | None,
+    receipts: Iterable[Receipt | Mapping[str, object]],
+    *,
+    target_generation: str,
+) -> ReceiptJoin:
+    """Join staged rows to receipts, holding missing or conflicting evidence.
+
+    Rows are matched only by receipt key. Identical duplicate rows for one
+    source/copy identity collapse to one ready row; differing duplicates block
+    the whole group. Ready rows carry ``inserted_at`` and
+    ``_source_inserted_at_version = 1``.
+    """
+    if not isinstance(target_generation, str) or target_generation == "":
+        raise ValueError("target_generation must be a non-empty string")
+    if table is None:
+        return ReceiptJoin(None, None, ())
+    _validate_table(table)
+    if table.num_rows == 0:
+        return ReceiptJoin(None, None, ())
+
+    by_key: dict[ReceiptKey, list[_Evidence]] = {}
+    for raw in receipts:
+        receipt = _coerce_receipt(raw)
+        if receipt is None:
+            continue
+        try:
+            key = receipt.key
+        except ValueError:
+            continue
+        if key.target_generation != target_generation:
+            continue
+        by_key.setdefault(key, []).append(receipt.evidence())
+
+    ready_clock: dict[int, datetime | None] = {}
+    ready_keys: dict[int, ReceiptKey] = {}
+    blocked_reason: dict[int, str] = {}
+    for index, (key, reason) in enumerate(_row_keys(table, target_generation)):
+        if key is None:
+            blocked_reason[index] = reason or REASON_INVALID_IDENTITY
+            continue
+        outcomes = by_key.get(key)
+        if not outcomes:
+            blocked_reason[index] = REASON_MISSING_RECEIPT
+            continue
+        reason, inserted_at = _resolve_evidence(outcomes)
+        if reason is not None:
+            blocked_reason[index] = reason
+            continue
+        ready_clock[index] = inserted_at
+        ready_keys[index] = key
+
+    groups: dict[ReceiptKey, list[int]] = {}
+    for index, key in ready_keys.items():
+        groups.setdefault(key, []).append(index)
+    for indices in groups.values():
+        if len(indices) < 2:
+            continue
+        rows = table.take(indices)
+        first = rows.slice(0, 1)
+        if all(rows.slice(i, 1).equals(first) for i in range(1, len(indices))):
+            for index in indices[1:]:
+                ready_clock.pop(index)
+                ready_keys.pop(index)
+        else:
+            for index in indices:
+                ready_clock.pop(index)
+                ready_keys.pop(index)
+                blocked_reason[index] = REASON_CONFLICTING_DUPLICATES
+
+    ready_indices = sorted(ready_clock)
+    blocked_indices = sorted(blocked_reason)
+
+    ready: pa.Table | None = None
+    if ready_indices:
+        ready = table.take(ready_indices)
+        ready = ready.append_column(
+            pa.field(INSERTED_AT_COLUMN, INSERTED_AT_TYPE, nullable=True),
+            pa.array([ready_clock[i] for i in ready_indices], type=INSERTED_AT_TYPE),
+        )
+        ready = ready.append_column(
+            pa.field(SOURCE_INSERTED_AT_VERSION_COLUMN, SOURCE_INSERTED_AT_VERSION_TYPE, nullable=False),
+            pa.array([SOURCE_INSERTED_AT_VERSION] * len(ready_indices), type=SOURCE_INSERTED_AT_VERSION_TYPE),
+        )
+
+    blocked = table.take(blocked_indices) if blocked_indices else None
+    return ReceiptJoin(ready=ready, blocked=blocked, reasons=tuple(blocked_reason[i] for i in blocked_indices))
+
+
+class StagingEvidenceHeld(FlushHeld):
+    """A staged flush cannot publish until every row has receipt evidence."""
+
+    hold_reason = "staging_evidence"
+    errors_total_type = "staging_evidence"
+
+
+class StagedSink:
+    """Sink wrapper that joins staged rows to receipts before publication.
+
+    Any blocked row holds the entire flush by raising ``StagingEvidenceHeld``
+    before the wrapped sink is called. Published rows omit the private
+    ``source_id`` and ``copy_id`` columns while retaining ``inserted_at`` and
+    ``_source_inserted_at_version``.
+    """
+
+    def __init__(
+        self,
+        sink,
+        *,
+        target_generation: str,
+        receipt_lookup: Callable[[Iterable[ReceiptKey]], Iterable[Receipt | Mapping[str, object]]],
+    ) -> None:
+        if not isinstance(target_generation, str) or target_generation == "":
+            raise ValueError("target_generation must be a non-empty string")
+        self._sink = sink
+        self._target_generation = target_generation
+        self._receipt_lookup = receipt_lookup
+
+    def write(self, batch: pa.Table, **write_kwargs) -> int:
+        keys = receipt_keys(batch, target_generation=self._target_generation)
+        joined = join_receipts(
+            batch,
+            self._receipt_lookup(keys),
+            target_generation=self._target_generation,
+        )
+        if joined.blocked is not None:
+            counts = Counter(joined.reasons)
+            summary = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
+            raise StagingEvidenceHeld(
+                f"holding flush of {batch.num_rows} row(s): {joined.blocked.num_rows} row(s) "
+                f"lack publishable receipt evidence ({summary})"
+            )
+        if joined.ready is None:
+            return 0
+        published = joined.ready.drop_columns(list(_PRIVATE_COLUMNS))
+        return self._sink.write(published, **write_kwargs)
+
+    def reset_caches(self) -> None:
+        self._sink.reset_caches()
+
+    def close(self) -> None:
+        self._sink.close()
+
+    def __getattr__(self, name: str):
+        return getattr(self._sink, name)
