@@ -1182,7 +1182,8 @@ def _flush(
     trigger="time",
 ):
     """Write to the sink, commit offsets, update metrics."""
-    if isinstance(consolidated, staged.StagedConversion):
+    staged_outcome = isinstance(consolidated, staged.StagedConversion)
+    if staged_outcome:
         counts = consolidated.rejection_counts()
         if counts:
             summary = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
@@ -1194,10 +1195,18 @@ def _flush(
         if consolidated.table is None:
             metrics.errors_total.labels(type="staging_conversion").inc()
             raise staged.StagingConversionHeld("holding flush of 0 converted row(s): staged buffer has no rows")
+        consolidated = consolidated.table
+    if staged_outcome or staged.is_staged_table(consolidated):
+        summary = staged.staged_table_rejection_summary(consolidated)
+        if summary is not None:
+            metrics.errors_total.labels(type="staging_conversion").inc()
+            raise staged.StagingConversionHeld(
+                f"holding flush of {len(consolidated)} converted row(s): "
+                f"staged conversion rejected messages ({summary})"
+            )
         if not isinstance(sink, staged.StagedSink):
             metrics.errors_total.labels(type="staging_evidence").inc()
             raise staged.StagingEvidenceHeld("staged conversion requires a receipt-aware sink")
-        consolidated = consolidated.table
     consolidated = _apply_sort(consolidated, cfg)
 
     t0 = time.monotonic()
@@ -1333,6 +1342,11 @@ def main():
     logger_provider = logging_config.attach_posthog_otlp(cfg)
 
     staged_mode = _staged_receipts_dsn(cfg) is not None
+    recovery_state_path = getattr(cfg, "recovery_state_path", None)
+    if staged_mode and not (isinstance(recovery_state_path, str) and recovery_state_path):
+        raise RuntimeError(
+            "staged receipt publication requires durable recovery; configure MILLPOND_RECOVERY_STATE_PATH"
+        )
     pending: list[pa.Table] = []
     staged_pending = staged.StagedConversionBuffer()
     pending_bytes = 0
@@ -1358,7 +1372,6 @@ def main():
         # crashes and K8s restarts it. Reconnection adds complexity for no
         # benefit when the restart path already handles offset replay correctly.
         stream_identity = None
-        recovery_state_path = getattr(cfg, "recovery_state_path", None)
         if isinstance(recovery_state_path, str) and recovery_state_path:
             identity_admin = consumer.make_admin_client(cfg)
             resolve_identity = getattr(consumer, "resolve_stream_identity", None)
