@@ -418,11 +418,10 @@ class TestCheckpointRecovery:
             token, "events", 0, 10, "c1", selection, team_id=7, source_clock_us=50, source_clock_present=True
         )
         clock.value = 111.0
-        attempt = ledger.begin_flush(
-            token, [("events", 0, 10, 10)], planned_copies=[_copy("events", 0, 10, "c1")], exact=True
-        )
-        with pytest.raises(UnsupportedRecoveryTransformError, match="not accounted for"):
-            ledger.mark_committed(token, attempt, published_copies=[])
+        with pytest.raises(OutcomeConflictError, match="verified exclusion"):
+            ledger.begin_flush(
+                token, [("events", 0, 10, 10)], planned_copies=[_copy("events", 0, 10, "c1")], exact=True
+            )
         ledger.close()
 
     def test_already_handled_requires_same_committed_copy_and_survives_merge(self, tmp_path):
@@ -771,6 +770,56 @@ class TestCheckpointRecovery:
             )
         ledger.close()
 
+    def test_begin_flush_rejects_planned_copy_with_already_handled_outcome(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        scope = _scope()
+        token = ledger.acquire(scope, "w1")
+        first = _copy("events", 0, 10, "c1")
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        attempt = ledger.begin_flush(
+            token,
+            [("events", 0, 10, 10)],
+            planned_copies=[first],
+            exact=True,
+        )
+        ledger.mark_committed(token, attempt, published_copies=[first])
+        ledger.record_delivery(token, "events", 0, 11, ["c1"])
+        ledger.record_already_handled(
+            token,
+            "events",
+            0,
+            11,
+            "c1",
+            reason="committed-copy:events:0:10:c1",
+        )
+        with pytest.raises(OutcomeConflictError, match="already_handled"):
+            ledger.begin_flush(
+                token,
+                [("events", 0, 11, 11)],
+                planned_copies=[_copy("events", 0, 11, "c1")],
+                exact=True,
+            )
+        ledger.close()
+
+    def test_begin_flush_rejects_planned_copy_with_expired_exclusion(self, tmp_path):
+        clock = _Clock(100.0)
+        ledger = RecoveryLedger(tmp_path / "state.db", now=clock)
+        token = ledger.acquire(_scope(), "w1")
+        selection = SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=50, expires_at=110.0)
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        ledger.record_verified_exclusion(
+            token, "events", 0, 10, "c1", selection, team_id=7, source_clock_us=50, source_clock_present=True
+        )
+        clock.value = 111.0
+        with pytest.raises(OutcomeConflictError, match="verified exclusion"):
+            ledger.begin_flush(
+                token,
+                [("events", 0, 10, 10)],
+                planned_copies=[_copy("events", 0, 10, "c1")],
+                exact=True,
+            )
+        ledger.close()
+
     def test_begin_flush_rejects_changed_boundary_overlapping_uncertain_attempt(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
         token = ledger.acquire(_scope(), "w1")
@@ -830,6 +879,8 @@ class TestCheckpointRecovery:
         assert ledger.committed_intervals(scope, "events", 0) == [(10, 10)]
         assert not ledger.is_committed(scope, "events", 0, 0)
         assert ledger.is_committed(scope, "events", 0, 10)
+        assert ledger.uncommitted_ranges(scope, "events", 0, 0, 10) == []
+        assert ledger.uncommitted_ranges(scope, "events", 0, 0, 11) == [(11, 11)]
         with ledger._tx() as conn:
             assert ledger._committed_overlap(conn, scope.key, (OffsetRange("events", 0, 0, 0),))
         ledger.close()
