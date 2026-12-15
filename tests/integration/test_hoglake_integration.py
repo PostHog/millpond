@@ -4310,6 +4310,74 @@ class TestStagedSink:
         finally:
             inner.close()
 
+    def test_fresh_pinned_sink_publishes_receipt_miss_with_expected_generation(self, hog_stack, client):
+        cfg = _fresh()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        first = HoglakeSink(cfg)
+        first_conversion = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-1",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                )
+            ]
+        )
+        assert first_conversion.table is not None
+        first_sink = staged.StagedSink(
+            first,
+            receipt_lookup=lambda keys: [staged.Receipt(7, _table(client, cfg).table_uuid, "s1", "c1", clock, 1)],
+        )
+        try:
+            assert (
+                first_sink.write(first_conversion.table, kafka_offsets=(("events_json", 0, 0, 0),), trigger="size") == 1
+            )
+            generation = _table(client, cfg).table_uuid
+        finally:
+            first.close()
+
+        fresh = HoglakeSink(cfg)
+        conversion = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-2",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c2",
+                    }
+                )
+            ]
+        )
+        assert conversion.table is not None
+        fresh_sink = staged.StagedSink(
+            fresh,
+            receipt_lookup=lambda keys: [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ],
+        )
+        try:
+            assert (
+                fresh_sink.write(
+                    conversion.table,
+                    kafka_offsets=(("events_json", 0, 1, 1),),
+                    trigger="size",
+                    expected_table_uuid=generation,
+                    require_all_rows=True,
+                )
+                == 1
+            )
+        finally:
+            fresh.close()
+        assert _table(client, cfg).table_uuid == generation
+        assert _record_count(client, cfg) == 2
+
     def test_fresh_sink_replays_durable_staged_receipt_after_evidence_expiry(self, hog_stack, client):
         cfg = _fresh()
         inner = HoglakeSink(cfg)

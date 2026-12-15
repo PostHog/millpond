@@ -2449,6 +2449,8 @@ class HoglakeSink:
         self._last_write_replayed = False
         self._last_write_pre_submit = True
         self._last_write_definitively_refused = False
+        if expected_table_uuid is not None and (not isinstance(expected_table_uuid, str) or not expected_table_uuid):
+            raise HoglakeSinkError("expected_table_uuid must be a non-empty string")
         check_reserved_collision(batch.schema, RESERVED_COLUMNS, "Hoglake")
         # The batch AS HANDED IN, before the unwritable columns go and
         # before `_inserted_at` is stamped on, so a poison producer key

@@ -702,22 +702,6 @@ def parse_message_raw(raw: bytes) -> dict | None:
     return parsed
 
 
-def decode_message_with_raw(raw: bytes) -> tuple[dict, bytes] | None:
-    """Decode one message and return its parsed object plus decompressed JSON bytes.
-
-    The raw bytes let staged conversion canonicalize exact JSON numeric tokens
-    before orjson's binary64 decoding can round them. Ordinary conversion uses
-    `decode_message`, which returns only the parsed object.
-    """
-    raw = decode_message_raw(raw)
-    if raw is None:
-        return None
-    parsed = parse_message_raw(raw)
-    if parsed is None:
-        return None
-    return parsed, raw
-
-
 def decode_message(raw: bytes) -> dict | None:
     """Decode one Kafka message value into a JSON object, or None if unusable.
 
@@ -727,8 +711,10 @@ def decode_message(raw: bytes) -> dict | None:
     need per-message outcomes (rather than just a table) use this directly and
     then `convert_records`.
     """
-    decoded = decode_message_with_raw(raw)
-    return None if decoded is None else decoded[0]
+    raw = decode_message_raw(raw)
+    if raw is None:
+        return None
+    return parse_message_raw(raw)
 
 
 def convert_records(records: list[dict], json_text_columns: Collection[str] = ()) -> pa.Table | None:

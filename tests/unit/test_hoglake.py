@@ -8417,8 +8417,8 @@ class TestStagedPreparedReconciliation:
         scope = MagicMock(generation=TABLE_UUID, stream_identity=None)
         offsets = (("events_json", 0, 0, 1),)
         planned = [
-            SimpleNamespace(topic="events_json", partition=0, offset=0, copy_id="c1"),
-            SimpleNamespace(topic="events_json", partition=0, offset=1, copy_id="c2"),
+            SimpleNamespace(topic="events_json", partition=0, offset=0, team_id=7, source_id="s1", copy_id="c1"),
+            SimpleNamespace(topic="events_json", partition=0, offset=1, team_id=7, source_id="s1", copy_id="c2"),
         ]
         key = sink.commit_key(scope, offsets, planned_copies=planned)
         assert key is not None
@@ -8426,7 +8426,7 @@ class TestStagedPreparedReconciliation:
         ordinary = inner._flush_key(TABLE_UUID, offsets)
         assert key != ordinary
         assert not sink.commit_key_matches(scope, offsets, planned, ordinary)
-        other = [SimpleNamespace(topic="events_json", partition=0, offset=0, copy_id="c1")]
+        other = [SimpleNamespace(topic="events_json", partition=0, offset=0, team_id=7, source_id="s1", copy_id="c1")]
         assert not sink.commit_key_matches(scope, offsets, other, key)
         assert not sink.commit_key_matches(scope, offsets, planned, None)
         ranges = [SimpleNamespace(topic="events_json", partition=0, first=0, last=1)]
@@ -8437,7 +8437,16 @@ class TestStagedPreparedReconciliation:
         inner, _client, _catalog, _ns, _table = _sink(columns=self._columns())
         sink = staged.StagedSink(inner, receipt_lookup=lambda keys: ())
         offsets = (("events_json", 0, 0, 0),)
-        planned = [SimpleNamespace(topic="events_json", partition=0, offset=0, copy_id="c1")]
+        planned = [
+            SimpleNamespace(
+                topic="events_json",
+                partition=0,
+                offset=0,
+                team_id=7,
+                source_id="s1",
+                copy_id="c1",
+            )
+        ]
         scope_a = SimpleNamespace(generation=TABLE_UUID, stream_identity="stream-a")
         scope_b = SimpleNamespace(generation=TABLE_UUID, stream_identity="stream-b")
         key_a = sink.commit_key(scope_a, offsets, planned_copies=planned)
@@ -8452,12 +8461,35 @@ class TestStagedPreparedReconciliation:
         assert inner.staged_commit_key(TABLE_UUID, offsets, identities, stream_identity="stream-a") == key_a
         assert not inner.staged_commit_key_matches(TABLE_UUID, offsets, identities, key_a, stream_identity="stream-b")
 
+    def test_staged_old_four_field_plan_is_rejected_before_lookup(self):
+        inner, _client, _catalog, _ns, _table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        offsets = (("events_json", 0, 0, 0),)
+        old_plan = [SimpleNamespace(topic="events_json", partition=0, offset=0, copy_id="c1")]
+        scope = SimpleNamespace(generation=TABLE_UUID, stream_identity="stream-1")
+        lookup_calls = []
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: lookup_calls.append(tuple(keys)) or (),
+        )
+        assert sink.commit_key(scope, offsets, planned_copies=old_plan) is None
+        assert sink.commit_key_matches(scope, offsets, old_plan, "staged-key") is False
+        with pytest.raises(staged.StagingEvidenceHeld, match="full"):
+            sink.write(
+                conversion.table,
+                kafka_offsets=offsets,
+                commit_key="staged-key",
+                commit_plan=old_plan,
+                stream_identity="stream-1",
+            )
+        assert lookup_calls == []
+
     def test_staged_explicit_commit_key_replays_fresh_sink_receipt(self):
         inner, client, catalog, ns, table = _sink(columns=self._columns())
         conversion = self._conversion()
         scope = MagicMock(generation=TABLE_UUID, stream_identity=None)
         offsets = (("events_json", 0, 0, 0),)
-        planned = [SimpleNamespace(topic="events_json", partition=0, offset=0, copy_id="c1")]
+        planned = [SimpleNamespace(topic="events_json", partition=0, offset=0, team_id=7, source_id="s1", copy_id="c1")]
         sink = staged.StagedSink(
             inner,
             receipt_lookup=lambda keys: [
@@ -8507,7 +8539,7 @@ class TestStagedPreparedReconciliation:
         assert inner.write(ordinary_batch, kafka_offsets=offsets) == 1
         ordinary_key = inner._flush_key(TABLE_UUID, offsets)
         conversion = self._conversion()
-        planned = [SimpleNamespace(topic="events_json", partition=0, offset=0, copy_id="c1")]
+        planned = [SimpleNamespace(topic="events_json", partition=0, offset=0, team_id=7, source_id="s1", copy_id="c1")]
         lookup_calls = []
         sink = staged.StagedSink(
             inner,
@@ -8669,7 +8701,7 @@ class TestStagedPreparedReconciliation:
         inner, _client, _catalog, _ns, _table = _sink(columns=self._columns())
         conversion = self._conversion()
         offsets = (("events_json", 0, 0, 0),)
-        planned = [SimpleNamespace(topic="events_json", partition=0, offset=0, copy_id="c1")]
+        planned = [SimpleNamespace(topic="events_json", partition=0, offset=0, team_id=7, source_id="s1", copy_id="c1")]
         scope = SimpleNamespace(generation=TABLE_UUID, stream_identity="stream-1")
         lookup_calls = []
         sink = staged.StagedSink(
@@ -8687,7 +8719,11 @@ class TestStagedPreparedReconciliation:
         for write_offsets, write_stream, write_plan in (
             ((("events_json", 0, 1, 1),), "stream-1", planned),
             (offsets, "stream-2", planned),
-            (offsets, "stream-1", [SimpleNamespace(topic="events_json", partition=0, offset=0, copy_id="c2")]),
+            (
+                offsets,
+                "stream-1",
+                [SimpleNamespace(topic="events_json", partition=0, offset=0, team_id=7, source_id="s1", copy_id="c2")],
+            ),
         ):
             with pytest.raises(staged.StagingEvidenceHeld, match="does not match"):
                 sink.write(
@@ -8699,12 +8735,164 @@ class TestStagedPreparedReconciliation:
                 )
         assert lookup_calls == []
 
+    def test_staged_receipt_miss_publishes_pinned_generation_and_requires_all_rows(self):
+        inner, _client, catalog, _ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)],
+        )
+        offsets = (("events_json", 0, 0, 0),)
+        assert (
+            sink.write(
+                conversion.table,
+                kafka_offsets=offsets,
+                expected_table_uuid=TABLE_UUID,
+                require_all_rows=True,
+            )
+            == 1
+        )
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+        payload = catalog.commit_prepared.call_args.args[0]
+        assert payload["appends"][0]["expected_table_uuid"] == TABLE_UUID
+
+    def test_staged_pinned_generation_mismatch_refuses_before_prepare(self):
+        from millpond.recovery import DestinationChangedError
+
+        inner, _client, catalog, _ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        other_uuid = "0e0b6c8e-0000-0000-0000-000000000099"
+        with pytest.raises(DestinationChangedError, match="pins"):
+            inner.write(
+                conversion.table,
+                kafka_offsets=(("events_json", 0, 0, 0),),
+                expected_table_uuid=other_uuid,
+                require_all_rows=True,
+            )
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+    def test_staged_receipt_miss_derives_key_and_decodes_rows_once(self):
+        inner, _client, catalog, _ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)],
+        )
+        real_row_keys = staged._row_keys
+        calls = []
+
+        def spy(table_arg, generation):
+            calls.append(generation)
+            return real_row_keys(table_arg, generation)
+
+        with patch("millpond.staged._row_keys", side_effect=spy):
+            assert (
+                sink.write(
+                    conversion.table,
+                    kafka_offsets=(("events_json", 0, 0, 0),),
+                    expected_table_uuid=TABLE_UUID,
+                )
+                == 1
+            )
+        assert calls == [TABLE_UUID]
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+
+    def test_staged_explicit_commit_key_rejects_old_four_field_plan(self):
+        inner, _client, _catalog, _ns, _table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        offsets = (("events_json", 0, 0, 0),)
+        scope = SimpleNamespace(generation=TABLE_UUID, stream_identity=None)
+        valid_plan = [
+            SimpleNamespace(topic="events_json", partition=0, offset=0, team_id=7, source_id="s1", copy_id="c1")
+        ]
+        old_plan = [SimpleNamespace(topic="events_json", partition=0, offset=0, copy_id="c1")]
+        lookup_calls = []
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: lookup_calls.append(tuple(keys)) or (),
+        )
+        key = sink.commit_key(scope, offsets, planned_copies=valid_plan)
+        assert key is not None
+        assert sink.commit_key(scope, offsets, planned_copies=old_plan) is None
+        assert sink.commit_key_matches(scope, offsets, old_plan, key) is False
+        with pytest.raises(staged.StagingEvidenceHeld, match="full"):
+            sink.write(
+                conversion.table,
+                kafka_offsets=offsets,
+                commit_key=key,
+                commit_plan=old_plan,
+            )
+        assert lookup_calls == []
+
+    def test_staged_explicit_commit_key_rejects_same_copy_id_under_other_team_or_source(self):
+        inner, _client, _catalog, _ns, _table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        offsets = (("events_json", 0, 0, 0),)
+        scope = SimpleNamespace(generation=TABLE_UUID, stream_identity=None)
+        lookup_calls = []
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: lookup_calls.append(tuple(keys)) or (),
+        )
+        for team_id, source_id in ((8, "s1"), (7, "s2")):
+            wrong_plan = [
+                SimpleNamespace(
+                    topic="events_json",
+                    partition=0,
+                    offset=0,
+                    team_id=team_id,
+                    source_id=source_id,
+                    copy_id="c1",
+                )
+            ]
+            key = sink.commit_key(scope, offsets, planned_copies=wrong_plan)
+            assert key is not None
+            with pytest.raises(staged.StagingEvidenceHeld, match="copy plan does not match"):
+                sink.write(
+                    conversion.table,
+                    kafka_offsets=offsets,
+                    commit_key=key,
+                    commit_plan=wrong_plan,
+                )
+        assert lookup_calls == []
+
+    def test_staged_explicit_commit_key_accepts_full_identity_tuples(self):
+        inner, _client, _catalog, _ns, _table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        offsets = (("events_json", 0, 0, 0),)
+        scope = SimpleNamespace(generation=TABLE_UUID, stream_identity=None)
+        plan = [("events_json", 0, 0, 7, "s1", "c1")]
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)],
+        )
+        key = sink.commit_key(scope, offsets, planned_copies=plan)
+        assert key is not None
+        assert sink.commit_key_matches(scope, offsets, plan, key)
+        assert (
+            sink.write(
+                conversion.table,
+                kafka_offsets=offsets,
+                commit_key=key,
+                commit_plan=plan,
+            )
+            == 1
+        )
+
     def test_staged_explicit_commit_key_rejects_plan_copy_ids_that_do_not_match_rows(self):
         inner, _client, _catalog, _ns, _table = _sink(columns=self._columns())
         conversion = self._conversion()
         offsets = (("events_json", 0, 0, 0),)
-        planned = [SimpleNamespace(topic="events_json", partition=0, offset=0, copy_id="c1")]
-        wrong_plan = [SimpleNamespace(topic="events_json", partition=0, offset=0, copy_id="c2")]
+        planned = [SimpleNamespace(topic="events_json", partition=0, offset=0, team_id=7, source_id="s1", copy_id="c1")]
+        wrong_plan = [
+            SimpleNamespace(topic="events_json", partition=0, offset=0, team_id=7, source_id="s1", copy_id="c2")
+        ]
         scope = SimpleNamespace(generation=TABLE_UUID, stream_identity=None)
         lookup_calls = []
         sink = staged.StagedSink(
