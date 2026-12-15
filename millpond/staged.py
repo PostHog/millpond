@@ -771,6 +771,37 @@ def _staged_identities(table: pa.Table, target_generation: str) -> tuple[tuple[s
     return tuple(identities)
 
 
+def row_identities(
+    batch: pa.Table | StagedConversion,
+    *,
+    target_generation: str,
+) -> tuple[tuple[str, str, str], ...]:
+    """Canonical ``(team_id, source_id, copy_id)`` identities in row order."""
+    if isinstance(batch, StagedConversion):
+        counts = batch.rejection_counts()
+        if counts:
+            summary = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
+            raise StagingConversionHeld(
+                f"holding staged identities of {len(batch.rejections)} message(s): "
+                f"{sum(counts.values())} rejected ({summary})"
+            )
+        batch = batch.table
+        if batch is None:
+            return ()
+    elif not isinstance(batch, pa.Table):
+        raise TypeError("staged row identities require a staged Arrow table or StagedConversion")
+    _validate_target_generation(target_generation)
+    _validate_table(batch)
+    if batch.num_rows == 0:
+        return ()
+    identities: list[tuple[str, str, str]] = []
+    for key, reason in _row_keys(batch, target_generation):
+        if key is None or reason is not None:
+            raise ValueError(f"staged row has invalid identity: {reason or 'invalid'}")
+        identities.append((key.team_id, key.source_id, key.copy_id))
+    return tuple(identities)
+
+
 def _staged_copy_identities(planned_copies: Iterable[object] | None) -> tuple[tuple[object, ...], ...]:
     identities: list[tuple[object, ...]] = []
     for item in planned_copies or ():

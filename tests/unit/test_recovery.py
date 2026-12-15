@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from unittest.mock import MagicMock, patch
 
@@ -23,6 +24,7 @@ from millpond.recovery import (
     RecoveryController,
     RecoveryLedger,
     SealedSelection,
+    StagedPlanCopy,
     UnsupportedRecoveryTransformError,
     _derive_legacy_commit_key,
     commit_key_matches_plan,
@@ -572,6 +574,72 @@ class TestCheckpointRecovery:
         assert ledger.advance_checkpoint(token, "events", 0) == 12
         ledger.close()
 
+    def test_staged_plan_copy_persists_full_identity_and_rejects_cross_identity_duplicate(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        scope = _scope()
+        token = ledger.acquire(scope, "w1")
+        ledger.initialize_checkpoint(token, "events", 0, start_offset=10)
+        ledger.record_deliveries(token, [("events", 0, 10, ("c1",)), ("events", 0, 11, ("c1",))])
+        first = StagedPlanCopy("events", 0, 10, 7, "s1", "c1")
+        other_identity = StagedPlanCopy("events", 0, 11, 8, "s2", "c1")
+        assert first.to_wire() == ["events", 0, 10, "7", "s1", "c1"]
+        assert StagedPlanCopy.from_wire(first.to_wire()) == first
+        assert PublishedCopy("events", 0, 10, "c1").to_wire() == ["events", 0, 10, "c1"]
+        with pytest.raises(ValueError, match="6 fields"):
+            StagedPlanCopy.from_wire(["events", 0, 10, "c1"])
+
+        with pytest.raises(ValueError, match="same staged identity"):
+            ledger.begin_flush(
+                token,
+                [("events", 0, 10, 11)],
+                planned_copies=[first.projection, other_identity.projection],
+                staged_plan=[first, other_identity],
+                already_handled_copies=[(other_identity.projection, first.projection)],
+                exact=True,
+            )
+
+        duplicate = StagedPlanCopy("events", 0, 11, 7, "s1", "c1")
+        attempt = ledger.begin_flush(
+            token,
+            [("events", 0, 10, 11)],
+            planned_copies=[first.projection, duplicate.projection],
+            staged_plan=[first, duplicate],
+            already_handled_copies=[(duplicate.projection, first.projection)],
+            exact=True,
+        )
+        assert attempt.staged_plan == (first, duplicate)
+        stored = ledger._conn.execute(
+            "SELECT planned_copies_json, staged_plan_json FROM flushes WHERE flush_id = ?",
+            (attempt.flush_id,),
+        ).fetchone()
+        assert json.loads(stored[0]) == [first.projection.to_wire(), duplicate.projection.to_wire()]
+        assert json.loads(stored[1]) == [first.to_wire(), duplicate.to_wire()]
+        ledger.mark_committed(token, attempt, published_copies=[first])
+        assert ledger.advance_checkpoint(token, "events", 0) == 12
+        ledger.close()
+
+    def test_ordinary_recovery_attempt_persists_no_staged_plan(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        scope = _scope()
+        token = ledger.acquire(scope, "w1")
+        ledger.record_delivery(token, "events", 0, 10)
+        copy = _copy("events", 0, 10)
+        attempt = ledger.begin_flush(
+            token,
+            [("events", 0, 10, 10)],
+            planned_copies=[copy],
+            exact=True,
+        )
+        assert attempt.staged_plan == ()
+        stored = ledger._conn.execute(
+            "SELECT planned_copies_json, staged_plan_json FROM flushes WHERE flush_id = ?",
+            (attempt.flush_id,),
+        ).fetchone()
+        assert json.loads(stored[0]) == [["events", 0, 10, "events:0:10"]]
+        assert json.loads(stored[1]) == []
+        ledger.mark_committed(token, attempt, published_copies=[copy])
+        ledger.close()
+
     def test_generic_outcome_requires_plan_and_interval_evidence(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
         token = ledger.acquire(_scope(), "w1")
@@ -993,6 +1061,37 @@ class TestCommitReconciliation:
         assert not ledger2.is_committed(scope, "events", 0, 11)
         assert ctrl2.checkpoint("events", 0).committed_offset == 12
         ctrl2.close()
+
+    def test_reconcile_pending_rejects_old_ambiguous_staged_plan(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(scope, "w1")
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        old_copy = PublishedCopy("events", 0, 10, "c1")
+        key = derive_commit_key(scope, [("events", 0, 10, 10)], planned_copies=[old_copy])
+        attempt = ledger.begin_flush(
+            token,
+            [("events", 0, 10, 10)],
+            commit_key=key,
+            planned_copies=[old_copy],
+            exact=True,
+        )
+        ledger.mark_submitted(token, attempt)
+        ledger.close()
+
+        class _StagedLikeSink(_FakeSink):
+            def commit_key_matches(self, scope, ranges, planned, commit_key):
+                return False
+
+        ledger2 = RecoveryLedger(tmp_path / "state.db")
+        sink2 = _StagedLikeSink(scope, outcomes=["committed"])
+        ctrl2 = RecoveryController(ledger2, sink2, "w2", reconcile_wait_s=0)
+        with pytest.raises(UnsupportedRecoveryTransformError, match="not bound to its recovery publication plan"):
+            ctrl2.ensure_bound(sink2)
+        assert ledger2.pending_flushes(scope)[0].state == "uncertain"
+        assert not ledger2.is_committed(scope, "events", 0, 10)
+        assert sink2.writes == []
+        ledger2.close()
 
     def test_hard_stop_during_preparation_aborts_without_receipt_lookup(self, tmp_path):
         scope = _scope()

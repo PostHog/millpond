@@ -1276,8 +1276,9 @@ def _flush(
     planned_copies = ()
     staged_recovery = False
     staged_input_copy_ids: tuple[str, ...] = ()
+    staged_plan: tuple[recovery_mod.StagedPlanCopy, ...] = ()
     expected_published_copy_ids: tuple[str, ...] = ()
-    expected_published_copies: tuple[recovery_mod.PublishedCopy, ...] = ()
+    expected_published_copies: tuple[recovery_mod.PublishedCopy | recovery_mod.StagedPlanCopy, ...] = ()
     already_handled_copies: tuple[tuple[recovery_mod.PublishedCopy, recovery_mod.PublishedCopy], ...] = ()
     expected_published_count = pending_records
     deliveries_to_record = None
@@ -1348,13 +1349,41 @@ def _flush(
                     "staged row copy IDs do not match the delivered copy IDs in order; "
                     "refusing to bind copies or advance the checkpoint"
                 )
+            try:
+                staged_row_identities = staged.row_identities(
+                    consolidated,
+                    target_generation=recovery.scope.generation,
+                )
+            except (TypeError, ValueError) as exc:
+                raise recovery_mod.UnsupportedRecoveryTransformError(
+                    f"staged batch does not carry full staged identities: {exc}"
+                ) from exc
+            if len(staged_row_identities) != len(pending_deliveries):
+                raise recovery_mod.UnsupportedRecoveryTransformError(
+                    "staged row identities do not match the delivered records"
+                )
+            staged_plan_entries: list[recovery_mod.StagedPlanCopy] = []
+            for (topic, partition, offset, copy_id), (team_id, source_id, row_copy_id) in zip(
+                pending_deliveries, staged_row_identities, strict=True
+            ):
+                if row_copy_id != copy_id:
+                    raise recovery_mod.UnsupportedRecoveryTransformError(
+                        f"staged row identity {row_copy_id!r} does not match delivered copy_id {copy_id!r} "
+                        f"at {topic}:{partition}:{offset}"
+                    )
+                try:
+                    staged_plan_entries.append(
+                        recovery_mod.StagedPlanCopy(topic, partition, offset, team_id, source_id, copy_id)
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise recovery_mod.UnsupportedRecoveryTransformError(
+                        f"invalid staged recovery plan entry for {topic}:{partition}:{offset}: {exc}"
+                    ) from exc
+            staged_plan = tuple(staged_plan_entries)
             deliveries_to_record = [
                 (topic, partition, offset, (copy_id,)) for topic, partition, offset, copy_id in pending_deliveries
             ]
-            planned_copies = tuple(
-                recovery_mod.PublishedCopy(topic, partition, offset, copy_id)
-                for topic, partition, offset, copy_id in pending_deliveries
-            )
+            planned_copies = tuple(entry.projection for entry in staged_plan)
         else:
             for item in pending_deliveries:
                 if not isinstance(item, (tuple, list)) or len(item) != 3:
@@ -1377,13 +1406,13 @@ def _flush(
         # The delivery mapping is fixed before sorting: row i belongs to
         # pending_deliveries[i]. Sorting may permute rows for layout only
         # through the exact permutation returned by _sort_indices; it must
-        # preserve every bound copy identity.
+        # preserve every bound full staged identity.
         if sort_indices is None:
-            sorted_copies = planned_copies
+            sorted_staged_plan = staged_plan
         else:
             permutation = sort_indices.to_pylist()
-            sorted_copies = tuple(planned_copies[index] for index in permutation)
-            expected_sorted_copy_ids = tuple(copy.copy_id for copy in sorted_copies)
+            sorted_staged_plan = tuple(staged_plan[index] for index in permutation)
+            expected_sorted_copy_ids = tuple(entry.copy_id for entry in sorted_staged_plan)
             try:
                 sorted_copy_ids = staged.StagedSink.row_copy_ids(consolidated)
             except (TypeError, ValueError) as exc:
@@ -1410,17 +1439,21 @@ def _flush(
             ) from exc
         handled: list[tuple[recovery_mod.PublishedCopy, recovery_mod.PublishedCopy]] = []
         for dropped_index, kept_index in sorted(duplicate_drops.items()):
-            duplicate = sorted_copies[dropped_index]
-            committed = sorted_copies[kept_index]
-            if duplicate.copy_id != committed.copy_id:
+            duplicate = sorted_staged_plan[dropped_index]
+            committed = sorted_staged_plan[kept_index]
+            if (
+                duplicate.team_id != committed.team_id
+                or duplicate.source_id != committed.source_id
+                or duplicate.copy_id != committed.copy_id
+            ):
                 raise recovery_mod.UnsupportedRecoveryTransformError(
-                    "collapsed staged duplicate does not reference a published copy with the same copy_id"
+                    "collapsed staged duplicate does not reference a published copy with the same staged identity"
                 )
-            handled.append((duplicate, committed))
+            handled.append((duplicate.projection, committed.projection))
         already_handled_copies = tuple(handled)
         handled_indices = set(duplicate_drops)
         expected_published_copies = tuple(
-            sorted_copies[index] for index in range(len(sorted_copies)) if index not in handled_indices
+            sorted_staged_plan[index] for index in range(len(sorted_staged_plan)) if index not in handled_indices
         )
         expected_published_copy_ids = tuple(copy.copy_id for copy in expected_published_copies)
         expected_published_count = len(expected_published_copies)
@@ -1436,15 +1469,27 @@ def _flush(
             raise recovery_mod.UnsupportedRecoveryTransformError(problem)
         ranges = tuple((topic, partition, first, last) for (topic, partition), (first, last) in sorted(offsets.items()))
         commit_key_fn = getattr(sink, "commit_key", None)
-        if commit_key_fn is not None:
-            commit_key = commit_key_fn(recovery.scope, ranges, planned_copies=planned_copies)
-        if commit_key is None:
-            commit_key = recovery_mod.derive_commit_key(recovery.scope, ranges, planned_copies=planned_copies)
+        if staged_recovery:
+            if not callable(commit_key_fn):
+                raise recovery_mod.UnsupportedRecoveryTransformError(
+                    "staged recovery sink cannot derive a full staged commit key"
+                )
+            commit_key = commit_key_fn(recovery.scope, ranges, planned_copies=staged_plan)
+            if commit_key is None:
+                raise recovery_mod.UnsupportedRecoveryTransformError(
+                    "staged recovery plan is missing or ambiguous; refusing to derive a fallback commit key"
+                )
+        else:
+            if commit_key_fn is not None:
+                commit_key = commit_key_fn(recovery.scope, ranges, planned_copies=planned_copies)
+            if commit_key is None:
+                commit_key = recovery_mod.derive_commit_key(recovery.scope, ranges, planned_copies=planned_copies)
         if staged_recovery and not callable(getattr(sink, "commit_key_matches", None)):
             raise recovery_mod.UnsupportedRecoveryTransformError(
                 "staged recovery sink cannot verify staged commit keys; refusing to accept an ordinary or legacy key"
             )
-        if not recovery_mod.commit_key_matches_sink(sink, recovery.scope, ranges, planned_copies, commit_key):
+        key_plan = staged_plan if staged_recovery else planned_copies
+        if not recovery_mod.commit_key_matches_sink(sink, recovery.scope, ranges, key_plan, commit_key):
             raise recovery_mod.UnsupportedRecoveryTransformError(
                 "recovery commit key does not bind the planned ordered copy identities and offset ranges"
             )
@@ -1453,11 +1498,12 @@ def _flush(
             ranges,
             commit_key=commit_key,
             planned_copies=planned_copies,
+            staged_plan=staged_plan,
             already_handled_copies=already_handled_copies,
             exact=True,
         )
         commit_key = attempt.commit_key or commit_key
-        if not recovery_mod.commit_key_matches_sink(sink, recovery.scope, ranges, planned_copies, commit_key):
+        if not recovery_mod.commit_key_matches_sink(sink, recovery.scope, ranges, key_plan, commit_key):
             raise recovery_mod.UnsupportedRecoveryTransformError(
                 "recovery attempt commit key does not bind the planned ordered copy identities and offset ranges"
             )
@@ -1468,7 +1514,7 @@ def _flush(
         write_kwargs["expected_table_uuid"] = recovery.scope.generation
         write_kwargs["require_all_rows"] = True
         if staged_recovery:
-            write_kwargs["commit_plan"] = planned_copies
+            write_kwargs["commit_plan"] = staged_plan
             write_kwargs["stream_identity"] = recovery.scope.stream_identity
         if attempt is not None:
 

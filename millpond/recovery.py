@@ -170,6 +170,31 @@ class OffsetRange:
         return cls(str(topic), int(partition), int(first), int(last))
 
 
+def _normalize_staged_team_id(value: object) -> str:
+    if isinstance(value, bool):
+        raise ValueError("staged copy team_id must be a positive integer")
+    if isinstance(value, int):
+        if value <= 0 or value > _SQLITE_INT64_MAX:
+            raise ValueError("staged copy team_id must be a positive SQLite int64")
+        return str(value)
+    if isinstance(value, str) and value.isascii() and value.isdigit() and not value.startswith("0"):
+        parsed = int(value)
+        if parsed <= 0 or parsed > _SQLITE_INT64_MAX:
+            raise ValueError("staged copy team_id must be a positive SQLite int64")
+        return str(parsed)
+    raise ValueError("staged copy team_id must be a positive integer")
+
+
+def _valid_staged_receipt_id(value: object) -> bool:
+    if not isinstance(value, str) or not value or "\x00" in value:
+        return False
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return len(encoded) <= 512
+
+
 @dataclass(frozen=True)
 class PublishedCopy:
     """One stable copy identity proven published at a source offset."""
@@ -188,6 +213,85 @@ class PublishedCopy:
         return cls(str(topic), int(partition), int(offset), str(copy_id))
 
 
+@dataclass(frozen=True)
+class StagedPlanCopy:
+    """Full staged identity plus Kafka coordinates for a recovery plan entry."""
+
+    topic: str
+    partition: int
+    offset: int
+    team_id: str
+    source_id: str
+    copy_id: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.topic, str) or not self.topic:
+            raise ValueError("staged plan topic must be a non-empty string")
+        if type(self.partition) is not int or self.partition < 0:
+            raise ValueError("staged plan partition must be a non-negative integer")
+        if type(self.offset) is not int or self.offset < 0:
+            raise ValueError("staged plan offset must be a non-negative integer")
+        object.__setattr__(self, "team_id", _normalize_staged_team_id(self.team_id))
+        if not _valid_staged_receipt_id(self.source_id):
+            raise ValueError("staged plan source_id must be a valid receipt id")
+        if not _valid_staged_receipt_id(self.copy_id):
+            raise ValueError("staged plan copy_id must be a valid receipt id")
+
+    @property
+    def delivery_key(self) -> tuple[str, int, int, str]:
+        return (self.topic, self.partition, self.offset, self.copy_id)
+
+    @property
+    def projection(self) -> PublishedCopy:
+        return PublishedCopy(self.topic, self.partition, self.offset, self.copy_id)
+
+    def to_wire(self) -> list[Any]:
+        return [self.topic, self.partition, self.offset, self.team_id, self.source_id, self.copy_id]
+
+    @classmethod
+    def from_wire(cls, value: Sequence[Any]) -> StagedPlanCopy:
+        if len(value) != 6:
+            raise ValueError(f"staged plan copy must have 6 fields, got {len(value)}")
+        topic, partition, offset, team_id, source_id, copy_id = value
+        return cls(
+            str(topic),
+            int(partition),
+            int(offset),
+            team_id,
+            str(source_id),
+            str(copy_id),
+        )
+
+
+def _copy_delivery_key(copy: PublishedCopy | StagedPlanCopy) -> tuple[str, int, int, str]:
+    return (copy.topic, copy.partition, copy.offset, copy.copy_id)
+
+
+def _staged_plan_key(copy: StagedPlanCopy) -> tuple[Any, ...]:
+    return (copy.topic, copy.partition, copy.offset, copy.team_id, copy.source_id, copy.copy_id)
+
+
+def _staged_plan_projection(plan: tuple[StagedPlanCopy, ...]) -> tuple[PublishedCopy, ...]:
+    return tuple(
+        sorted((entry.projection for entry in plan), key=lambda c: (c.topic, c.partition, c.offset, c.copy_id))
+    )
+
+
+def _validate_staged_plan_projection(
+    staged_plan: tuple[StagedPlanCopy, ...],
+    planned: tuple[PublishedCopy, ...],
+) -> None:
+    if not staged_plan:
+        return
+    delivery_keys = [entry.delivery_key for entry in staged_plan]
+    if len(delivery_keys) != len(set(delivery_keys)):
+        raise UnsupportedRecoveryTransformError("staged recovery plan contains duplicate delivery coordinates")
+    if _staged_plan_projection(staged_plan) != planned:
+        raise UnsupportedRecoveryTransformError(
+            "staged recovery plan does not match the planned published-copy projections"
+        )
+
+
 def deterministic_copy_id(topic: str, partition: int, offset: int) -> str:
     """The stable copy identity derived from a source position."""
     return f"{topic}:{partition}:{offset}"
@@ -204,19 +308,19 @@ class FlushAttempt:
     planned_copies: tuple[PublishedCopy, ...] = ()
     exact: bool = False
     already_handled_copies: tuple[tuple[PublishedCopy, PublishedCopy], ...] = ()
+    staged_plan: tuple[StagedPlanCopy, ...] = ()
 
     @property
-    def published_plan_copies(self) -> tuple[PublishedCopy, ...]:
-        """Planned copies excluding verified duplicate deliveries handled elsewhere."""
-        handled = {
-            (duplicate.topic, duplicate.partition, duplicate.offset, duplicate.copy_id)
-            for duplicate, _committed in self.already_handled_copies
-        }
-        return tuple(
-            copy
-            for copy in self.planned_copies
-            if (copy.topic, copy.partition, copy.offset, copy.copy_id) not in handled
-        )
+    def key_plan(self) -> tuple[PublishedCopy | StagedPlanCopy, ...]:
+        """Plan entries passed to the sink's commit-key verifier."""
+        return self.staged_plan if self.staged_plan else self.planned_copies
+
+    @property
+    def published_plan_copies(self) -> tuple[PublishedCopy | StagedPlanCopy, ...]:
+        """Planned entries excluding verified duplicate deliveries handled elsewhere."""
+        handled = {_copy_delivery_key(duplicate) for duplicate, _committed in self.already_handled_copies}
+        plan: tuple[PublishedCopy | StagedPlanCopy, ...] = self.staged_plan if self.staged_plan else self.planned_copies
+        return tuple(entry for entry in plan if _copy_delivery_key(entry) not in handled)
 
 
 @dataclass(frozen=True)
@@ -420,6 +524,22 @@ def _normalize_published_copies(
     return tuple(sorted(out, key=lambda c: (c.topic, c.partition, c.offset, c.copy_id)))
 
 
+def _normalize_staged_plan(
+    plan: Iterable[StagedPlanCopy | Sequence[Any]] | None,
+) -> tuple[StagedPlanCopy, ...]:
+    if plan is None:
+        return ()
+    out: list[StagedPlanCopy] = []
+    for item in plan:
+        if isinstance(item, StagedPlanCopy):
+            out.append(item)
+        else:
+            out.append(StagedPlanCopy.from_wire(item))
+    return tuple(
+        sorted(out, key=lambda c: (c.topic, c.partition, c.offset, c.team_id, c.source_id, c.copy_id))
+    )
+
+
 def _normalize_already_handled_copies(
     pairs: Iterable[tuple[PublishedCopy | Sequence[Any], PublishedCopy | Sequence[Any]]] | None,
 ) -> tuple[tuple[PublishedCopy, PublishedCopy], ...]:
@@ -432,7 +552,7 @@ def _normalize_already_handled_copies(
             raise ValueError("already-handled copy entries require a duplicate and committed copy")
         duplicate = item[0] if isinstance(item[0], PublishedCopy) else PublishedCopy.from_wire(item[0])
         committed = item[1] if isinstance(item[1], PublishedCopy) else PublishedCopy.from_wire(item[1])
-        key = (duplicate.topic, duplicate.partition, duplicate.offset, duplicate.copy_id)
+        key = _copy_delivery_key(duplicate)
         if key in seen:
             raise ValueError(f"duplicate already-handled copy entry {duplicate!r}")
         seen.add(key)
@@ -455,11 +575,17 @@ def _validate_already_handled_plan(
     pairs: tuple[tuple[PublishedCopy, PublishedCopy], ...],
     planned: tuple[PublishedCopy, ...],
     ranges: tuple[OffsetRange, ...],
+    *,
+    staged_plan: tuple[StagedPlanCopy, ...] = (),
 ) -> None:
-    plan_ids = {(c.topic, c.partition, c.offset, c.copy_id) for c in planned}
+    _validate_staged_plan_projection(staged_plan, planned)
+    plan_ids = {_copy_delivery_key(c) for c in planned}
+    staged_by_delivery: dict[tuple[str, int, int, str], StagedPlanCopy] = {}
+    if staged_plan:
+        staged_by_delivery = {entry.delivery_key: entry for entry in staged_plan}
     for duplicate, committed in pairs:
-        duplicate_key = (duplicate.topic, duplicate.partition, duplicate.offset, duplicate.copy_id)
-        committed_key = (committed.topic, committed.partition, committed.offset, committed.copy_id)
+        duplicate_key = _copy_delivery_key(duplicate)
+        committed_key = _copy_delivery_key(committed)
         if duplicate_key not in plan_ids or committed_key not in plan_ids:
             raise UnsupportedRecoveryTransformError(
                 "already-handled duplicate and its committed copy must both belong to the publication plan"
@@ -468,6 +594,21 @@ def _validate_already_handled_plan(
             raise ValueError("already-handled duplicate must reference a committed copy in the same partition")
         if duplicate.copy_id != committed.copy_id:
             raise ValueError("already-handled duplicate must reference a committed copy with the same copy_id")
+        if staged_plan:
+            duplicate_entry = staged_by_delivery.get(duplicate_key)
+            committed_entry = staged_by_delivery.get(committed_key)
+            if duplicate_entry is None or committed_entry is None:
+                raise UnsupportedRecoveryTransformError(
+                    "already-handled duplicate is missing from the staged recovery plan"
+                )
+            if (
+                duplicate_entry.team_id != committed_entry.team_id
+                or duplicate_entry.source_id != committed_entry.source_id
+                or duplicate_entry.copy_id != committed_entry.copy_id
+            ):
+                raise ValueError(
+                    "already-handled duplicate must reference a committed copy with the same staged identity"
+                )
         if duplicate.offset == committed.offset:
             raise ValueError("already-handled duplicate must reference a different committed offset")
         if not any(
@@ -553,6 +694,7 @@ class RecoveryLedger:
                     owner_id TEXT NOT NULL,
                     ranges_json TEXT NOT NULL,
                     planned_copies_json TEXT NOT NULL DEFAULT '[]',
+                    staged_plan_json TEXT NOT NULL DEFAULT '[]',
                     already_handled_copies_json TEXT NOT NULL DEFAULT '[]',
                     exact INTEGER NOT NULL DEFAULT 0,
                     commit_key TEXT,
@@ -652,6 +794,8 @@ class RecoveryLedger:
         columns = {row[1] for row in self._conn.execute("PRAGMA table_info(flushes)").fetchall()}
         if "already_handled_copies_json" not in columns:
             self._conn.execute("ALTER TABLE flushes ADD COLUMN already_handled_copies_json TEXT NOT NULL DEFAULT '[]'")
+        if "staged_plan_json" not in columns:
+            self._conn.execute("ALTER TABLE flushes ADD COLUMN staged_plan_json TEXT NOT NULL DEFAULT '[]'")
         # Rows written before preparation and uncertain submission were
         # separate states are uncertain: a commit request may have been sent.
         self._conn.execute("UPDATE flushes SET state = 'uncertain' WHERE state = 'pending'")
@@ -715,7 +859,7 @@ class RecoveryLedger:
         rows = self._conn.execute(
             """
             SELECT flush_id, ranges_json, commit_key, state, generation,
-                   planned_copies_json, exact, already_handled_copies_json
+                   planned_copies_json, exact, already_handled_copies_json, staged_plan_json
             FROM flushes
             WHERE scope_key = ? AND state IN (?, ?)
             ORDER BY created_at, flush_id
@@ -725,13 +869,14 @@ class RecoveryLedger:
         return [self._attempt_from_row(scope, row) for row in rows]
 
     def _attempt_from_row(self, scope: DestinationScope, row: tuple[Any, ...]) -> FlushAttempt:
-        flush_id, ranges_json, commit_key, state, generation, planned_json, exact, handled_json = row
+        flush_id, ranges_json, commit_key, state, generation, planned_json, exact, handled_json, staged_json = row
         ranges = tuple(OffsetRange.from_wire(r) for r in json.loads(ranges_json))
         planned = tuple(PublishedCopy.from_wire(c) for c in json.loads(planned_json or "[]"))
         handled = tuple(
             (PublishedCopy.from_wire(pair[0]), PublishedCopy.from_wire(pair[1]))
             for pair in json.loads(handled_json or "[]")
         )
+        staged_plan = _normalize_staged_plan(json.loads(staged_json or "[]"))
         return FlushAttempt(
             scope=scope,
             flush_id=flush_id,
@@ -742,6 +887,7 @@ class RecoveryLedger:
             planned_copies=planned,
             exact=bool(exact),
             already_handled_copies=handled,
+            staged_plan=staged_plan,
         )
 
     def _committed_overlap(
@@ -793,6 +939,7 @@ class RecoveryLedger:
         *,
         commit_key: str | None = None,
         planned_copies: Iterable[PublishedCopy | Sequence[Any]] | None = None,
+        staged_plan: Iterable[StagedPlanCopy | Sequence[Any]] | None = None,
         already_handled_copies: Iterable[tuple[PublishedCopy | Sequence[Any], PublishedCopy | Sequence[Any]]]
         | None = None,
         exact: bool = False,
@@ -800,9 +947,21 @@ class RecoveryLedger:
         normalized = _normalize_ranges(ranges)
         if not normalized:
             raise ValueError("a flush requires at least one offset range")
-        planned = _normalize_published_copies(planned_copies)
+        normalized_staged_plan = _normalize_staged_plan(staged_plan)
+        if normalized_staged_plan:
+            projected = _staged_plan_projection(normalized_staged_plan)
+            if planned_copies is None:
+                planned = projected
+            else:
+                planned = _normalize_published_copies(planned_copies)
+                if planned != projected:
+                    raise UnsupportedRecoveryTransformError(
+                        "staged recovery plan does not match the planned published-copy projections"
+                    )
+        else:
+            planned = _normalize_published_copies(planned_copies)
         handled = _normalize_already_handled_copies(already_handled_copies)
-        _validate_already_handled_plan(handled, planned, normalized)
+        _validate_already_handled_plan(handled, planned, normalized, staged_plan=normalized_staged_plan)
         flush_key = _flush_key(token.scope.key, normalized)
         now = self._now()
         with self._tx() as conn:
@@ -810,7 +969,7 @@ class RecoveryLedger:
             existing = conn.execute(
                 """
                 SELECT flush_id, ranges_json, commit_key, state, generation,
-                       planned_copies_json, exact, already_handled_copies_json
+                       planned_copies_json, exact, already_handled_copies_json, staged_plan_json
                 FROM flushes
                 WHERE scope_key = ? AND flush_key = ?
                 ORDER BY created_at DESC, flush_id DESC
@@ -828,11 +987,13 @@ class RecoveryLedger:
                             for pair in json.loads(existing[7] or "[]")
                         ]
                     )
+                    stored_staged_plan = _normalize_staged_plan(json.loads(existing[8] or "[]"))
                     if (
                         existing[2] != commit_key
                         or bool(existing[6]) != bool(exact)
                         or stored_planned != planned
                         or stored_handled != handled
+                        or stored_staged_plan != normalized_staged_plan
                     ):
                         raise OutcomeConflictError(
                             f"open flush range {normalized!r} has a different commit key, exactness "
@@ -863,8 +1024,8 @@ class RecoveryLedger:
                     """
                     UPDATE flushes
                     SET generation = ?, owner_id = ?, commit_key = ?, state = ?,
-                        planned_copies_json = ?, already_handled_copies_json = ?, exact = ?,
-                        created_at = ?, resolved_at = NULL
+                        planned_copies_json = ?, staged_plan_json = ?, already_handled_copies_json = ?,
+                        exact = ?, created_at = ?, resolved_at = NULL
                     WHERE flush_id = ?
                     """,
                     (
@@ -873,6 +1034,7 @@ class RecoveryLedger:
                         commit_key,
                         STATE_PREPARING,
                         json.dumps([c.to_wire() for c in planned]),
+                        json.dumps([c.to_wire() for c in normalized_staged_plan]),
                         json.dumps([[dup.to_wire(), done.to_wire()] for dup, done in handled]),
                         int(exact),
                         now,
@@ -889,6 +1051,7 @@ class RecoveryLedger:
                     planned_copies=planned,
                     exact=exact,
                     already_handled_copies=handled,
+                    staged_plan=normalized_staged_plan,
                 )
             unproven = self._unproven_overlap(conn, token.scope.key, normalized)
             if unproven is not None:
@@ -905,9 +1068,9 @@ class RecoveryLedger:
                 """
                 INSERT INTO flushes
                     (flush_id, scope_key, flush_key, generation, owner_id, ranges_json,
-                     planned_copies_json, already_handled_copies_json, exact, commit_key, state,
-                     created_at, resolved_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                     planned_copies_json, staged_plan_json, already_handled_copies_json, exact,
+                     commit_key, state, created_at, resolved_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                 """,
                 (
                     flush_id,
@@ -917,6 +1080,7 @@ class RecoveryLedger:
                     token.owner_id,
                     json.dumps([r.to_wire() for r in normalized]),
                     json.dumps([c.to_wire() for c in planned]),
+                    json.dumps([c.to_wire() for c in normalized_staged_plan]),
                     json.dumps([[dup.to_wire(), done.to_wire()] for dup, done in handled]),
                     int(exact),
                     commit_key,
@@ -934,6 +1098,7 @@ class RecoveryLedger:
                 planned_copies=planned,
                 exact=exact,
                 already_handled_copies=handled,
+                staged_plan=normalized_staged_plan,
             )
 
     def _merge_committed_interval(
@@ -1082,26 +1247,26 @@ class RecoveryLedger:
         token: OwnershipToken,
         attempt: FlushAttempt,
         *,
-        published_copies: Iterable[PublishedCopy | Sequence[Any]] | None = None,
+        published_copies: Iterable[PublishedCopy | StagedPlanCopy | Sequence[Any]] | None = None,
     ) -> None:
         """Mark an attempt committed and credit ONLY the proven published copies.
 
         A range does not imply its deliveries were published: filters,
         malformed values and unplaceable groups can drop rows before the
-        sink sees them.  ``published_copies`` must name the exact
-        ``(topic, partition, offset, copy_id)`` tuples the caller can prove
-        the sink published.  Every expected copy in the attempt ranges must
-        be either in ``published_copies`` or already carry a non-commit
-        outcome (excluded, outside selection, already handled, rejected);
-        anything unaccounted fails closed and credits nothing.
+        sink sees them.  Ordinary recovery attempts name exact four-field
+        ``(topic, partition, offset, copy_id)`` published copies; staged
+        attempts require full six-field ``(topic, partition, offset, team_id,
+        source_id, copy_id)`` entries matching the durable staged plan. Every
+        expected copy in the attempt ranges must be either published or carry
+        a verified non-commit outcome; anything unaccounted fails closed and
+        credits nothing.
         """
         now = self._now()
-        published = _normalize_published_copies(published_copies)
         with self._tx() as conn:
             self._require_owner(conn, token)
             row = conn.execute(
-                "SELECT state, exact, ranges_json, planned_copies_json, already_handled_copies_json "
-                "FROM flushes WHERE flush_id = ? AND scope_key = ?",
+                "SELECT state, exact, ranges_json, planned_copies_json, already_handled_copies_json, "
+                "staged_plan_json FROM flushes WHERE flush_id = ? AND scope_key = ?",
                 (attempt.flush_id, token.scope.key),
             ).fetchone()
             if row is None:
@@ -1115,7 +1280,11 @@ class RecoveryLedger:
                     for pair in json.loads(row[4] or "[]")
                 ]
             )
-            _validate_already_handled_plan(stored_handled, stored_plan, stored_ranges)
+            stored_staged_plan = _normalize_staged_plan(json.loads(row[5] or "[]"))
+            _validate_staged_plan_projection(stored_staged_plan, stored_plan)
+            _validate_already_handled_plan(
+                stored_handled, stored_plan, stored_ranges, staged_plan=stored_staged_plan
+            )
             if state == "aborted":
                 raise ValueError(f"flush attempt {attempt.flush_id} was aborted")
             if state == "unproven":
@@ -1128,10 +1297,37 @@ class RecoveryLedger:
                 return
             if state not in _OPEN_FLUSH_STATES:
                 raise ValueError(f"flush attempt {attempt.flush_id} has invalid state {state!r}")
-            published_ids = {(c.topic, c.partition, c.offset, c.copy_id) for c in published}
-            plan_ids = {(c.topic, c.partition, c.offset, c.copy_id) for c in stored_plan}
-            for copy in published:
-                if (copy.topic, copy.partition, copy.offset, copy.copy_id) not in plan_ids:
+            if stored_staged_plan:
+                try:
+                    published_staged = _normalize_staged_plan(published_copies)
+                except (TypeError, ValueError) as exc:
+                    raise UnsupportedRecoveryTransformError(
+                        "staged recovery publication requires full (topic, partition, offset, team_id, "
+                        "source_id, copy_id) copies matching the staged plan"
+                    ) from exc
+                published = tuple(entry.projection for entry in published_staged)
+                plan_entries: tuple[PublishedCopy | StagedPlanCopy, ...] = stored_staged_plan
+                plan_identity_ids = {_staged_plan_key(entry) for entry in stored_staged_plan}
+                published_identity_ids = {_staged_plan_key(entry) for entry in published_staged}
+                staged_by_delivery = {entry.delivery_key: entry for entry in stored_staged_plan}
+                validation_entries: tuple[PublishedCopy | StagedPlanCopy, ...] = published_staged
+            else:
+                try:
+                    published = _normalize_published_copies(published_copies)
+                except (TypeError, ValueError) as exc:
+                    raise UnsupportedRecoveryTransformError(
+                        "ordinary recovery publication requires four-field published copies"
+                    ) from exc
+                published_staged = ()
+                plan_entries = stored_plan
+                plan_identity_ids = {_copy_delivery_key(entry) for entry in stored_plan}
+                published_identity_ids = {_copy_delivery_key(entry) for entry in published}
+                staged_by_delivery = {}
+                validation_entries = published
+            published_ids = {_copy_delivery_key(copy) for copy in published}
+            for copy in validation_entries:
+                identity_key = _staged_plan_key(copy) if stored_staged_plan else _copy_delivery_key(copy)
+                if identity_key not in plan_identity_ids:
                     raise UnsupportedRecoveryTransformError(
                         f"published copy {copy!r} is not in the durable publication plan for flush "
                         f"{attempt.flush_id}; refusing to credit it"
@@ -1152,14 +1348,35 @@ class RecoveryLedger:
                 if delivery is None or copy.copy_id not in json.loads(delivery[0]):
                     raise ValueError(f"published copy {copy!r} is not an expected copy of a delivered record")
             handled_ids: set[tuple[str, int, int, str]] = set()
+            handled_identity_ids: set[tuple[Any, ...]] = set()
             for duplicate, committed in stored_handled:
-                duplicate_key = (duplicate.topic, duplicate.partition, duplicate.offset, duplicate.copy_id)
-                committed_key = (committed.topic, committed.partition, committed.offset, committed.copy_id)
-                if duplicate_key in published_ids:
+                duplicate_key = _copy_delivery_key(duplicate)
+                committed_key = _copy_delivery_key(committed)
+                if stored_staged_plan:
+                    duplicate_entry = staged_by_delivery.get(duplicate_key)
+                    committed_entry = staged_by_delivery.get(committed_key)
+                    if duplicate_entry is None or committed_entry is None:
+                        raise UnsupportedRecoveryTransformError(
+                            "already-handled duplicate is missing from the staged recovery plan"
+                        )
+                    if (
+                        duplicate_entry.team_id != committed_entry.team_id
+                        or duplicate_entry.source_id != committed_entry.source_id
+                        or duplicate_entry.copy_id != committed_entry.copy_id
+                    ):
+                        raise ValueError(
+                            "already-handled duplicate must reference a committed copy with the same staged identity"
+                        )
+                    duplicate_identity_key = _staged_plan_key(duplicate_entry)
+                    committed_identity_key = _staged_plan_key(committed_entry)
+                else:
+                    duplicate_identity_key = duplicate_key
+                    committed_identity_key = committed_key
+                if duplicate_identity_key in published_identity_ids:
                     raise UnsupportedRecoveryTransformError(
                         f"duplicate copy {duplicate!r} cannot be both published and already handled"
                     )
-                if committed_key not in published_ids:
+                if committed_identity_key not in published_identity_ids:
                     raise UnsupportedRecoveryTransformError(
                         f"already-handled duplicate {duplicate!r} references committed copy "
                         f"{committed!r} that was not published by flush {attempt.flush_id}"
@@ -1177,22 +1394,25 @@ class RecoveryLedger:
                         f"already-handled copy {duplicate!r} is not an expected copy of a delivered record"
                     )
                 handled_ids.add(duplicate_key)
-            for planned_copy in stored_plan:
-                key = (planned_copy.topic, planned_copy.partition, planned_copy.offset, planned_copy.copy_id)
-                if key in published_ids or key in handled_ids:
+                handled_identity_ids.add(duplicate_identity_key)
+            for planned_entry in plan_entries:
+                identity_key = (
+                    _staged_plan_key(planned_entry) if stored_staged_plan else _copy_delivery_key(planned_entry)
+                )
+                if identity_key in published_identity_ids or identity_key in handled_identity_ids:
                     continue
                 if self._has_non_commit_outcome(
                     conn,
                     token.scope.key,
-                    planned_copy.topic,
-                    planned_copy.partition,
-                    planned_copy.offset,
-                    planned_copy.copy_id,
+                    planned_entry.topic,
+                    planned_entry.partition,
+                    planned_entry.offset,
+                    planned_entry.copy_id,
                     now,
                 ):
                     continue
                 raise UnsupportedRecoveryTransformError(
-                    f"planned copy {planned_copy!r} is not accounted for by a published copy or a "
+                    f"planned copy {planned_entry!r} is not accounted for by a published copy or a "
                     "verified non-commit outcome"
                 )
             for topic, partition, offset, copies_json in self._deliveries_in_ranges(
@@ -2694,7 +2914,7 @@ class RecoveryController:
                         self.sink,
                         self.scope,
                         attempt.ranges,
-                        attempt.planned_copies,
+                        attempt.key_plan,
                         attempt.commit_key,
                     ):
                         raise UnsupportedRecoveryTransformError(
@@ -2722,6 +2942,7 @@ class RecoveryController:
         *,
         commit_key: str | None = None,
         planned_copies: Iterable[PublishedCopy | Sequence[Any]] | None = None,
+        staged_plan: Iterable[StagedPlanCopy | Sequence[Any]] | None = None,
         already_handled_copies: Iterable[tuple[PublishedCopy | Sequence[Any], PublishedCopy | Sequence[Any]]]
         | None = None,
         exact: bool = False,
@@ -2733,6 +2954,7 @@ class RecoveryController:
             ranges,
             commit_key=commit_key,
             planned_copies=planned_copies,
+            staged_plan=staged_plan,
             already_handled_copies=already_handled_copies,
             exact=exact,
         )
@@ -2741,7 +2963,7 @@ class RecoveryController:
         self,
         attempt: FlushAttempt,
         *,
-        published_copies: Iterable[PublishedCopy | Sequence[Any]] | None = None,
+        published_copies: Iterable[PublishedCopy | StagedPlanCopy | Sequence[Any]] | None = None,
     ) -> None:
         if self.token is None:
             raise RuntimeError("recovery controller is not bound to a destination scope")

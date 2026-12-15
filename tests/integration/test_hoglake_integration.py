@@ -4670,6 +4670,20 @@ class TestStagedRecoveryLive:
 
         return staged.StagedSink(inner, receipt_lookup=lookup)
 
+    @staticmethod
+    def _staged_plan_for(table, deliveries, target_generation):
+        from millpond.recovery import StagedPlanCopy
+
+        identities = staged.row_identities(table, target_generation=target_generation)
+        assert len(identities) == len(deliveries)
+        entries = []
+        for (topic, partition, offset, copy_id), (team_id, source_id, row_copy_id) in zip(
+            deliveries, identities, strict=True
+        ):
+            assert row_copy_id == copy_id
+            entries.append(StagedPlanCopy(topic, partition, offset, team_id, source_id, copy_id))
+        return tuple(entries)
+
     def test_staged_recovery_replays_lost_commit_response_without_duplicate(
         self, hog_stack, client, tmp_path, monkeypatch
     ):
@@ -4931,15 +4945,22 @@ class TestStagedRecoveryLive:
             deliveries = [(topic, 0, 0, "copy-b"), (topic, 0, 1, "copy-a")]
             ctrl.record_deliveries([(t, p, o, (copy_id,)) for t, p, o, copy_id in deliveries])
             ranges = ((topic, 0, 0, 1),)
-            planned = tuple(PublishedCopy(t, p, o, copy_id) for t, p, o, copy_id in deliveries)
-            key = sink.commit_key(scope, ranges, planned_copies=planned)
-            attempt = ctrl.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
+            staged_plan = self._staged_plan_for(table, deliveries, scope.generation)
+            planned = tuple(entry.projection for entry in staged_plan)
+            key = sink.commit_key(scope, ranges, planned_copies=staged_plan)
+            attempt = ctrl.begin_flush(
+                ranges,
+                commit_key=key,
+                planned_copies=planned,
+                staged_plan=staged_plan,
+                exact=True,
+            )
             assert (
                 sink.write(
                     table,
                     kafka_offsets=ranges,
                     commit_key=key,
-                    commit_plan=planned,
+                    commit_plan=staged_plan,
                     stream_identity=scope.stream_identity,
                     expected_table_uuid=scope.generation,
                     require_all_rows=True,
@@ -4995,15 +5016,22 @@ class TestStagedRecoveryLive:
             deliveries = [(topic, 0, 0, "copy-b"), (topic, 0, 1, "copy-a")]
             ctrl.record_deliveries([(t, p, o, (copy_id,)) for t, p, o, copy_id in deliveries])
             ranges = ((topic, 0, 0, 1),)
-            planned = tuple(PublishedCopy(t, p, o, copy_id) for t, p, o, copy_id in deliveries)
-            key = sink.commit_key(scope, ranges, planned_copies=planned)
-            attempt = ctrl.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
+            staged_plan = self._staged_plan_for(table, deliveries, scope.generation)
+            planned = tuple(entry.projection for entry in staged_plan)
+            key = sink.commit_key(scope, ranges, planned_copies=staged_plan)
+            attempt = ctrl.begin_flush(
+                ranges,
+                commit_key=key,
+                planned_copies=planned,
+                staged_plan=staged_plan,
+                exact=True,
+            )
             assert (
                 sink.write(
                     table,
                     kafka_offsets=ranges,
                     commit_key=key,
-                    commit_plan=planned,
+                    commit_plan=staged_plan,
                     stream_identity=scope.stream_identity,
                     expected_table_uuid=scope.generation,
                     require_all_rows=True,
@@ -5299,15 +5327,22 @@ class TestStagedRecoveryLive:
             deliveries = [(topic, 0, offset, f"copy-{offset}") for offset in range(100)]
             ctrl.record_deliveries([(t, p, o, (copy_id,)) for t, p, o, copy_id in deliveries])
             ranges = ((topic, 0, 0, 99),)
-            planned = tuple(PublishedCopy(t, p, o, copy_id) for t, p, o, copy_id in deliveries)
-            key = sink.commit_key(scope, ranges, planned_copies=planned)
-            attempt = ctrl.begin_flush(ranges, commit_key=key, planned_copies=planned, exact=True)
+            staged_plan = self._staged_plan_for(old_table, deliveries, scope.generation)
+            planned = tuple(entry.projection for entry in staged_plan)
+            key = sink.commit_key(scope, ranges, planned_copies=staged_plan)
+            attempt = ctrl.begin_flush(
+                ranges,
+                commit_key=key,
+                planned_copies=planned,
+                staged_plan=staged_plan,
+                exact=True,
+            )
             assert (
                 sink.write(
                     old_table,
                     kafka_offsets=ranges,
                     commit_key=key,
-                    commit_plan=planned,
+                    commit_plan=staged_plan,
                     stream_identity=scope.stream_identity,
                     expected_table_uuid=scope.generation,
                     require_all_rows=True,
@@ -5461,3 +5496,217 @@ class TestStagedRecoveryLive:
             assert [tuple(file.partition_values) for file in _table(client, cfg).files()] == [("7",)]
         finally:
             inner.close()
+
+    def test_staged_recovery_rejects_reused_copy_id_across_identity_on_receipt_hit(self, hog_stack, client, tmp_path):
+        from millpond.recovery import RecoveryController
+
+        cfg = _fresh(sort_by=None)
+        topic = cfg.topic
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+
+        def table_for(team_id: int, source_id: str, copy_id: str, event_uuid: str) -> pa.Table:
+            conversion = staged.convert(
+                [
+                    orjson.dumps(
+                        {
+                            "uuid": event_uuid,
+                            "event": "pageview",
+                            "team_id": team_id,
+                            "source_id": source_id,
+                            "copy_id": copy_id,
+                        }
+                    )
+                ]
+            )
+            assert conversion.table is not None
+            return conversion.table
+
+        table_a = table_for(7, "s1", "c1", "event-a")
+        table_b = table_for(8, "s2", "c1", "event-b")
+
+        def lookup(keys):
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
+        inner = HoglakeSink(cfg)
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        ctrl = RecoveryController.open(
+            tmp_path / "recovery.db",
+            sink,
+            "w1",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        try:
+            scope = ctrl.ensure_bound(sink, table_a.schema)
+            deliveries = [(topic, 0, 0, "c1")]
+            staged_plan = self._staged_plan_for(table_a, deliveries, scope.generation)
+            planned = tuple(entry.projection for entry in staged_plan)
+            ranges = ((topic, 0, 0, 0),)
+            key = sink.commit_key(scope, ranges, planned_copies=staged_plan)
+            attempt = ctrl.begin_flush(
+                ranges,
+                commit_key=key,
+                planned_copies=planned,
+                staged_plan=staged_plan,
+                exact=True,
+            )
+            assert (
+                sink.write(
+                    table_a,
+                    kafka_offsets=ranges,
+                    commit_key=key,
+                    commit_plan=staged_plan,
+                    stream_identity=scope.stream_identity,
+                    expected_table_uuid=scope.generation,
+                    require_all_rows=True,
+                    on_commit_submit=lambda: ctrl.mark_submitted(attempt),
+                )
+                == 1
+            )
+            assert _record_count(client, cfg) == 1
+        finally:
+            ctrl.close()
+            inner.close()
+
+        fresh_inner = HoglakeSink(cfg)
+        lookup_calls = []
+        fresh_sink = staged.StagedSink(
+            fresh_inner,
+            receipt_lookup=lambda keys: lookup_calls.append(tuple(keys)) or [],
+        )
+        try:
+            with pytest.raises(staged.StagingEvidenceHeld):
+                fresh_sink.write(
+                    table_b,
+                    kafka_offsets=ranges,
+                    commit_key=key,
+                    commit_plan=staged_plan,
+                    stream_identity=scope.stream_identity,
+                    expected_table_uuid=scope.generation,
+                    require_all_rows=True,
+                )
+            assert lookup_calls == []
+            assert _record_count(client, cfg) == 1
+            assert len(_snapshots(client, cfg)) == 1
+        finally:
+            fresh_inner.close()
+
+    def test_staged_recovery_reused_copy_id_across_identity_survives_uncertain_restart(
+        self, hog_stack, client, tmp_path
+    ):
+        from millpond.recovery import RecoveryController
+
+        cfg = _fresh(sort_by=None)
+        topic = cfg.topic
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        state = tmp_path / "recovery.db"
+
+        def table_for(rows):
+            messages = [
+                orjson.dumps(
+                    {
+                        "uuid": event_uuid,
+                        "event": "pageview",
+                        "team_id": team_id,
+                        "source_id": source_id,
+                        "copy_id": "c1",
+                    }
+                )
+                for event_uuid, team_id, source_id in rows
+            ]
+            conversion = staged.convert(messages)
+            assert conversion.table is not None
+            return conversion.table
+
+        def lookup(keys):
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
+        table = table_for([("event-a", 7, "s1"), ("event-b", 8, "s2")])
+        inner = HoglakeSink(cfg)
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        ctrl = RecoveryController.open(
+            state,
+            sink,
+            "w1",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        try:
+            scope = ctrl.ensure_bound(sink, table.schema)
+            deliveries = [(topic, 0, 0, "c1"), (topic, 0, 1, "c1")]
+            ctrl.record_deliveries([(t, p, o, (copy_id,)) for t, p, o, copy_id in deliveries])
+            staged_plan = self._staged_plan_for(table, deliveries, scope.generation)
+            assert {entry.team_id for entry in staged_plan} == {"7", "8"}
+            assert {entry.source_id for entry in staged_plan} == {"s1", "s2"}
+            planned = tuple(entry.projection for entry in staged_plan)
+            ranges = ((topic, 0, 0, 1),)
+            key = sink.commit_key(scope, ranges, planned_copies=staged_plan)
+            attempt = ctrl.begin_flush(
+                ranges,
+                commit_key=key,
+                planned_copies=planned,
+                staged_plan=staged_plan,
+                exact=True,
+            )
+            assert (
+                sink.write(
+                    table,
+                    kafka_offsets=ranges,
+                    commit_key=key,
+                    commit_plan=staged_plan,
+                    stream_identity=scope.stream_identity,
+                    expected_table_uuid=scope.generation,
+                    require_all_rows=True,
+                    on_commit_submit=lambda: ctrl.mark_submitted(attempt),
+                )
+                == 2
+            )
+            assert _record_count(client, cfg) == 2
+            # Crash after publication before the ledger records the commit.
+        finally:
+            ctrl.close()
+            inner.close()
+
+        restarted_inner = HoglakeSink(cfg)
+        restarted_sink = staged.StagedSink(restarted_inner, receipt_lookup=lookup)
+        restarted = RecoveryController.open(
+            state,
+            restarted_sink,
+            "w2",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        kafka = MagicMock()
+        try:
+            assert restarted.checkpoint(topic, 0).committed_offset == 2
+            assert restarted.is_committed(topic, 0, 0)
+            assert restarted.is_committed(topic, 0, 1)
+            rows = _read_all(client, cfg)
+            assert sorted(rows.column("uuid").to_pylist()) == ["event-a", "event-b"]
+            assert sorted(rows.column("team_id").to_pylist()) == [7, 8]
+
+            later = table_for([("event-c", 9, "s3")])
+            _flush(
+                restarted_sink,
+                cfg,
+                kafka,
+                later,
+                later.nbytes,
+                1,
+                {(topic, 0): (2, 2)},
+                1.0,
+                "size",
+                recovery=restarted,
+                pending_deliveries=[(topic, 0, 2, "c1")],
+            )
+            assert restarted.checkpoint(topic, 0).committed_offset == 3
+            assert _record_count(client, cfg) == 3
+        finally:
+            restarted.close()
+            restarted_inner.close()
