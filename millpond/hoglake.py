@@ -558,7 +558,9 @@ def derive_staged_commit_key(
             )
         )
     )
-    hasher = hashlib.sha1(_IDEMPOTENCY_NAMESPACE.bytes)
+    # UUIDv5 requires SHA-1; usedforsecurity=False marks this non-security use.
+    sha1 = hashlib.sha1
+    hasher = sha1(_IDEMPOTENCY_NAMESPACE.bytes, usedforsecurity=False)
     hasher.update(b'{"catalog":')
     _update_json_string(hasher, catalog)
     hasher.update(b',"identities":[')
