@@ -2183,6 +2183,23 @@ class TestFlushHold:
         mock_metrics.flush_held.labels.return_value.set.assert_called_with(0)
 
     @patch("millpond.main.metrics")
+    def test_release_uses_validated_recovery_position_past_tombstones(self, mock_metrics):
+        from millpond.main import _FlushHold
+
+        kafka, assigned = self._kafka()
+        hold = _FlushHold()
+        hold.enter(kafka, self._held(), now=100.0)
+        hold.release(
+            kafka,
+            {("t", 0): (5, 6)},
+            now=200.0,
+            recovery_positions={("t", 0): 8, ("t", 1): 41},
+        )
+        kafka.resume.assert_called_once_with(assigned)
+        seeks = {(c.args[0].partition, c.args[0].offset) for c in kafka.seek.call_args_list}
+        assert seeks == {(0, 8), (1, 41)}
+
+    @patch("millpond.main.metrics")
     def test_release_without_a_hold_does_nothing(self, _metrics):
         from millpond.main import _FlushHold
 
