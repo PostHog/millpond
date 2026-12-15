@@ -858,6 +858,8 @@ class RecoveryLedger:
         if not normalized:
             raise ValueError("a flush requires at least one offset range")
         planned = _normalize_published_copies(planned_copies)
+        if commit_key is None:
+            commit_key = derive_commit_key(token.scope, normalized, planned_copies=planned)
         flush_key = _flush_key(token.scope.key, normalized)
         now = self._now()
         with self._tx() as conn:
@@ -1192,6 +1194,11 @@ class RecoveryLedger:
                 return
             if state not in _OPEN_FLUSH_STATES:
                 raise ValueError(f"flush attempt {attempt.flush_id} has invalid state {state!r}")
+            if state != STATE_UNCERTAIN:
+                raise UnsupportedRecoveryTransformError(
+                    f"flush attempt {attempt.flush_id} has not been submitted (state {state!r}); "
+                    "refusing to record committed proof"
+                )
             if published_copies is None:
                 published = stored_plan
             else:
@@ -1222,34 +1229,6 @@ class RecoveryLedger:
                 raise UnsupportedRecoveryTransformError(
                     f"published copies for flush {attempt.flush_id} do not match the exact submitted copy set "
                     "bound into its commit key; refusing to credit a subset"
-                )
-            for planned_copy in stored_plan:
-                key = (planned_copy.topic, planned_copy.partition, planned_copy.offset, planned_copy.copy_id)
-                if key in published_ids:
-                    continue
-                if self._has_non_commit_outcome(
-                    conn,
-                    token.scope.key,
-                    planned_copy.topic,
-                    planned_copy.partition,
-                    planned_copy.offset,
-                    planned_copy.copy_id,
-                    now,
-                ):
-                    continue
-                if self._has_expired_exclusion_outcome(
-                    conn,
-                    token.scope.key,
-                    planned_copy.topic,
-                    planned_copy.partition,
-                    planned_copy.offset,
-                    planned_copy.copy_id,
-                    now,
-                ):
-                    continue
-                raise UnsupportedRecoveryTransformError(
-                    f"planned copy {planned_copy!r} is not accounted for by a published copy or a "
-                    "verified non-commit outcome"
                 )
             for topic, partition, offset, copies_json in self._deliveries_in_ranges(
                 conn, token.scope.key, stored_ranges
@@ -1366,6 +1345,22 @@ class RecoveryLedger:
                     f"flush attempt {attempt.flush_id} commit key does not bind its exact submitted copy set; "
                     "refusing to submit"
                 )
+            planned_ids = {(c.topic, c.partition, c.offset, c.copy_id) for c in planned}
+            now = self._now()
+            for topic, partition, offset, copies_json in self._deliveries_in_ranges(conn, token.scope.key, ranges):
+                for copy_id in json.loads(copies_json):
+                    if (topic, partition, offset, copy_id) in planned_ids:
+                        continue
+                    if self._has_non_commit_outcome(conn, token.scope.key, topic, partition, offset, copy_id, now):
+                        continue
+                    if self._has_expired_exclusion_outcome(
+                        conn, token.scope.key, topic, partition, offset, copy_id, now
+                    ):
+                        continue
+                    raise UnsupportedRecoveryTransformError(
+                        f"delivery {topic}:{partition}:{offset} copy {copy_id!r} is omitted from the exact "
+                        "submitted copy set and has no verified non-commit outcome; refusing to submit"
+                    )
             for competing_state in (STATE_PREPARING, STATE_UNCERTAIN, "unproven"):
                 overlap = self._state_overlap(
                     conn,

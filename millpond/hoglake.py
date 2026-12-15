@@ -2165,16 +2165,24 @@ class HoglakeSink:
             return 0
 
         identity = tuple(kafka_offsets) if kafka_offsets else None
-        if identity is not None and self._prepared is not None and self._prepared_offsets == identity:
+        prepared_key = (self._prepared or {}).get("idempotency_key")
+        if (
+            identity is not None
+            and self._prepared is not None
+            and self._prepared_offsets == identity
+            and (commit_key is None or prepared_key == commit_key)
+        ):
             # A retry of a flush whose registration is already uploaded.
             # Replay it byte-identically; never rebuild it.
             #
-            # Matched on the Kafka identity rather than on a re-derived
-            # key: the key is a function of the live table incarnation,
-            # and re-resolving that here would silently rebase a frozen
-            # payload's name onto a table it was not prepared for. The
-            # payload carries its own `expected_table_uuid`; the commit
-            # is where that gets judged.
+            # Matched on the Kafka identity and the exact commit key rather
+            # than on a re-derived key: the key is a function of the live
+            # table incarnation, and re-resolving that here would silently
+            # rebase a frozen payload's name onto a table it was not
+            # prepared for. The payload carries its own `expected_table_uuid`;
+            # the commit is where that gets judged. A cached payload for a
+            # different key (for example a new plan over the same offsets
+            # that omits an excluded copy) is stale and must be rebuilt.
             if expected_table_uuid is not None:
                 prepared_for = (self._prepared.get("appends") or [{}])[0].get("expected_table_uuid")
                 if prepared_for != expected_table_uuid:

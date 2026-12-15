@@ -20,6 +20,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field
@@ -2847,6 +2848,107 @@ class TestRecoveryLedgerLive:
         finally:
             retry.close()
         assert _record_count(client, cfg) == 3
+
+    def test_recovery_rejects_incomplete_plan_and_replans_after_exclusion_before_publication(
+        self, hog_stack, client, tmp_path
+    ):
+        from millpond.recovery import (
+            OutcomeConflictError,
+            PublishedCopy,
+            RecoveryController,
+            SealedSelection,
+            UnsupportedRecoveryTransformError,
+        )
+
+        cfg = _fresh()
+        batch = _batch(2)
+        topic = cfg.topic
+        state = tmp_path / "recovery.db"
+        sink = HoglakeSink(cfg)
+        try:
+            ctrl = RecoveryController.open(state, sink, "w1", reconcile_wait_s=0)
+            ctrl.record_deliveries([(topic, 0, 10), (topic, 0, 11)])
+            scope = ctrl.ensure_bound(sink, batch.schema)
+            ranges = ((topic, 0, 10, 11),)
+            c1 = PublishedCopy(topic, 0, 10, f"{topic}:0:10")
+            c2 = PublishedCopy(topic, 0, 11, f"{topic}:0:11")
+
+            # Omitting a delivered copy without a verified outcome must be
+            # refused while the attempt is still preparing, before any
+            # catalog commit can publish the remaining copy.
+            partial_key = sink.commit_key(scope, ranges, planned_copies=[c2])
+            partial = ctrl.begin_flush(ranges, commit_key=partial_key, planned_copies=[c2], exact=True)
+            with pytest.raises(UnsupportedRecoveryTransformError, match="omitted from the exact submitted copy set"):
+                sink.write(
+                    batch,
+                    kafka_offsets=ranges,
+                    commit_key=partial_key,
+                    expected_table_uuid=scope.generation,
+                    require_all_rows=True,
+                    on_commit_submit=lambda: ctrl.mark_submitted(partial),
+                )
+            assert sink.last_write_was_pre_submit() is True
+            assert _record_count(client, cfg) == 0
+            ctrl.abort_flush(partial)
+
+            # A full plan whose callback records an exclusion for c1 is
+            # refused before commit; replanning the same offsets without c1
+            # must rebuild the payload instead of reusing the cached one.
+            full_key = sink.commit_key(scope, ranges, planned_copies=[c1, c2])
+            full = ctrl.begin_flush(ranges, commit_key=full_key, planned_copies=[c1, c2], exact=True)
+            selection = SealedSelection(
+                "rev-1",
+                team_id=1,
+                copy_ids=frozenset({c1.copy_id}),
+                cutoff_us=100,
+                expires_at=time.time() + 100,
+            )
+
+            def record_exclusion_and_submit():
+                ctrl.record_verified_exclusion(
+                    topic,
+                    0,
+                    10,
+                    c1.copy_id,
+                    selection,
+                    team_id=1,
+                    source_clock_us=50,
+                    source_clock_present=True,
+                )
+                ctrl.mark_submitted(full)
+
+            with pytest.raises(OutcomeConflictError, match="verified exclusion"):
+                sink.write(
+                    batch,
+                    kafka_offsets=ranges,
+                    commit_key=full_key,
+                    expected_table_uuid=scope.generation,
+                    require_all_rows=True,
+                    on_commit_submit=record_exclusion_and_submit,
+                )
+            assert sink.last_write_was_pre_submit() is True
+            assert _record_count(client, cfg) == 0
+            ctrl.abort_flush(full)
+
+            replan_key = sink.commit_key(scope, ranges, planned_copies=[c2])
+            replan = ctrl.begin_flush(ranges, commit_key=replan_key, planned_copies=[c2], exact=True)
+            assert (
+                sink.write(
+                    batch.slice(1, 1),
+                    kafka_offsets=ranges,
+                    commit_key=replan_key,
+                    expected_table_uuid=scope.generation,
+                    require_all_rows=True,
+                    on_commit_submit=lambda: ctrl.mark_submitted(replan),
+                )
+                == 1
+            )
+            ctrl.commit_flush(replan, published_copies=[c2])
+            assert ctrl.advance_checkpoint(topic, 0) == 12
+            assert _record_count(client, cfg) == 1
+            ctrl.close()
+        finally:
+            sink.close()
 
     def test_missing_receipt_blocks_replacement_without_aborting(self, hog_stack, client, tmp_path):
         from millpond.recovery import PublishedCopy, ReconciliationPending, RecoveryController, RecoveryLedger
