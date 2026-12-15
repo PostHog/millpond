@@ -2592,15 +2592,13 @@ class HoglakeSink:
         fresh read of the destination. Split out of `write()` so the
         whole of an attempt's local work — both prepares, when there are
         two — is timed as one for `write_flush_deadline`."""
+        prepare_kwargs = {}
+        if expected_table_uuid is not None:
+            prepare_kwargs["expected_table_uuid"] = expected_table_uuid
+        if require_all_rows:
+            prepare_kwargs["require_all_rows"] = True
         try:
-            return self._prepare(
-                table,
-                batch,
-                key,
-                facts,
-                expected_table_uuid=expected_table_uuid,
-                require_all_rows=require_all_rows,
-            )
+            return self._prepare(table, batch, key, facts, **prepare_kwargs)
         except ValidationError as e:
             # Concurrent-DDL race (found by the live integration suite):
             # another writer's add_column can land between this sink's
@@ -2630,14 +2628,7 @@ class HoglakeSink:
                     f"ledger pins {expected_table_uuid}; refusing to prepare under the predecessor's key"
                 )
             batch = self._null_fill_missing(batch)
-            return self._prepare(
-                table,
-                batch,
-                key,
-                facts,
-                expected_table_uuid=expected_table_uuid,
-                require_all_rows=require_all_rows,
-            )
+            return self._prepare(table, batch, key, facts, **prepare_kwargs)
 
     def reset_caches(self) -> None:
         """Drop the resolved table/schema handles so the next attempt
