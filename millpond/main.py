@@ -1702,6 +1702,7 @@ def _flush(
                 f"sink published {records_written} of {expected_published_count} rows; "
                 "refusing to credit unproven copies"
             )
+        recovery.record_published_copies(attempt, published)
         recovery.commit_flush(attempt, published_copies=published)
         recovery.advance_checkpoints(sorted(offsets))
         tp_offsets = []
@@ -1834,6 +1835,51 @@ def _recovery_message_position(
         sparse = True
     expected_offsets[key] = offset + 1
     return sparse
+
+
+def _recovery_partition_eof(
+    recovery,
+    msg,
+    expected_offsets: dict[tuple[str, int], int],
+    *,
+    sparse_spans: list[tuple[str, int, int, int]] | None = None,
+) -> bool:
+    """Validate a partition EOF event and confirm any sparse tail before it."""
+    topic = msg.topic()
+    partition = msg.partition()
+    offset = msg.offset()
+    if offset is None or offset < 0:
+        raise recovery_mod.UnsupportedRecoveryTransformError(
+            f"Kafka reported invalid partition EOF offset {offset} for {topic} [{partition}] in recovery mode"
+        )
+    key = (topic, partition)
+    expected = expected_offsets.get(key)
+    if expected is None:
+        raise recovery_mod.UnsupportedRecoveryTransformError(
+            f"Kafka reported partition EOF for {topic} [{partition}] at {offset} without a validated start position"
+        )
+    if offset < expected:
+        raise recovery_mod.UnsupportedRecoveryTransformError(
+            f"Kafka reported partition EOF for {topic} [{partition}] at {offset} behind validated position "
+            f"{expected}; refusing to rewind or replay in recovery mode"
+        )
+    if offset == expected:
+        return False
+    # The EOF event's offset is the broker-confirmed next fetch position.
+    # Everything from the last handled position up to it is a sparse tail
+    # (transaction marker or compaction gap) even if no later record arrives.
+    if sparse_spans is not None:
+        sparse_spans.append((topic, partition, expected, offset - 1))
+    else:
+        recovery.record_sparse_range(
+            topic,
+            partition,
+            first_offset=expected,
+            last_offset=offset - 1,
+            source_confirmed=True,
+        )
+    expected_offsets[key] = offset
+    return True
 
 
 def _sparse_proof_covers(spans, first: int, last: int) -> bool:
@@ -2304,6 +2350,14 @@ def main():
                     error = msg.error()
                     if error:
                         if _is_partition_eof(error):
+                            if recovery is not None:
+                                if _recovery_partition_eof(
+                                    recovery,
+                                    msg,
+                                    expected_offsets,
+                                    sparse_spans=sparse_spans,
+                                ):
+                                    sparse_progress.add((msg.topic(), msg.partition()))
                             continue
                         metrics.errors_total.labels(type="kafka").inc()
                         log.warning("Kafka error: %s", error)
