@@ -899,14 +899,15 @@ class RecoveryLedger:
         for r in ranges:
             row = conn.execute(
                 """
-                SELECT 1 FROM committed_intervals
+                SELECT last_offset FROM committed_intervals
                 WHERE scope_key = ? AND topic = ? AND partition_id = ?
-                  AND first_offset <= ? AND last_offset >= ?
+                  AND first_offset <= ?
+                ORDER BY first_offset DESC, last_offset DESC
                 LIMIT 1
                 """,
-                (scope_key, r.topic, r.partition, r.last, r.first),
+                (scope_key, r.topic, r.partition, r.last),
             ).fetchone()
-            if row is not None:
+            if row is not None and int(row[0]) >= r.first:
                 return True
         return False
 
@@ -1611,9 +1612,9 @@ class RecoveryLedger:
                 raise ValueError(f"flush attempt {attempt.flush_id} is already committed")
             if row[0] == "aborted":
                 return
-            if row[0] == STATE_UNCERTAIN and not verified_not_committed:
+            if row[0] in {STATE_UNCERTAIN, "unproven"} and not verified_not_committed:
                 raise OutcomeConflictError(
-                    f"flush attempt {attempt.flush_id} is uncertain; only a definitive "
+                    f"flush attempt {attempt.flush_id} is {row[0]}; only a definitive "
                     "reconciliation outcome may abort it"
                 )
             conn.execute(
@@ -1848,24 +1849,61 @@ class RecoveryLedger:
         if not incoming:
             return
         with self._tx() as conn:
-            existing = conn.execute(
-                """
-                SELECT topic, partition_id, first_offset, last_offset
-                FROM bootstrap_sparse_ranges
-                WHERE bootstrap_key = ?
-                """,
-                (key,),
-            ).fetchall()
-            merged = _coalesce_sparse_spans([*existing, *incoming])
-            conn.execute("DELETE FROM bootstrap_sparse_ranges WHERE bootstrap_key = ?", (key,))
-            for topic, partition, first, last in merged:
+            for topic, partition, first, last in incoming:
+                predecessor = conn.execute(
+                    """
+                    SELECT first_offset, last_offset FROM bootstrap_sparse_ranges
+                    WHERE bootstrap_key = ? AND topic = ? AND partition_id = ?
+                      AND first_offset <= ?
+                    ORDER BY first_offset DESC, last_offset DESC
+                    LIMIT 1
+                    """,
+                    (key, topic, partition, first),
+                ).fetchone()
+                merged_first, merged_last = first, last
+                old_rows: set[tuple[int, int]] = set()
+                scan_after = first - 1
+                if predecessor is not None:
+                    pred_first, pred_last = int(predecessor[0]), int(predecessor[1])
+                    scan_after = pred_first
+                    if pred_last >= first - 1:
+                        merged_first = min(merged_first, pred_first)
+                        merged_last = max(merged_last, pred_last)
+                        old_rows.add((pred_first, pred_last))
+                while True:
+                    following = conn.execute(
+                        """
+                        SELECT first_offset, last_offset FROM bootstrap_sparse_ranges
+                        WHERE bootstrap_key = ? AND topic = ? AND partition_id = ?
+                          AND first_offset > ? AND first_offset <= ?
+                        ORDER BY first_offset, last_offset
+                        """,
+                        (key, topic, partition, scan_after, merged_last + 1),
+                    ).fetchall()
+                    if not following:
+                        break
+                    for old_first, old_last in following:
+                        old_first, old_last = int(old_first), int(old_last)
+                        merged_first = min(merged_first, old_first)
+                        merged_last = max(merged_last, old_last)
+                        old_rows.add((old_first, old_last))
+                    scan_after = int(following[-1][0])
+                for old_first, old_last in old_rows:
+                    conn.execute(
+                        """
+                        DELETE FROM bootstrap_sparse_ranges
+                        WHERE bootstrap_key = ? AND topic = ? AND partition_id = ?
+                          AND first_offset = ? AND last_offset = ?
+                        """,
+                        (key, topic, partition, old_first, old_last),
+                    )
                 conn.execute(
                     """
-                    INSERT INTO bootstrap_sparse_ranges
+                    INSERT OR IGNORE INTO bootstrap_sparse_ranges
                         (bootstrap_key, topic, partition_id, first_offset, last_offset)
                     VALUES (?, ?, ?, ?, ?)
                     """,
-                    (key, topic, partition, first, last),
+                    (key, topic, partition, merged_first, merged_last),
                 )
 
     def bootstrap_sparse_ranges(self, bootstrap_key: str) -> list[tuple[str, int, int, int]]:
@@ -2759,14 +2797,15 @@ class RecoveryLedger:
     def is_committed(self, scope: DestinationScope, topic: str, partition: int, offset: int) -> bool:
         row = self._conn.execute(
             """
-            SELECT 1 FROM committed_intervals
+            SELECT last_offset FROM committed_intervals
             WHERE scope_key = ? AND topic = ? AND partition_id = ?
-              AND first_offset <= ? AND last_offset >= ?
+              AND first_offset <= ?
+            ORDER BY first_offset DESC, last_offset DESC
             LIMIT 1
             """,
-            (scope.key, topic, partition, offset, offset),
+            (scope.key, topic, partition, offset),
         ).fetchone()
-        return row is not None
+        return row is not None and int(row[0]) >= offset
 
     def committed_intervals(self, scope: DestinationScope, topic: str, partition: int) -> list[tuple[int, int]]:
         rows = self._conn.execute(

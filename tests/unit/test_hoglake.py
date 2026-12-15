@@ -9212,3 +9212,56 @@ class TestClientCredentialsAuth:
 
     def test_no_credential_means_no_auth_object_at_all(self):
         assert hoglake.make_catalog_auth(_cfg()) is None
+
+
+class TestRecoveryBootstrapScope:
+    def test_prepare_scope_drops_unwritable_fields_before_cold_create(self):
+        inner, _client, _catalog, ns, _table = _sink(columns=_EVENTS_COLUMNS)
+        ns.table.side_effect = NotFoundError("missing", status_code=404)
+        schema = pa.schema(
+            [
+                pa.field("uuid", pa.string()),
+                pa.field("event", pa.string()),
+                pa.field("_hog_row_id", pa.int64()),
+            ]
+        )
+        scope = inner.prepare_scope(schema)
+        assert scope is not None
+        ns.create_table.assert_called_once()
+        created_schema = ns.create_table.call_args.args[1]
+        assert created_schema.names == ["uuid", "event", "_inserted_at"]
+        assert created_schema.field("_inserted_at").type == hoglake._INSERTED_AT_TYPE
+
+    def test_prepare_scope_rejects_reserved_inserted_at_before_create(self):
+        inner, _client, _catalog, ns, _table = _sink(columns=_EVENTS_COLUMNS)
+        ns.table.side_effect = NotFoundError("missing", status_code=404)
+        schema = pa.schema([pa.field("uuid", pa.string()), pa.field("_inserted_at", pa.string())])
+        with pytest.raises(ValueError, match="collide"):
+            inner.prepare_scope(schema)
+        ns.table.assert_not_called()
+        ns.create_table.assert_not_called()
+
+    def test_prepare_scope_refuses_all_unwritable_fields_before_create(self):
+        inner, _client, _catalog, ns, _table = _sink(columns=_EVENTS_COLUMNS)
+        ns.table.side_effect = NotFoundError("missing", status_code=404)
+        schema = pa.schema([pa.field("_hog_row_id", pa.int64())])
+        with pytest.raises(hoglake.UnsupportedRecoveryTransformError, match="every column"):
+            inner.prepare_scope(schema)
+        ns.table.assert_not_called()
+        ns.create_table.assert_not_called()
+
+    def test_recovery_open_scope_resolution_does_not_declare_missing_specs(self, tmp_path):
+        from millpond.recovery import RecoveryController
+
+        cfg = _cfg(hoglake_partition_by=(("team_id", "identity", None),))
+        inner, _client, _catalog, _ns, table = _sink(
+            cfg=cfg,
+            columns=_EVENTS_COLUMNS,
+            partition_spec=None,
+        )
+        ctrl = RecoveryController.open(tmp_path / "state.db", inner, "w1", reconcile_wait_s=0)
+        try:
+            assert ctrl.scope is not None
+            table.alter.assert_not_called()
+        finally:
+            ctrl.close()

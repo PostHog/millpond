@@ -403,6 +403,37 @@ class TestFlushErrorDistinction:
     @patch("millpond.main.time")
     @patch("millpond.main.server")
     @patch("millpond.main.metrics")
+    def test_commit_partition_error_retries_and_surfaces(self, mock_metrics, mock_server, mock_time):
+        from types import SimpleNamespace
+
+        mock_time.monotonic.return_value = 0.0
+        sink, cfg, kafka, table, _offsets = self._make_flush_args()
+        offsets = {("topic", 0): (30, 42), ("topic", 1): (0, 5)}
+        ok = SimpleNamespace(topic="topic", partition=0, offset=43, error=None)
+        failed = SimpleNamespace(topic="topic", partition=1, offset=6, error="not leader")
+        kafka.commit.side_effect = [[ok, failed], [ok, failed], [ok, failed]]
+        with pytest.raises(KafkaException, match=r"topic\[1\]@6: not leader"):
+            _flush(sink, cfg, kafka, table, 100, 2, offsets, 1.0)
+        assert kafka.commit.call_count == 3
+
+        kafka.commit.side_effect = [
+            [ok, failed],
+            [ok, SimpleNamespace(topic="topic", partition=1, offset=6, error=None)],
+        ]
+        _flush(sink, cfg, kafka, table, 100, 2, offsets, 1.0)
+        assert kafka.commit.call_count == 5
+
+    def test_partition_eof_is_not_a_position_error(self):
+        from confluent_kafka import KafkaError
+
+        from millpond.main import _is_partition_eof
+
+        assert _is_partition_eof(KafkaError(KafkaError._PARTITION_EOF))
+        assert not _is_partition_eof(KafkaError(KafkaError.UNKNOWN_TOPIC_OR_PART))
+
+    @patch("millpond.main.time")
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
     def test_commit_retry_exponential_backoff(self, mock_metrics, mock_server, mock_time):
         mock_time.monotonic.return_value = 0.0
         sink, cfg, kafka, table, offsets = self._make_flush_args()

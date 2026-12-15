@@ -1348,23 +1348,21 @@ def table_schema_for_batch(batch_schema: pa.Schema) -> pa.Schema:
     return batch_schema.append(pa.field(_INSERTED_AT, _INSERTED_AT_TYPE, nullable=True))
 
 
-def _unwritable_column_names(schema: pa.Schema) -> list[str]:
-    drop = []
-    for name in schema.names:
-        if name.lower().startswith(_HOG_RESERVED_PREFIX):
-            drop.append(name)
-        elif not SAFE_IDENTIFIER.match(name):
-            drop.append(name)
-        elif len(name) > _MAX_COLUMN_NAME_LEN:
-            drop.append(name)
-    return drop
+def _unwritable_column_reason(name: str) -> str | None:
+    if name.lower().startswith(_HOG_RESERVED_PREFIX):
+        return "reserved"
+    if not SAFE_IDENTIFIER.match(name):
+        return "unsafe"
+    if len(name) > _MAX_COLUMN_NAME_LEN:
+        return "overlong"
+    return None
 
 
-def _drop_unwritable_schema(schema: pa.Schema) -> pa.Schema:
-    drop = set(_unwritable_column_names(schema))
-    if not drop:
+def _schema_without_unwritable_columns(schema: pa.Schema) -> pa.Schema:
+    fields = [field for field in schema if _unwritable_column_reason(field.name) is None]
+    if len(fields) == len(schema):
         return schema
-    return pa.schema([field for field in schema if field.name not in drop], metadata=schema.metadata)
+    return pa.schema(fields, metadata=schema.metadata)
 
 
 def _drop_unwritable_columns(batch: pa.Table) -> pa.Table:
@@ -1379,19 +1377,23 @@ def _drop_unwritable_columns(batch: pa.Table) -> pa.Table:
       * the server-reserved `_hog` prefix — a 422 at append time would
         otherwise wedge the partition on one poison key.
     """
-    drop = _unwritable_column_names(batch.schema)
-    for name in drop:
-        if name.lower().startswith(_HOG_RESERVED_PREFIX):
+    drop = []
+    for name in batch.schema.names:
+        reason = _unwritable_column_reason(name)
+        if reason == "reserved":
             log.warning("Skipping hoglake-reserved field name: %r (the _hog prefix is server-reserved)", name)
-        elif not SAFE_IDENTIFIER.match(name):
+        elif reason == "unsafe":
             log.warning("Skipping unsafe field name: %r", name)
-        else:
+        elif reason == "overlong":
             log.warning(
                 "Skipping over-long field name (%d chars, hoglake allows %d): %r",
                 len(name),
                 _MAX_COLUMN_NAME_LEN,
                 name,
             )
+        else:
+            continue
+        drop.append(name)
         metrics.records_skipped_total.labels(reason="unsafe_field_name").inc()
     return batch.drop_columns(drop) if drop else batch
 
@@ -2222,7 +2224,7 @@ class HoglakeSink:
         if expected_table_uuid is not None:
             table = self._ensure_pinned_table(expected_table_uuid)
         else:
-            table = self._ensure_table(_drop_unwritable_schema(batch_schema))
+            table = self._ensure_table(_schema_without_unwritable_columns(batch_schema))
         if self._live_info is None:
             self._adopt_info(table.info(totals=False))
         if not isinstance(self._table_uuid, str) or not self._table_uuid:
@@ -2726,7 +2728,7 @@ class HoglakeSink:
     def _resolve_existing_table(self, *, expected_table_uuid: str | None = None, reconcile: bool = True):
         """Resolve an existing table and adopt its live shape without creating it."""
         if self._table is not None and self._handle_needs_refresh:
-            self._refresh_handle()
+            self._refresh_handle(reconcile=reconcile)
         if self._table is not None:
             if expected_table_uuid is not None and self._table_uuid != expected_table_uuid:
                 raise DestinationChangedError(
@@ -2780,11 +2782,11 @@ class HoglakeSink:
             ) from e
 
     def destination_scope(self) -> DestinationScope | None:
-        """Resolve the live table's destination scope without creating anything."""
+        """Resolve the live table's destination scope without creating or altering anything."""
         cfg = self._cfg
         if self._table is None or self._handle_needs_refresh:
             try:
-                self._resolve_existing_table()
+                self._resolve_existing_table(reconcile=False)
             except NotFoundError:
                 return None
         table_uuid = self._table_uuid
@@ -2849,7 +2851,13 @@ class HoglakeSink:
 
     def prepare_scope(self, batch_schema: pa.Schema) -> DestinationScope:
         """Ensure namespace/table exists and return its destination scope."""
-        table = self._ensure_table(batch_schema)
+        check_reserved_collision(batch_schema, RESERVED_COLUMNS, "Hoglake")
+        sanitized = _schema_without_unwritable_columns(batch_schema)
+        if len(batch_schema) > 0 and len(sanitized) == 0:
+            raise UnsupportedRecoveryTransformError(
+                "every column would be dropped as unwritable; recovery requires every row to be published"
+            )
+        table = self._ensure_table(sanitized)
         if self._live_info is None:
             # A freshly created table with no partition/sort specs skips
             # the spec-declaration read; adopt its shape so the row
@@ -4570,7 +4578,7 @@ class HoglakeSink:
         self._table_uuid = table.table_uuid
         return table
 
-    def _refresh_handle(self) -> None:
+    def _refresh_handle(self, *, reconcile: bool = True) -> None:
         """Re-read the KEPT handle for a held retry: one `info(totals=False)`
         (no totals scan), adopted and reconciled against config exactly
         as the resolve's own read is. The read is by NAME and pyhoglake
@@ -4596,7 +4604,8 @@ class HoglakeSink:
             self.reset_caches()
             return
         self._adopt_info(info)
-        self._reconcile_specs(table, info)
+        if reconcile:
+            self._reconcile_specs(table, info)
         self._handle_needs_refresh = False
 
     def _ensure_namespace(self, catalog):
