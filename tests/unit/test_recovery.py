@@ -1836,6 +1836,28 @@ class TestPublishedCopyCredit:
         assert ledger._conn.execute("SELECT count(*) FROM flushes").fetchone()[0] == 1
         ledger.close()
 
+    def test_reopening_aborted_attempt_checks_overlaps_once(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(scope, "w1")
+        copy = _copy("events", 0, 10, "c1")
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        ranges = [("events", 0, 10, 10)]
+        key = derive_commit_key(scope, ranges, planned_copies=[copy])
+        aborted = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=[copy], exact=True)
+        ledger.mark_aborted(token, aborted)
+        statements = []
+        ledger._conn.set_trace_callback(statements.append)
+        replacement = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=[copy], exact=True)
+        ledger._conn.set_trace_callback(None)
+        assert replacement.flush_id != aborted.flush_id
+        state_queries = [
+            stmt for stmt in statements if "SELECT flush_id, ranges_json FROM flushes WHERE scope_key =" in stmt
+        ]
+        assert len(state_queries) == 3
+        assert sum("FROM committed_intervals" in stmt for stmt in statements) == 1
+        ledger.close()
+
     def test_record_delivery_cannot_add_new_copy_inside_uncertain_flush_range(self, tmp_path):
         scope = _scope()
         ledger = RecoveryLedger(tmp_path / "state.db")
@@ -3755,8 +3777,178 @@ class TestMainFlushRecoveryPath:
                 pending_deliveries=[("events", 0, 10)],
             )
         assert calls == 2
+        assert len(sink.reconcile_calls) == 1
         pending = ledger.pending_flushes(scope)
         assert len(pending) == 1 and pending[0].state == "uncertain"
+        ctrl.close()
+
+    def test_flush_stops_rebuild_after_ambiguous_send_then_refusal_without_receipt(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope, outcomes=["unknown"])
+
+        class LostResponse(RuntimeError):
+            pass
+
+        class Refused(RuntimeError):
+            pass
+
+        calls = 0
+
+        def write(batch, **kwargs):
+            nonlocal calls
+            calls += 1
+            sink.pre_submit = False
+            on_submit = kwargs.get("on_commit_submit")
+            if on_submit is not None:
+                on_submit()
+            if calls == 1:
+                sink.definitive_refusal = False
+                raise LostResponse("commit response lost")
+            sink.definitive_refusal = True
+            raise Refused("retry refused")
+
+        sink.write = write
+        sink.is_retryable = lambda exc: isinstance(exc, (LostResponse, Refused))
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        kafka = MagicMock()
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+            pytest.raises(Refused),
+        ):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                pa.table({"a": [1]}),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10)],
+            )
+        # The retry loop would have had another attempt, but rebuilding after
+        # the refusal could publish the range twice. Only receipt lookup runs.
+        assert calls == 2
+        assert len(sink.reconcile_calls) == 1
+        kafka.commit.assert_not_called()
+        pending = ledger.pending_flushes(scope)
+        assert len(pending) == 1 and pending[0].state == "uncertain"
+        ctrl.close()
+
+    def test_flush_credits_committed_receipt_after_ambiguous_send_then_refusal(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope, outcomes=["committed"])
+
+        class LostResponse(RuntimeError):
+            pass
+
+        class Refused(RuntimeError):
+            pass
+
+        calls = 0
+
+        def write(batch, **kwargs):
+            nonlocal calls
+            calls += 1
+            sink.pre_submit = False
+            on_submit = kwargs.get("on_commit_submit")
+            if on_submit is not None:
+                on_submit()
+            if calls == 1:
+                sink.definitive_refusal = False
+                raise LostResponse("commit response lost")
+            sink.definitive_refusal = True
+            raise Refused("retry refused")
+
+        sink.write = write
+        sink.is_retryable = lambda exc: isinstance(exc, (LostResponse, Refused))
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        kafka = MagicMock()
+        with patch("millpond.main.time"), patch("millpond.main.server"), patch("millpond.main.metrics"):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                pa.table({"a": [1]}),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10)],
+            )
+        assert calls == 2
+        assert len(sink.reconcile_calls) == 1
+        assert ctrl.checkpoint("events", 0).committed_offset == 11
+        assert ledger.pending_flushes(scope) == []
+        committed = kafka.commit.call_args.kwargs["offsets"]
+        assert [(tp.topic, tp.partition, tp.offset) for tp in committed] == [("events", 0, 11)]
+        ctrl.close()
+
+    @pytest.mark.parametrize("budget", ["permanent", "final", "deadline"])
+    def test_definitive_refusal_opens_replacement_only_when_retry_runs(self, tmp_path, budget):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope)
+
+        class Refused(RuntimeError):
+            pass
+
+        calls = 0
+
+        def write(batch, **kwargs):
+            nonlocal calls
+            calls += 1
+            sink.pre_submit = False
+            on_submit = kwargs.get("on_commit_submit")
+            if on_submit is not None:
+                on_submit()
+            sink.definitive_refusal = True
+            raise Refused("server refused")
+
+        sink.write = write
+        if budget == "permanent":
+            sink.is_retryable = lambda exc: False
+        elif budget == "final":
+            sink.write_retry_budget = lambda: (1, 0.0)
+        else:
+            sink.write_retry_budget = lambda: (2, 0.0)
+            sink.write_flush_deadline = lambda: (0.0, 1.0)
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        begin_calls = []
+        original_begin = ctrl.begin_flush
+
+        def counting_begin(*args, **kwargs):
+            begin_calls.append(1)
+            return original_begin(*args, **kwargs)
+
+        ctrl.begin_flush = counting_begin
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+            pytest.raises(Refused),
+        ):
+            _flush(
+                sink,
+                self._cfg(),
+                MagicMock(),
+                pa.table({"a": [1]}),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10)],
+            )
+        assert calls == 1
+        assert len(begin_calls) == 1
+        assert ledger.pending_flushes(scope) == []
         ctrl.close()
 
     def test_flush_does_not_abort_after_commit_was_submitted(self, tmp_path):
