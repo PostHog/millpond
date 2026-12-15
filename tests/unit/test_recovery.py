@@ -565,6 +565,71 @@ class TestCheckpointRecovery:
             ledger.record_sparse_range(token, "events", 0, first_offset=31, last_offset=32, source_confirmed=True)
         ledger.close()
 
+    def test_active_sparse_merge_reads_bounded_neighbors_at_tip(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        count = 500
+        for i in range(count):
+            offset = i * 2
+            ledger.record_sparse_range(
+                token, "events", 0, first_offset=offset, last_offset=offset, source_confirmed=True
+            )
+        counting = _CountingConnection(ledger._conn)
+        ledger._conn = counting
+        tip = (count - 1) * 2 + 1
+        ledger.record_sparse_range(token, "events", 0, first_offset=tip, last_offset=tip, source_confirmed=True)
+        assert counting.rows_read <= 2
+        ledger._conn = counting._conn
+        assert ledger._conn.execute(
+            "SELECT first_offset, last_offset FROM sparse_ranges ORDER BY first_offset DESC LIMIT 1"
+        ).fetchone() == (tip - 1, tip)
+        ledger.close()
+
+    def test_delivery_sparse_conflict_lookup_is_bounded_at_tip(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        count = 500
+        for i in range(count):
+            offset = i * 2
+            ledger.record_sparse_range(
+                token, "events", 0, first_offset=offset, last_offset=offset, source_confirmed=True
+            )
+        counting = _CountingConnection(ledger._conn)
+        ledger._conn = counting
+        tip = (count - 1) * 2 + 1
+        ledger.record_delivery(token, "events", 0, tip, ["copy-tip"])
+        assert counting.rows_read <= 2
+        ledger._conn = counting._conn
+        with pytest.raises(OutcomeConflictError, match="already recorded as sparse"):
+            ledger.record_delivery(token, "events", 0, 0, ["copy-zero"])
+        ledger.close()
+
+    def test_deterministic_proof_merge_reads_bounded_neighbors_at_tip(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        scope = _scope()
+        ledger.acquire(scope, "w1")
+        count = 500
+        with ledger._tx() as conn:
+            for i in range(count):
+                offset = i * 2
+                ledger._merge_deterministic_range(conn, scope.key, "events", 0, offset, offset)
+        counting = _CountingConnection(ledger._conn)
+        ledger._conn = counting
+        tip = (count - 1) * 2 + 1
+        with ledger._tx() as conn:
+            ledger._merge_deterministic_range(conn, scope.key, "events", 0, tip, tip)
+        assert counting.rows_read <= 2
+        ledger._conn = counting._conn
+        assert ledger._committed_copy_exists(
+            ledger._conn,
+            scope.key,
+            "events",
+            0,
+            f"committed-copy:events:0:{tip}:{deterministic_copy_id('events', 0, tip)}",
+            deterministic_copy_id("events", 0, tip),
+        )
+        ledger.close()
+
     def test_committed_intervals_cover_only_proven_offsets(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
         scope = _scope()
@@ -648,6 +713,37 @@ class TestCheckpointRecovery:
         assert ledger.is_committed(scope, "events", 0, 0)
         assert not ledger.is_committed(scope, "events", 0, 2 * (count - 1) + 1)
         assert ledger.is_committed(scope, "events", 1, 10)
+        ledger.close()
+
+    def test_unproven_attempt_blocks_checkpoint_after_verified_exclusion(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        scope = _scope()
+        token = ledger.acquire(scope, "w1")
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        ledger.initialize_checkpoint(token, "events", 0, start_offset=10)
+        attempt = ledger.begin_flush(
+            token,
+            [("events", 0, 10, 10)],
+            planned_copies=[_copy("events", 0, 10, "c1")],
+            exact=True,
+        )
+        ledger.mark_unproven(token, attempt)
+        selection = SealedSelection("purge-1", team_id=7, permanent=True)
+        ledger.record_verified_exclusion(
+            token,
+            "events",
+            0,
+            10,
+            "c1",
+            selection,
+            team_id=7,
+            source_clock_us=None,
+            source_clock_present=False,
+        )
+        assert ledger.advance_checkpoint(token, "events", 0) == 10
+        assert ledger._conn.execute("SELECT state FROM flushes WHERE flush_id = ?", (attempt.flush_id,)).fetchone() == (
+            "unproven",
+        )
         ledger.close()
 
     def test_generic_outcome_requires_plan_and_interval_evidence(self, tmp_path):
