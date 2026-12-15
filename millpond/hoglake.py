@@ -107,6 +107,7 @@ from pyhoglake import (
     ObjectPrefixViolationError,
     ReadSnapshotExpiredError,
     S3Config,
+    TableInfo,
     UnsupportedTypeError,
     ValidationError,
     VariantEncodingError,
@@ -589,30 +590,6 @@ def derive_staged_commit_key(
     _update_json_string(hasher, STAGED_COMMIT_KEY_VERSION)
     hasher.update(b"}")
     return str(uuid.UUID(bytes=hasher.digest()[:16], version=5))
-
-
-def staged_commit_key_matches(
-    commit_key: str | None,
-    *,
-    catalog: str,
-    namespace: str,
-    table: str,
-    table_uuid: str | None,
-    kafka_offsets: Iterable[Iterable[object]] | None,
-    identities: Iterable[Iterable[object]] | None = None,
-    stream_identity: str | None = None,
-) -> bool:
-    """Whether ``commit_key`` names this exact staged publication plan."""
-    expected = derive_staged_commit_key(
-        catalog=catalog,
-        namespace=namespace,
-        table=table,
-        table_uuid=table_uuid,
-        kafka_offsets=kafka_offsets,
-        identities=identities,
-        stream_identity=stream_identity,
-    )
-    return commit_key is not None and expected is not None and commit_key == expected
 
 
 # The server's 422 when a key is replayed with a payload that is not the
@@ -2380,29 +2357,6 @@ class HoglakeSink:
             stream_identity=stream_identity,
         )
 
-    def staged_commit_key_matches(
-        self,
-        table_uuid: str | None,
-        kafka_offsets: tuple[tuple[str, int, int, int], ...] | None,
-        identities: Sequence[Sequence[object]] | None,
-        commit_key: str | None,
-        *,
-        stream_identity: str | None = None,
-    ) -> bool:
-        """Whether a key names this exact staged publication plan."""
-        if stream_identity is None:
-            stream_identity = self._stream_identity
-        return staged_commit_key_matches(
-            commit_key,
-            catalog=self._cfg.hoglake_catalog,
-            namespace=self._cfg.hoglake_namespace,
-            table=self._cfg.hoglake_table,
-            table_uuid=table_uuid,
-            kafka_offsets=kafka_offsets,
-            identities=identities,
-            stream_identity=stream_identity,
-        )
-
     def reconcile_staged_receipt(self, commit_key: str, *, expected_table_uuid: str | None = None) -> bool:
         """Read-only check of a durable staged publication receipt against the live table."""
         if not isinstance(commit_key, str) or not commit_key:
@@ -2424,6 +2378,21 @@ class HoglakeSink:
             return False
         status = self._prepared_receipt_status(commit_key)
         if status == "confirmed":
+            confirmed_uuid = self._live_destination_table_uuid()
+            if confirmed_uuid is None:
+                raise HoglakeSinkError(
+                    "live destination table is missing; refusing to confirm staged commit receipt",
+                    retryable=True,
+                )
+            if confirmed_uuid != live_uuid:
+                log.warning(
+                    "Live destination table changed from %s to %s while checking staged commit receipt; "
+                    "refusing to confirm it",
+                    live_uuid,
+                    confirmed_uuid,
+                )
+                self.reset_caches()
+                return False
             return True
         if status == "absent":
             return False
@@ -2532,6 +2501,22 @@ class HoglakeSink:
                 "refusing to clear prepared state or advance offsets",
                 retryable=True,
             )
+        confirmed_uuid = self._live_destination_table_uuid()
+        if confirmed_uuid is None:
+            raise HoglakeSinkError(
+                f"live destination table is missing; refusing to confirm prepared receipt for idempotency key {key}",
+                retryable=True,
+            )
+        if confirmed_uuid != live_uuid:
+            log.warning(
+                "Live destination table changed from %s to %s while checking prepared receipt for idempotency key %s; "
+                "refusing to confirm it",
+                live_uuid,
+                confirmed_uuid,
+                key,
+            )
+            self.reset_caches()
+            return None
         rows = self._prepared_rows
         self._observe_variant_rows()
         self._book_skipped()
@@ -2639,7 +2624,10 @@ class HoglakeSink:
                         f"generation {expected_table_uuid}; refusing to replay it"
                     )
             if commit_key is None or self._prepared.get("idempotency_key") == commit_key:
-                return self._commit_prepared(on_commit_submit=on_commit_submit)
+                return self._commit_prepared(
+                    on_commit_submit=on_commit_submit,
+                    expected_table_uuid=expected_table_uuid,
+                )
         # Anything still held at this point belongs to a flush that never
         # resolved and never will — a different offset range, or an
         # anonymous batch, which has no identity to replay under. Its
@@ -2657,7 +2645,7 @@ class HoglakeSink:
                 f"{expected_table_uuid}; refusing to prepare or commit"
             )
         key = commit_key or self._flush_key(self._table_uuid, kafka_offsets)
-        batch = self._evolve_and_align(table, batch)
+        batch = self._evolve_and_align(table, batch, expected_table_uuid=expected_table_uuid)
         # `_evolve_and_align` holds the flush while any change it was held
         # for is not live; past it, every one is in the table.
         self._held_schema.clear()
@@ -2696,7 +2684,10 @@ class HoglakeSink:
         # payload and must not be in `records_written_total`.
         self._prepared_offsets = identity
         self._prepared_sends = 0
-        return self._commit_prepared(on_commit_submit=on_commit_submit)
+        return self._commit_prepared(
+            on_commit_submit=on_commit_submit,
+            expected_table_uuid=expected_table_uuid,
+        )
 
     def _prepare_with_self_heal(
         self,
@@ -2861,25 +2852,6 @@ class HoglakeSink:
         self._table = table
         self._table_uuid = table.table_uuid
         return table
-
-    def _ensure_pinned_table(self, expected_table_uuid: str):
-        """Resolve and verify a pinned existing table without creating or altering a replacement."""
-        if self._table is not None and self._handle_needs_refresh:
-            self._refresh_handle()
-        if self._table is not None:
-            if self._table_uuid != expected_table_uuid:
-                raise _GenerationChangedError(
-                    f"destination table generation changed to {self._table_uuid}, but the recovery ledger "
-                    f"pins {expected_table_uuid}; refusing to prepare or commit under the predecessor's key"
-                )
-            return self._table
-        try:
-            return self._resolve_existing_table(expected_table_uuid=expected_table_uuid)
-        except NotFoundError as e:
-            raise _GenerationChangedError(
-                f"destination table {self._cfg.hoglake_namespace}.{self._cfg.hoglake_table} is missing, "
-                f"but the recovery ledger pins generation {expected_table_uuid}; refusing to recreate it"
-            ) from e
 
     def destination_scope(self) -> DestinationScope | None:
         """Resolve the live table's destination scope without creating or altering anything."""
@@ -3764,6 +3736,12 @@ class HoglakeSink:
                     f"{self._cfg.hoglake_namespace}.{self._cfg.hoglake_table}; install pyhoglake-variant-codec "
                     f"(the `variant-codec` extra) or set PYHOGLAKE_VARIANT_CODEC=auto. Not retried."
                 ) from e
+            if expected_table_uuid is not None and isinstance(e, IncarnationChangedError):
+                raise _GenerationChangedError(
+                    f"destination table {self._cfg.hoglake_namespace}.{self._cfg.hoglake_table} was recreated "
+                    f"while preparing a generation-pinned flush for table_uuid {expected_table_uuid} ({e}). "
+                    "The uploaded files are abandoned; refusing to publish against a recreated destination."
+                ) from e
             raise
         prepare_seconds = self._monotonic() - prepare_started
         # `read_snapshot` STAYS ON THE PAYLOAD, and it is the conflict
@@ -4006,7 +3984,12 @@ class HoglakeSink:
         except Exception as e:  # noqa: BLE001 - a log line, never a failure
             return f"row {row} of its partition group (uuid not located: {e})"
 
-    def _commit_prepared(self, *, on_commit_submit: Callable[[], None] | None = None) -> int:
+    def _commit_prepared(
+        self,
+        *,
+        on_commit_submit: Callable[[], None] | None = None,
+        expected_table_uuid: str | None = None,
+    ) -> int:
         """Publish the prepared request, or recognize that it is already
         published.
 
@@ -4096,7 +4079,7 @@ class HoglakeSink:
                 return self._accept_already_published(payload, files)
             if isinstance(e, _DESTINATION_MOVED):
                 self._last_write_definitively_refused = True
-                raise self._destination_moved(e) from e
+                raise self._destination_moved(e, pinned=expected_table_uuid is not None) from e
             if isinstance(e, ObjectPrefixViolationError):
                 # Before the generic 422 arm: a `ValidationError` by
                 # class, but the server's `retry: re-prepare` on it is
@@ -4143,7 +4126,7 @@ class HoglakeSink:
         self._clear_prepared()
         return rows
 
-    def _destination_moved(self, refused: HoglakeError) -> HoglakeSinkError:
+    def _destination_moved(self, refused: HoglakeError, *, pinned: bool = False) -> HoglakeSinkError:
         """Turn one of the server's typed re-prepare refusals into this
         sink's own retryable stop, having abandoned the payload it refused.
 
@@ -4225,12 +4208,20 @@ class HoglakeSink:
         if isinstance(refused, IncarnationChangedError):
             reason = "table_recreated"
             why = "the destination table was recreated before the commit"
-            message = (
-                f"table {table_name} was recreated while this flush was in flight: prepared "
-                f"against table_uuid {prepared_for}, which the name no longer resolves to "
-                f"({refused}). The prepared upload is abandoned; the flush rebuilds against the "
-                f"live incarnation."
-            )
+            if pinned:
+                message = (
+                    f"table {table_name} was recreated while this generation-pinned flush was in flight: "
+                    f"prepared against table_uuid {prepared_for}, which the name no longer resolves to "
+                    f"({refused}). The prepared upload is abandoned; refusing to publish against a recreated "
+                    "destination."
+                )
+            else:
+                message = (
+                    f"table {table_name} was recreated while this flush was in flight: prepared "
+                    f"against table_uuid {prepared_for}, which the name no longer resolves to "
+                    f"({refused}). The prepared upload is abandoned; the flush rebuilds against the "
+                    f"live incarnation."
+                )
         elif isinstance(refused, ReadSnapshotExpiredError):
             reason = "read_snapshot_expired"
             why = "the prepared commit's read_snapshot fell below the catalog's expiry floor"
@@ -4270,7 +4261,8 @@ class HoglakeSink:
             self.reset_caches()
         else:
             self._drop_cached_shape()
-        return HoglakeSinkError(message, retryable=True)
+        generation_changed = pinned and isinstance(refused, IncarnationChangedError)
+        return HoglakeSinkError(message, retryable=not generation_changed, generation_changed=generation_changed)
 
     def _object_prefix_refused(self, refused: ObjectPrefixViolationError) -> HoglakeSinkError:
         """Turn the server's 422 `object_prefix_violation` on a prepared
@@ -4615,6 +4607,43 @@ class HoglakeSink:
             self._cfg.hoglake_s3_region or "unset",
         )
 
+    def _ensure_pinned_table(self, expected_table_uuid: str):
+        """Resolve an existing table pinned to one generation, never creating it."""
+        if self._table is not None and self._handle_needs_refresh:
+            self._refresh_handle(expected_table_uuid=expected_table_uuid)
+        if self._table is not None:
+            if self._table_uuid != expected_table_uuid:
+                raise _GenerationChangedError(
+                    f"destination table generation changed to {self._table_uuid}, but this flush pins "
+                    f"{expected_table_uuid}; refusing to prepare or commit"
+                )
+            return self._table
+        cfg = self._cfg
+        try:
+            table = _namespace_handle(self._catalog, cfg.hoglake_namespace).table(cfg.hoglake_table)
+        except NotFoundError as e:
+            raise _GenerationChangedError(
+                f"destination table {cfg.hoglake_namespace}.{cfg.hoglake_table} is missing, "
+                f"but this flush pins generation {expected_table_uuid}; refusing to recreate it"
+            ) from e
+        if table.table_uuid != expected_table_uuid:
+            raise _GenerationChangedError(
+                f"destination table generation changed to {table.table_uuid}, but this flush pins "
+                f"{expected_table_uuid}; refusing to prepare or commit"
+            )
+        log.info("Hoglake table %s.%s already exists", cfg.hoglake_namespace, cfg.hoglake_table)
+        info = table.info(totals=False)
+        if info.table_uuid != expected_table_uuid:
+            raise _GenerationChangedError(
+                f"destination table generation changed to {info.table_uuid}, but this flush pins "
+                f"{expected_table_uuid}; refusing to prepare or commit"
+            )
+        self._adopt_info(info)
+        self._reconcile_specs(table, info, expected_table_uuid=expected_table_uuid)
+        self._table = table
+        self._table_uuid = table.table_uuid
+        return table
+
     def _ensure_table(self, batch_schema: pa.Schema):
         """Resolve (or create) namespace -> table, tolerating concurrent
         creation by other pods at every level, and reconcile the live
@@ -4675,7 +4704,7 @@ class HoglakeSink:
         self._table_uuid = table.table_uuid
         return table
 
-    def _refresh_handle(self, *, reconcile: bool = True) -> None:
+    def _refresh_handle(self, *, reconcile: bool = True, expected_table_uuid: str | None = None) -> None:
         """Re-read the KEPT handle for a held retry: one `info(totals=False)`
         (no totals scan), adopted and reconciled against config exactly
         as the resolve's own read is. The read is by NAME and pyhoglake
@@ -4702,7 +4731,7 @@ class HoglakeSink:
             return
         self._adopt_info(info)
         if reconcile:
-            self._reconcile_specs(table, info)
+            self._reconcile_specs(table, info, expected_table_uuid=expected_table_uuid)
         self._handle_needs_refresh = False
 
     def _ensure_namespace(self, catalog):
@@ -4770,7 +4799,15 @@ class HoglakeSink:
         self._declare_specs(table, why=f"first flush of {cfg.topic}")
         return table
 
-    def _declare_specs(self, table, *, why: str, partition: bool = True, sort: bool = True) -> None:
+    def _declare_specs(
+        self,
+        table,
+        *,
+        why: str,
+        partition: bool = True,
+        sort: bool = True,
+        expected_table_uuid: str | None = None,
+    ) -> None:
         """Declare the configured partition spec + sort order in ONE
         alter, then VERIFY the result.
 
@@ -4816,7 +4853,13 @@ class HoglakeSink:
             *(setting for _, setting in halves),
         )
         try:
-            info = table.alter(spec_ops, author=self._author, message=message)
+            info = self._alter_table(
+                table,
+                spec_ops,
+                author=self._author,
+                message=message,
+                expected_table_uuid=expected_table_uuid,
+            )
             log.info("Declared hoglake table specs: %s", ", ".join(op.op for op in spec_ops))
         except CommitConflictError as e:
             # Concurrent DDL (another pod racing the same specs). The
@@ -4841,7 +4884,7 @@ class HoglakeSink:
         self._adopt_info(info)
         self._verify_specs(info)
 
-    def _reconcile_specs(self, table, info=None) -> None:
+    def _reconcile_specs(self, table, info=None, *, expected_table_uuid: str | None = None) -> None:
         """Compare the live partition spec / sort order of an EXISTING
         table against config.
 
@@ -4907,7 +4950,11 @@ class HoglakeSink:
                 self._cfg.hoglake_namespace,
                 self._cfg.hoglake_table,
             )
-            self._declare_specs(table, why=f"recovery for {self._cfg.topic} (table exists without its partition spec)")
+            self._declare_specs(
+                table,
+                why=f"recovery for {self._cfg.topic} (table exists without its partition spec)",
+                expected_table_uuid=expected_table_uuid,
+            )
         elif want_sort and not live_sort:
             log.warning(
                 "Hoglake table %s.%s exists with no sort order but MILLPOND_SORT_BY is set; declaring it now",
@@ -4920,6 +4967,7 @@ class HoglakeSink:
                 table,
                 why=f"recovery for {self._cfg.topic} (table exists without its sort order)",
                 partition=False,
+                expected_table_uuid=expected_table_uuid,
             )
         # The verdict, recorded against the shape it was reached ON —
         # `self._live_info` rather than `info`, because a declaration
@@ -4928,6 +4976,49 @@ class HoglakeSink:
         # decide whether an adopted shape still has a verdict; see the
         # "a fresh shape is not a reconciled shape" note there.
         self._reconciled_specs = _spec_identity(self._live_info or info)
+
+    def _alter_table(
+        self,
+        table,
+        alter_ops: list[AlterOp],
+        *,
+        author: str | None,
+        message: str | None,
+        expected_table_uuid: str | None = None,
+    ):
+        """Apply one DDL commit, optionally guarded by the expected incarnation.
+
+        Pyhoglake's ``Table.alter`` does not expose the server's
+        ``expected_table_uuid`` query parameter. Pinned writes need it so a
+        replacement created between resolution and DDL is refused under the
+        catalog lock instead of being altered by table name.
+        """
+        if expected_table_uuid is None:
+            return table.alter(alter_ops, author=author, message=message)
+        payload: dict[str, object] = {"ops": [op.to_wire() for op in alter_ops]}
+        if author is not None:
+            payload["author"] = author
+        if message is not None:
+            payload["message"] = message
+        try:
+            body = table._namespace._catalog._client._request(
+                "POST",
+                table._path("/alter"),
+                json=payload,
+                params={"expected_table_uuid": expected_table_uuid},
+                conflict=CommitConflictError,
+            )
+        except IncarnationChangedError as e:
+            raise _GenerationChangedError(
+                f"destination table {self._cfg.hoglake_namespace}.{self._cfg.hoglake_table} was recreated "
+                f"before a generation-pinned schema change for table_uuid {expected_table_uuid} ({e}). "
+                "Refusing to alter a replacement table."
+            ) from e
+        info = TableInfo.from_wire(body)
+        table._adopt(info)
+        if info.snapshot_id is not None:
+            table._ddl_snapshot_id = info.snapshot_id
+        return info
 
     def _verify_specs(self, info) -> None:
         """Post-condition on the declaration: the live layout IS what
@@ -5414,7 +5505,7 @@ class HoglakeSink:
                 # whenever the layout is not the one a verdict was
                 # reached on — which is once per actual spec change, not
                 # once per flush.
-                self._reconcile_specs(table, self._live_info)
+                self._reconcile_specs(table, self._live_info, expected_table_uuid=expected_table_uuid)
             return self._live_info
         info = table.info(totals=False)
         if expected_table_uuid is not None and (
@@ -5429,12 +5520,12 @@ class HoglakeSink:
         # and AFTER the adopt, because the comparison resolves config
         # column names through `self._live_columns`.
         if reconcile:
-            self._reconcile_specs(table, info)
+            self._reconcile_specs(table, info, expected_table_uuid=expected_table_uuid)
         # `_reconcile_specs` may declare a missing spec, which re-adopts
         # a post-alter info; return the field rather than the local.
         return self._live_info
 
-    def _evolve_and_align(self, table, batch: pa.Table) -> pa.Table:
+    def _evolve_and_align(self, table, batch: pa.Table, *, expected_table_uuid: str | None = None) -> pa.Table:
         """Reconcile the batch schema with the live table schema.
 
         Mirrors SchemaManager.evolve: one alter per column, per-column
@@ -5461,7 +5552,11 @@ class HoglakeSink:
           fails some other way on the retry cannot degrade them either.
         """
         failed: list[str] = list(
-            self._add_columns(table, [f for f in batch.schema if f.name not in self._live_columns])
+            self._add_columns(
+                table,
+                [f for f in batch.schema if f.name not in self._live_columns],
+                expected_table_uuid=expected_table_uuid,
+            )
         )
         rewrites: list[tuple[str, str, str]] = []
         stringify: list[str] = []
@@ -5506,7 +5601,13 @@ class HoglakeSink:
             if live.type != want:
                 promoted = _PROMOTIONS.get((live.type, want))
                 if promoted is not None:
-                    self._promote_column(table, field.name, live.type, promoted)
+                    self._promote_column(
+                        table,
+                        field.name,
+                        live.type,
+                        promoted,
+                        expected_table_uuid=expected_table_uuid,
+                    )
                 elif (live.type, want) in _UUID_REWRITES:
                     rewrites.append((field.name, live.type, want))
                 # Else: leave the column; append()'s cast to the live type
@@ -5777,7 +5878,7 @@ class HoglakeSink:
                 )
         return batch
 
-    def _add_columns(self, table, fields: list[pa.Field]) -> list[str]:
+    def _add_columns(self, table, fields: list[pa.Field], *, expected_table_uuid: str | None = None) -> list[str]:
         """ADD every new column in ONE alter; return the names that are
         still not live afterwards (the caller drops those from the batch).
 
@@ -5824,12 +5925,14 @@ class HoglakeSink:
         if len(add_ops) > 1:
             try:
                 self._adopt_info(
-                    table.alter(
+                    self._alter_table(
+                        table,
                         add_ops,
                         author=self._author,
                         message=self._ddl_message(
                             f"schema evolution from {self._cfg.topic}", "add columns " + ", ".join(added)
                         ),
+                        expected_table_uuid=expected_table_uuid,
                     )
                 )
                 metrics.schema_columns_added_total.inc(len(add_ops))
@@ -5852,11 +5955,11 @@ class HoglakeSink:
                     raise
                 log.info("Batched add of %d column(s) failed (%s); retrying per column", len(add_ops), e)
         for field in addable:
-            if not self._add_column(table, field):
+            if not self._add_column(table, field, expected_table_uuid=expected_table_uuid):
                 failed.append(field.name)
         return failed
 
-    def _add_column(self, table, field: pa.Field) -> bool:
+    def _add_column(self, table, field: pa.Field, *, expected_table_uuid: str | None = None) -> bool:
         """ADD a new column; True when the column is live afterwards."""
         try:
             type_name, _ = arrow_type_to_coltype(field.type)
@@ -5867,12 +5970,14 @@ class HoglakeSink:
         log.info("Schema evolution: adding hoglake column %s (%s)", field.name, type_name)
         try:
             self._adopt_info(
-                table.alter(
+                self._alter_table(
+                    table,
                     [ops.add_column(field.name, field.type)],
                     author=self._author,
                     message=self._ddl_message(
                         f"schema evolution from {self._cfg.topic}", f"add column {field.name} ({type_name})"
                     ),
+                    expected_table_uuid=expected_table_uuid,
                 )
             )
             metrics.schema_columns_added_total.inc()
@@ -5981,20 +6086,30 @@ class HoglakeSink:
             "the flush is refused rather than published without the column"
         )
 
-    def _promote_column(self, table, name: str, from_type: str, to_type: str) -> None:
+    def _promote_column(
+        self,
+        table,
+        name: str,
+        from_type: str,
+        to_type: str,
+        *,
+        expected_table_uuid: str | None = None,
+    ) -> None:
         """Widen a live column (int->long / float->double); failures are
         non-fatal — the column stays at its live type and the append-side
         cast decides per value."""
         log.info("Schema evolution: promoting hoglake column %s from %s to %s", name, from_type, to_type)
         try:
             self._adopt_info(
-                table.alter(
+                self._alter_table(
+                    table,
                     [ops.promote_column(name, to_type)],
                     author=self._author,
                     message=self._ddl_message(
                         f"schema evolution from {self._cfg.topic}",
                         f"promote column {name} from {from_type} to {to_type}",
                     ),
+                    expected_table_uuid=expected_table_uuid,
                 )
             )
             metrics.schema_columns_widened_total.inc()

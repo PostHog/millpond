@@ -3303,6 +3303,139 @@ class TestIdempotentPublication:
         mock_metrics.hoglake_commit_replays_total.labels.assert_not_called()
 
 
+class TestPinnedPublicationHolds:
+    """A generation-pinned flush guards DDL and holds across a replacement."""
+
+    OFFSETS = (("events", 0, 0, 0),)
+
+    def test_pinned_schema_addition_passes_generation_guard(self, monkeypatch):
+        s, client, catalog, ns, table = _sink()
+        batch = _batch().append_column("plan", pa.array(["pro"]))
+        seen = []
+
+        def alter(table_arg, ops_arg, *, author, message, expected_table_uuid=None):
+            seen.append((table_arg, ops_arg, expected_table_uuid))
+            raise hoglake.HoglakeSinkError("stop after alter")
+
+        monkeypatch.setattr(s, "_alter_table", alter)
+        with pytest.raises(hoglake.HoglakeSinkError, match="stop after alter"):
+            s.write(batch, expected_table_uuid=TABLE_UUID, kafka_offsets=self.OFFSETS)
+
+        assert len(seen) == 1
+        assert seen[0][2] == TABLE_UUID
+        assert [op.op for op in seen[0][1]] == ["add_column"]
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+    def test_pinned_schema_promotion_passes_generation_guard(self, monkeypatch):
+        columns = [
+            _col("uuid", "string", 1, 1),
+            _col("event", "string", 2, 2),
+            _col("team_id", "int", 3, 3),
+            _col("properties", "string", 4, 4),
+            _col("_inserted_at", "timestamptz", 5, 5),
+        ]
+        s, client, catalog, ns, table = _sink(columns=columns)
+        batch = pa.table(
+            {
+                "uuid": ["a"],
+                "event": ["e"],
+                "team_id": pa.array([1], type=pa.int64()),
+                "properties": ["{}"],
+            }
+        )
+        seen = []
+
+        def alter(table_arg, ops_arg, *, author, message, expected_table_uuid=None):
+            seen.append((table_arg, ops_arg, expected_table_uuid))
+            raise hoglake.HoglakeSinkError("stop after alter")
+
+        monkeypatch.setattr(s, "_alter_table", alter)
+        with pytest.raises(hoglake.HoglakeSinkError, match="stop after alter"):
+            s.write(batch, expected_table_uuid=TABLE_UUID, kafka_offsets=self.OFFSETS)
+
+        assert len(seen) == 1
+        assert seen[0][2] == TABLE_UUID
+        assert [op.op for op in seen[0][1]] == ["promote_column"]
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+    def test_pinned_layout_recovery_passes_generation_guard(self, monkeypatch):
+        cfg = _cfg(hoglake_partition_by=(("team_id", "identity", None),))
+        s, client, catalog, ns, table = _sink(cfg)
+        seen = []
+
+        def alter(table_arg, ops_arg, *, author, message, expected_table_uuid=None):
+            seen.append((table_arg, ops_arg, expected_table_uuid))
+            raise hoglake.HoglakeSinkError("stop after alter")
+
+        monkeypatch.setattr(s, "_alter_table", alter)
+        with pytest.raises(hoglake.HoglakeSinkError, match="stop after alter"):
+            s.write(_batch(), expected_table_uuid=TABLE_UUID, kafka_offsets=self.OFFSETS)
+
+        assert len(seen) == 1
+        assert seen[0][2] == TABLE_UUID
+        assert [op.op for op in seen[0][1]] == ["set_partition_spec"]
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+    def test_guarded_alter_sends_expected_uuid_and_holds_recreation(self):
+        s, client, catalog, ns, table = _sink()
+        table._namespace._catalog._client = client
+        table._path.return_value = "/alter"
+        client._request.side_effect = IncarnationChangedError("table_recreated", status_code=409)
+
+        with pytest.raises(hoglake.HoglakeSinkError, match="recreated") as held:
+            s._alter_table(
+                table,
+                [hoglake.ops.add_column("plan", pa.string())],
+                author="a",
+                message="m",
+                expected_table_uuid=TABLE_UUID,
+            )
+
+        assert held.value.generation_changed is True
+        args, kwargs = client._request.call_args
+        assert args[:2] == ("POST", "/alter")
+        assert kwargs["params"] == {"expected_table_uuid": TABLE_UUID}
+        assert kwargs["json"]["ops"][0]["op"] == "add_column"
+
+    @patch("millpond.hoglake.metrics")
+    def test_pinned_prepare_recreation_holds_after_counting_orphans(self, mock_metrics):
+        s, client, catalog, ns, table = _sink()
+        uris = (f"{_URI_BASE}/aaaa-0.parquet", f"{_URI_BASE}/bbbb-1.parquet")
+        table.prepare_append_tables.side_effect = _stamped(
+            IncarnationChangedError("table_recreated", status_code=409), 2, uris
+        )
+
+        with pytest.raises(hoglake.HoglakeSinkError, match="recreated") as held:
+            s.write(_batch(), expected_table_uuid=TABLE_UUID, kafka_offsets=self.OFFSETS)
+
+        assert held.value.generation_changed is True
+        assert held.value.retryable is False
+        assert hoglake.is_retryable(held.value) is False
+        assert _orphans(mock_metrics) == [("prepare_failed", 2)]
+        catalog.commit_prepared.assert_not_called()
+        assert s._prepared is None
+
+    @patch("millpond.hoglake.metrics")
+    def test_pinned_commit_recreation_holds_after_counting_orphans(self, mock_metrics):
+        s, client, catalog, ns, table = _sink()
+        catalog.commit_prepared.side_effect = IncarnationChangedError(
+            "table_recreated", status_code=409, table="analytics.events"
+        )
+
+        with pytest.raises(hoglake.HoglakeSinkError, match="recreated") as held:
+            s.write(_batch(), expected_table_uuid=TABLE_UUID, kafka_offsets=self.OFFSETS)
+
+        assert held.value.generation_changed is True
+        assert held.value.retryable is False
+        assert hoglake.is_retryable(held.value) is False
+        assert _orphans(mock_metrics) == [("table_recreated", 1)]
+        assert s._prepared is None
+        assert s._table is None
+
+
 class TestRefusedCommitsDropThePayload:
     """A refusal the server ANSWERED is one transaction that wrote
     nothing, and it means the same thing to every identical resend.
@@ -3708,7 +3841,7 @@ class TestTheCachedShapeHasATtl:
         """
         cfg = _cfg(hoglake_partition_by=(("team_id", "identity", None),))
         s, catalog, table, clock = self._clocked(cfg, partition_spec=_spec(("team_id", "identity")))
-        monkeypatch.setattr(hoglake.HoglakeSink, "_reconcile_specs", lambda self, table, info=None: None)
+        monkeypatch.setattr(hoglake.HoglakeSink, "_reconcile_specs", lambda self, table, info=None, **kwargs: None)
         s.write(pa.table({"uuid": ["a"], "team_id": [1]}), kafka_offsets=self.OFFSETS)
         assert [values for values, _ in _groups()] == [("1",)], "flush 1 should use identity values"
 
@@ -7995,8 +8128,8 @@ class TestRequiredColumns:
         )
         original_align = s._evolve_and_align
 
-        def align_then_expire(table_arg, batch_arg):
-            aligned = original_align(table_arg, batch_arg)
+        def align_then_expire(table_arg, batch_arg, **kwargs):
+            aligned = original_align(table_arg, batch_arg, **kwargs)
             s._live_info_read_at = -1e9
             return aligned
 
@@ -8191,6 +8324,54 @@ class TestStagedPreparedReconciliation:
         assert table.prepare_append_tables.call_count == 1
         assert len(lookup_calls) == 1
 
+    @patch("millpond.main.time")
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
+    def test_prepared_recreation_during_receipt_lookup_holds_without_commit(self, mock_metrics, mock_server, mock_time):
+        from millpond import main
+
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("response lost")]
+        conversion = self._conversion()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)],
+        )
+        offsets = (("events_json", 0, 0, 0),)
+
+        with pytest.raises(httpx.ReadTimeout):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        key = inner._prepared["idempotency_key"]
+        replacement = "0e0b6c8e-0000-0000-0000-000000000099"
+
+        def receipt_request(method, path, **kwargs):
+            if path.endswith("/" + key):
+                table.table_uuid = replacement
+                _set_info(table, _FakeInfo(columns=tuple(self._columns()), table_uuid=replacement))
+                return {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+            raise AssertionError((method, path))
+
+        client._request.side_effect = receipt_request
+        kafka = MagicMock()
+
+        with pytest.raises(staged.StagingGenerationHeld):
+            main._flush(
+                sink,
+                _cfg(),
+                kafka,
+                conversion.table,
+                100,
+                1,
+                {("events_json", 0): (0, 0)},
+                1.0,
+            )
+
+        kafka.commit.assert_not_called()
+        assert inner._prepared is not None
+        assert catalog.commit_prepared.call_count == 1
+        assert table.prepare_append_tables.call_count == 1
+
     def test_reconcile_prepared_missing_destination_does_not_create_table(self):
         inner, client, catalog, ns, table = _sink(columns=self._columns())
         catalog.commit_prepared.side_effect = [httpx.ReadTimeout("response lost")]
@@ -8213,6 +8394,73 @@ class TestStagedPreparedReconciliation:
 
         ns.create_table.assert_not_called()
         assert inner._prepared is not None
+
+    def test_reconcile_prepared_recreation_during_receipt_lookup_keeps_prepared_state(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("response lost")]
+        conversion = self._conversion()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)],
+        )
+        offsets = (("events_json", 0, 0, 0),)
+
+        with pytest.raises(httpx.ReadTimeout):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        key = inner._prepared["idempotency_key"]
+        replacement = "0e0b6c8e-0000-0000-0000-000000000099"
+
+        def receipt_request(method, path, **kwargs):
+            if path.endswith("/" + key):
+                table.table_uuid = replacement
+                _set_info(table, _FakeInfo(columns=tuple(self._columns()), table_uuid=replacement))
+                return {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+            raise AssertionError((method, path))
+
+        client._request.side_effect = receipt_request
+
+        assert inner.reconcile_prepared(offsets) is None
+
+        assert inner._prepared is not None
+        assert inner._table is None
+
+    def test_reconcile_staged_receipt_recreation_during_receipt_lookup_refuses(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        key = "staged-key"
+        replacement = "0e0b6c8e-0000-0000-0000-000000000099"
+
+        def receipt_request(method, path, **kwargs):
+            if path.endswith("/" + key):
+                table.table_uuid = replacement
+                _set_info(table, _FakeInfo(columns=tuple(self._columns()), table_uuid=replacement))
+                return {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+            raise AssertionError((method, path))
+
+        client._request.side_effect = receipt_request
+
+        assert inner.reconcile_staged_receipt(key, expected_table_uuid=TABLE_UUID) is False
+
+        assert inner._table is None
+
+    def test_reconcile_staged_receipt_missing_destination_after_receipt_lookup_refuses(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        key = "staged-key"
+        live_calls = 0
+
+        def live_request(method, path, **kwargs):
+            nonlocal live_calls
+            live_calls += 1
+            if live_calls == 1:
+                return {"table_uuid": TABLE_UUID}
+            raise NotFoundError("missing", status_code=404)
+
+        ns._catalog._client._request.side_effect = live_request
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+
+        with pytest.raises(hoglake.HoglakeSinkError, match="live destination table is missing"):
+            inner.reconcile_staged_receipt(key, expected_table_uuid=TABLE_UUID)
 
     def test_unknown_receipt_confirmation_fails_closed_without_resend(self):
         inner, client, catalog, ns, table = _sink(columns=self._columns())
@@ -8502,7 +8750,6 @@ class TestStagedPreparedReconciliation:
         assert not sink.commit_key_matches(scope_a, offsets, planned, key_b)
         identities = staged._staged_copy_identities(planned)
         assert inner.staged_commit_key(TABLE_UUID, offsets, identities, stream_identity="stream-a") == key_a
-        assert not inner.staged_commit_key_matches(TABLE_UUID, offsets, identities, key_a, stream_identity="stream-b")
 
     def test_staged_old_four_field_plan_is_rejected_before_lookup(self):
         inner, _client, _catalog, _ns, _table = _sink(columns=self._columns())

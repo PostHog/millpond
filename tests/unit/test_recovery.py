@@ -2463,7 +2463,7 @@ class TestHoglakeCommitReconciliation:
         sink._prepared_offsets = (("events", 0, 10, 10),)
         sink._prepared_sends = 0
 
-        def commit(*, on_commit_submit=None):
+        def commit(*, on_commit_submit=None, expected_table_uuid=None):
             if on_commit_submit is not None:
                 on_commit_submit()
             sink._last_write_pre_submit = False
@@ -2486,7 +2486,9 @@ class TestHoglakeCommitReconciliation:
             )
             == 3
         )
-        sink._commit_prepared.assert_called_once_with(on_commit_submit=None)
+        sink._commit_prepared.assert_called_once_with(
+            on_commit_submit=None, expected_table_uuid="gen-1"
+        )
         assert sink.last_write_was_pre_submit() is False
 
     def test_commit_key_matches_the_existing_flush_key(self):
@@ -2674,8 +2676,7 @@ class TestRecoveryPartitionEOF:
         expected = {("events", 0): 11}
         assert not _recovery_partition_eof(recovery, self._msg("events", 0, 11), expected)
         recovery.record_sparse_range.assert_not_called()
-        with pytest.raises(UnsupportedRecoveryTransformError, match="behind validated position"):
-            _recovery_partition_eof(recovery, self._msg("events", 0, 10), expected)
+        assert not _recovery_partition_eof(recovery, self._msg("events", 0, 10), expected)
         with pytest.raises(UnsupportedRecoveryTransformError, match="without a validated start"):
             _recovery_partition_eof(recovery, self._msg("events", 1, 12), expected)
         with pytest.raises(UnsupportedRecoveryTransformError, match="invalid partition EOF"):

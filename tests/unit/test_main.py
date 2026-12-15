@@ -5,7 +5,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, create_autospec, patch
 
 import duckdb
 import pyarrow as pa
@@ -679,7 +679,7 @@ class _RecordingSink:
     def row_exactness_problem(self, batch):
         return None
 
-    def write(self, batch, **kwargs):
+    def write(self, batch, *, expected_table_uuid=None, **kwargs):
         self.writes.append((batch, kwargs))
         return batch.num_rows
 
@@ -699,6 +699,8 @@ def _run_staged_main(
     receipt_lookup=None,
     lag_calls=None,
     flush_calls=None,
+    kafka_factory=None,
+    inner_sink=None,
 ):
     handlers = {}
 
@@ -708,8 +710,12 @@ def _run_staged_main(
     def trigger_shutdown():
         handlers[signal.SIGTERM](signal.SIGTERM, None)
 
-    kafka = _StagedKafka(polls, shutdown_on_call, trigger_shutdown)
-    inner = _RecordingSink()
+    kafka = (
+        kafka_factory(trigger_shutdown)
+        if kafka_factory is not None
+        else _StagedKafka(polls, shutdown_on_call, trigger_shutdown)
+    )
+    inner = inner_sink if inner_sink is not None else _RecordingSink()
     sink = staged.StagedSink(inner, receipt_lookup=receipt_lookup or (lambda keys: ()))
     cfg = MagicMock()
     for key, value in {
@@ -769,6 +775,9 @@ def _run_staged_main(
                     continue
                 key = (msg.topic(), msg.partition())
                 positions[key] = min(positions.get(key, msg.offset()), msg.offset())
+        if not positions and kafka_factory is not None:
+            for tp in _kafka.assignment():
+                positions[(tp.topic, tp.partition)] = 0
         return positions
 
     monkeypatch.setattr(main_module, "_seed_recovery_checkpoints", seed_offsets)
@@ -1119,6 +1128,114 @@ class TestStagedMainWiring:
         assert [len(batch) for batch, _ in inner.writes] == [100, 100, 100]
         assert len(kafka.commits) == 3
 
+    def test_held_flush_resumes_after_deferred_deliveries_and_consumes_newer_records(self, monkeypatch):
+        from datetime import UTC, datetime
+
+        from confluent_kafka import TopicPartition
+
+        from millpond import sink as sink_mod
+
+        monkeypatch.setattr(main_module.staged, "MAX_STAGED_PROJECTED_CELLS", 11)
+        original_hold = main_module._FlushHold
+        monkeypatch.setattr(main_module, "_FlushHold", lambda: original_hold(recheck_s=0.0))
+
+        class _HoldOnceSink(_RecordingSink):
+            def __init__(self):
+                super().__init__()
+                self.hold_once = True
+
+            def write(self, batch, *, expected_table_uuid=None, **kwargs):
+                if self.hold_once:
+                    self.hold_once = False
+                    exc = sink_mod.FlushHeld("hold once")
+                    exc.hold_reason = "test_hold"
+                    raise exc
+                return super().write(batch, expected_table_uuid=expected_table_uuid, **kwargs)
+
+        inner = _HoldOnceSink()
+
+        def message(offset, event):
+            return _StagedMessage(
+                "events_json",
+                0,
+                offset,
+                (
+                    f'{{"uuid":"u{offset}","event":"{event}","team_id":7,'
+                    f'"source_id":"s{offset}","copy_id":"c{offset}"}}'
+                ).encode(),
+            )
+
+        records = [message(0, "a"), message(1, "b"), message(2, "c")]
+
+        class _SeekAwareKafka:
+            def __init__(self, shutdown):
+                self._position = 0
+                self.paused = False
+                self.seeks = []
+                self.commits = []
+                self.calls = 0
+                self._shutdown = shutdown
+
+            def consume(self, num_messages, timeout):
+                self.calls += 1
+                if self.calls == 5:
+                    self._shutdown()
+                    return []
+                if self.paused or self._position >= len(records):
+                    return []
+                msg = records[self._position]
+                self._position += 1
+                return [msg]
+
+            def assignment(self):
+                return [TopicPartition("events_json", 0)]
+
+            def position(self, tps):
+                return [TopicPartition("events_json", 0, self._position)]
+
+            def pause(self, tps):
+                self.paused = True
+
+            def resume(self, tps):
+                self.paused = False
+
+            def seek(self, tp):
+                self.seeks.append(tp.offset)
+                self._position = tp.offset
+
+            def commit(self, *, offsets, asynchronous):
+                self.commits.append([(tp.partition, tp.offset) for tp in offsets])
+
+            def close(self):
+                pass
+
+        def lookup(keys):
+            return [
+                staged.Receipt(
+                    int(key.team_id),
+                    key.target_generation,
+                    key.source_id,
+                    key.copy_id,
+                    datetime(2026, 3, 1, tzinfo=UTC),
+                    1,
+                )
+                for key in keys
+            ]
+
+        kafka, inner = _run_staged_main(
+            monkeypatch,
+            [],
+            shutdown_on_call=0,
+            flush_size=10**9,
+            receipt_lookup=lookup,
+            kafka_factory=_SeekAwareKafka,
+            inner_sink=inner,
+        )
+
+        assert [batch.column("event").to_pylist() for batch, _ in inner.writes] == [["a"], ["b"], ["c"]]
+        assert kafka.seeks == [2]
+        assert kafka.commits == [[(0, 1)], [(0, 2)], [(0, 3)]]
+
     def test_main_clean_poll_then_fully_rejected_poll_skips_final_flush(self, monkeypatch, caplog):
         poll1 = [
             _StagedMessage(
@@ -1211,7 +1328,7 @@ class TestStagedMainWiring:
             def prepare_staged_generation(self, schema):
                 return "0e0b6c8e-0000-0000-0000-000000000001"
 
-            def write(self, batch, **kwargs):
+            def write(self, batch, *, expected_table_uuid=None, **kwargs):
                 self.writes.append((batch, kwargs))
                 return batch.num_rows
 
@@ -2319,7 +2436,11 @@ class TestStagedFlushBoundary:
         inner.require_columns = MagicMock()
         inner.require_columns_when_present = MagicMock()
         inner.prepare_staged_generation = MagicMock(return_value="gen-1")
-        inner.write.side_effect = lambda batch, **kwargs: batch.num_rows
+
+        def write(batch, *, expected_table_uuid=None, **kwargs):
+            return batch.num_rows
+
+        inner.write = create_autospec(write, side_effect=write)
         inner.write_retry_budget = lambda: (3, 0.0)
         inner.write_flush_deadline = lambda: None
 
