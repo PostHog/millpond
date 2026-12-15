@@ -4592,6 +4592,13 @@ class HoglakeSink:
                 # text, so `5`, `true`, a struct or a list is the JSON
                 # value 5, true, {...} or [...]. An all-null column casts
                 # to json on its own.
+                if field.name in self._required_when_present:
+                    column = batch.column(field.name)
+                    if column.null_count < len(column):
+                        raise self._required_columns_preserved_held(
+                            field.name,
+                            "a live variant column cannot preserve the supplied value",
+                        )
                 if not pa.types.is_null(field.type):
                     stringify.append(field.name)
                 continue
@@ -4671,6 +4678,13 @@ class HoglakeSink:
         return RequiredColumnsRefusedError(
             f"required column {name!r} is NOT NULL on hoglake table {where} and cannot store null values; "
             "refusing to publish"
+        )
+
+    def _required_columns_preserved_held(self, name: str, detail: str) -> RequiredColumnsRefusedError:
+        cfg = self._cfg
+        where = f"{cfg.hoglake_catalog}.{cfg.hoglake_namespace}.{cfg.hoglake_table}"
+        return RequiredColumnsRefusedError(
+            f"required column {name!r} cannot be preserved on hoglake table {where}: {detail}; refusing to publish"
         )
 
     def _check_required_publication(self, target: pa.Schema, batch: pa.Table) -> None:
@@ -4768,6 +4782,11 @@ class HoglakeSink:
                 pa.array(decoded, type=arrow_converter.UUID_STORAGE_TYPE),
             )
             field = pa.field(name, arrow_converter.UUID_TYPE, nullable=True)
+            if nulled and name in self._required_when_present:
+                raise self._required_columns_preserved_held(
+                    name,
+                    f"{nulled} supplied value(s) are not valid uuid text",
+                )
 
         key = (name, live_type, want)
         if key not in _uuid_rewrite_warned:

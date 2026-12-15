@@ -411,6 +411,45 @@ class TestStagedConversion:
                 sink.write(candidate)
         assert inner.writes == []
 
+    def test_conversion_buffer_holds_null_to_integer_schema_across_polls(self):
+        inner = _FakeSink()
+        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        buffer = staged.StagedConversionBuffer()
+        buffer.add(staged.convert([_message(source_id="s1", copy_id="c1", score=None)]))
+        buffer.add(staged.convert([_message(source_id="s2", copy_id="c2", score=7)]))
+
+        consolidated = buffer.consolidate()
+
+        assert consolidated.rejection_counts() == {staged.REASON_INCOMPATIBLE_SCHEMA: 2}
+        assert consolidated.table is not None
+        assert consolidated.table.column(staged.REJECTIONS_COLUMN).to_pylist() == ["incompatible_schema=2"]
+        for candidate in (consolidated, consolidated.table):
+            with pytest.raises(staged.StagingConversionHeld, match="incompatible_schema=2"):
+                sink.write(candidate)
+        assert inner.writes == []
+
+    def test_conversion_buffer_holds_recorded_rejections_with_incompatible_tables(self):
+        inner = _FakeSink()
+        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: ())
+        buffer = staged.StagedConversionBuffer()
+        buffer.add(
+            staged.convert(
+                [
+                    _message(source_id="s1", copy_id="c1"),
+                    _nested_message(300, source_id="deep", copy_id="c2"),
+                ]
+            )
+        )
+        buffer.add(staged.convert([_message(source_id="s3", copy_id="c3", event=7)]))
+
+        consolidated = buffer.consolidate()
+
+        assert consolidated.rejection_counts() == {staged.REASON_UNSUPPORTED_PAYLOAD: 1}
+        assert consolidated.table is not None
+        with pytest.raises(staged.StagingConversionHeld, match="unsupported_payload=1"):
+            sink.write(consolidated.table)
+        assert inner.writes == []
+
     def test_empty_input(self):
         result = staged.convert([])
 
@@ -1008,6 +1047,24 @@ class TestStagedSink:
         )
         assert mixed_result.ready is None
         assert mixed_result.reasons == (staged.REASON_CONFLICTING_DUPLICATES,) * 2
+
+    def test_staged_sink_holds_before_materializing_receipt_subsets(self):
+        inner = _FakeSink()
+        receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)
+        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: [receipt])
+        conversion = staged.convert(
+            [
+                _message(source_id="s1", copy_id="c1"),
+                _message(source_id="s2", copy_id="c2"),
+            ]
+        )
+        assert conversion.table is not None
+
+        with patch("millpond.staged._materialize_receipt_join", side_effect=AssertionError("copied")):
+            with pytest.raises(StagingEvidenceHeld, match="missing_receipt=1"):
+                sink.write(conversion.table)
+
+        assert inner.writes == []
 
     def test_staged_sink_holds_mixed_conversion_before_inner_sink(self):
         inner = _FakeSink()

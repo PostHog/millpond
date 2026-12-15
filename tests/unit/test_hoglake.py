@@ -7772,6 +7772,55 @@ class TestRequiredColumns:
         catalog.commit_prepared.assert_not_called()
 
     @patch("millpond.hoglake.metrics")
+    def test_required_uuid_live_uuid_column_holds(self, mock_metrics):
+        columns = [
+            _col("uuid", "uuid", 1, 1),
+            _col("event", "string", 2, 2),
+            _col("team_id", "long", 3, 3),
+            _col("properties", "string", 4, 4),
+            _col("_inserted_at", "timestamptz", 5, 5),
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        s, client, catalog, ns, table = _sink(columns=columns)
+        s.require_columns(self._TYPES)
+        s.require_columns_when_present(("uuid",))
+
+        with pytest.raises(hoglake.RequiredColumnsRefusedError, match="cannot be preserved") as held:
+            s.write(self._evidence_batch())
+
+        assert held.value.hold_reason == "hoglake_required_columns"
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+    @patch("millpond.hoglake.metrics")
+    def test_required_uuid_live_variant_column_holds_before_upload(self, mock_metrics):
+        columns = [
+            _col("uuid", "variant", 1, 1),
+            _col("event", "string", 2, 2),
+            _col("team_id", "long", 3, 3),
+            _col("properties", "string", 4, 4),
+            _col("_inserted_at", "timestamptz", 5, 5),
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        s, client, catalog, ns, table = _sink(_cfg(hoglake_allow_python_variant_codec=True), columns=columns)
+        s.require_columns(self._TYPES)
+        s.require_columns_when_present(("uuid",))
+        batch = self._evidence_batch().set_column(
+            self._evidence_batch().schema.get_field_index("uuid"),
+            pa.field("uuid", pa.string(), nullable=True),
+            pa.array(["018f3c7e-6b2a-7c3d-9e4f-5a6b7c8d9e0f"], type=pa.string()),
+        )
+
+        with pytest.raises(hoglake.RequiredColumnsRefusedError, match="cannot be preserved") as held:
+            s.write(batch)
+
+        assert held.value.hold_reason == "hoglake_required_columns"
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+    @patch("millpond.hoglake.metrics")
     def test_alignment_retry_refreshed_schema_missing_evidence_refuses_before_upload(self, mock_metrics):
         columns = [
             *_EVENTS_COLUMNS,

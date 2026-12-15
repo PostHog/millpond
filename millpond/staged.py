@@ -393,10 +393,13 @@ class StagedConversionBuffer:
         self._incompatible_rows = 0
 
     def consolidate(self) -> StagedConversion:
+        recorded_rejections = any(reason is not None for reason in self._rejections)
         table = None
         if self._tables:
             if self._schema_conflict:
                 self._incompatible_rows = sum(table.num_rows for table in self._tables)
+                table = self._tables[0]
+            elif recorded_rejections:
                 table = self._tables[0]
             elif len(self._tables) == 1:
                 table = self._tables[0]
@@ -506,27 +509,19 @@ def receipt_keys(table: pa.Table | None, *, target_generation: str) -> tuple[Rec
     return tuple(seen)
 
 
-def join_receipts(
-    table: pa.Table | None,
+@dataclass(frozen=True)
+class _ReceiptJoinPlan:
+    ready_clock: dict[int, datetime | None]
+    ready_keys: dict[int, ReceiptKey]
+    blocked_reason: dict[int, str]
+
+
+def _plan_receipt_join(
+    table: pa.Table,
     receipts: Iterable[Receipt | Mapping[str, object]],
     *,
     target_generation: str,
-) -> ReceiptJoin:
-    """Join staged rows to receipts, holding missing or conflicting evidence.
-
-    Rows are matched only by receipt key. Identical duplicate rows for one
-    source/copy identity collapse to one ready row; differing duplicates block
-    the whole group. Ready rows carry ``inserted_at`` and
-    ``_source_inserted_at_version = 1``.
-    """
-    if not isinstance(target_generation, str) or target_generation == "":
-        raise ValueError("target_generation must be a non-empty string")
-    if table is None:
-        return ReceiptJoin(None, None, ())
-    _validate_table(table)
-    if table.num_rows == 0:
-        return ReceiptJoin(None, None, ())
-
+) -> _ReceiptJoinPlan:
     by_key: dict[ReceiptKey, list[_Evidence]] = {}
     for raw in receipts:
         receipt = _coerce_receipt(raw)
@@ -559,15 +554,13 @@ def join_receipts(
         ready_clock[index] = inserted_at
         ready_keys[index] = key
 
-    payload_index = table.schema.get_field_index(SOURCE_PAYLOAD_COLUMN)
-    payloads = table.column(payload_index).to_pylist() if payload_index >= 0 else None
-
     groups: dict[ReceiptKey, list[int]] = {}
     for index, key in ready_keys.items():
         groups.setdefault(key, []).append(index)
-    for indices in groups.values():
-        if len(indices) < 2:
-            continue
+    duplicate_groups = [indices for indices in groups.values() if len(indices) > 1]
+    payload_index = table.schema.get_field_index(SOURCE_PAYLOAD_COLUMN)
+    payloads = table.column(payload_index).to_pylist() if duplicate_groups and payload_index >= 0 else None
+    for indices in duplicate_groups:
         if payloads is not None and all(isinstance(payloads[i], str) and payloads[i] for i in indices):
             identical = len({payloads[i] for i in indices}) == 1
         else:
@@ -584,8 +577,12 @@ def join_receipts(
                 ready_keys.pop(index)
                 blocked_reason[index] = REASON_CONFLICTING_DUPLICATES
 
-    ready_indices = sorted(ready_clock)
-    blocked_indices = sorted(blocked_reason)
+    return _ReceiptJoinPlan(ready_clock=ready_clock, ready_keys=ready_keys, blocked_reason=blocked_reason)
+
+
+def _materialize_receipt_join(table: pa.Table, plan: _ReceiptJoinPlan) -> ReceiptJoin:
+    ready_indices = sorted(plan.ready_clock)
+    blocked_indices = sorted(plan.blocked_reason)
 
     ready: pa.Table | None = None
     if ready_indices:
@@ -597,7 +594,7 @@ def join_receipts(
             ready = ready.drop_columns([SOURCE_PAYLOAD_COLUMN])
         ready = ready.append_column(
             pa.field(INSERTED_AT_COLUMN, INSERTED_AT_TYPE, nullable=True),
-            pa.array([ready_clock[i] for i in ready_indices], type=INSERTED_AT_TYPE),
+            pa.array([plan.ready_clock[i] for i in ready_indices], type=INSERTED_AT_TYPE),
         )
         ready = ready.append_column(
             pa.field(SOURCE_INSERTED_AT_VERSION_COLUMN, SOURCE_INSERTED_AT_VERSION_TYPE, nullable=False),
@@ -605,7 +602,35 @@ def join_receipts(
         )
 
     blocked = table.take(blocked_indices) if blocked_indices else None
-    return ReceiptJoin(ready=ready, blocked=blocked, reasons=tuple(blocked_reason[i] for i in blocked_indices))
+    return ReceiptJoin(
+        ready=ready,
+        blocked=blocked,
+        reasons=tuple(plan.blocked_reason[i] for i in blocked_indices),
+    )
+
+
+def join_receipts(
+    table: pa.Table | None,
+    receipts: Iterable[Receipt | Mapping[str, object]],
+    *,
+    target_generation: str,
+) -> ReceiptJoin:
+    """Join staged rows to receipts, holding missing or conflicting evidence.
+
+    Rows are matched only by receipt key. Identical duplicate rows for one
+    source/copy identity collapse to one ready row; differing duplicates block
+    the whole group. Ready rows carry ``inserted_at`` and
+    ``_source_inserted_at_version = 1``.
+    """
+    if not isinstance(target_generation, str) or target_generation == "":
+        raise ValueError("target_generation must be a non-empty string")
+    if table is None:
+        return ReceiptJoin(None, None, ())
+    _validate_table(table)
+    if table.num_rows == 0:
+        return ReceiptJoin(None, None, ())
+    plan = _plan_receipt_join(table, receipts, target_generation=target_generation)
+    return _materialize_receipt_join(table, plan)
 
 
 class StagingEvidenceHeld(FlushHeld):
@@ -713,18 +738,19 @@ class StagedSink:
                 required[EVENT_UUID_COLUMN] = batch.schema.field(EVENT_UUID_COLUMN).type
             self._sink.require_columns(required)
         keys = receipt_keys(batch, target_generation=self._target_generation)
-        joined = join_receipts(
+        plan = _plan_receipt_join(
             batch,
             self._receipt_lookup(keys),
             target_generation=self._target_generation,
         )
-        if joined.blocked is not None:
-            counts = Counter(joined.reasons)
+        if plan.blocked_reason:
+            counts = Counter(plan.blocked_reason.values())
             summary = ", ".join(f"{reason}={count}" for reason, count in sorted(counts.items()))
             raise StagingEvidenceHeld(
-                f"holding flush of {batch.num_rows} row(s): {joined.blocked.num_rows} row(s) "
+                f"holding flush of {batch.num_rows} row(s): {len(plan.blocked_reason)} row(s) "
                 f"lack publishable receipt evidence ({summary})"
             )
+        joined = _materialize_receipt_join(batch, plan)
         if joined.ready is None:
             return 0
         drop = [name for name in _PRIVATE_COLUMNS if name in joined.ready.column_names]
