@@ -7821,6 +7821,95 @@ class TestRequiredColumns:
         catalog.commit_prepared.assert_not_called()
 
     @patch("millpond.hoglake.metrics")
+    def test_required_uuid_refresh_from_string_to_variant_holds_before_upload(
+        self, mock_metrics, monkeypatch
+    ):
+        string_columns = [
+            _col("uuid", "string", 1, 1),
+            _col("event", "string", 2, 2),
+            _col("team_id", "long", 3, 3),
+            _col("properties", "string", 4, 4),
+            _col("_inserted_at", "timestamptz", 5, 5),
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        variant_columns = [_col("uuid", "variant", 1, 1), *string_columns[1:]]
+        s, client, catalog, ns, table = _sink(
+            _cfg(hoglake_allow_python_variant_codec=True),
+            columns=string_columns,
+        )
+        s.require_columns(self._TYPES)
+        s.require_columns_when_present(("uuid",))
+        _set_info_sequence(
+            table,
+            [
+                _FakeInfo(columns=tuple(string_columns)),
+                _FakeInfo(columns=tuple(variant_columns)),
+            ],
+        )
+        original_align = s._evolve_and_align
+
+        def align_then_expire(table_arg, batch_arg):
+            aligned = original_align(table_arg, batch_arg)
+            s._live_info_read_at = -1e9
+            return aligned
+
+        monkeypatch.setattr(s, "_evolve_and_align", align_then_expire)
+        batch = self._evidence_batch().set_column(
+            self._evidence_batch().schema.get_field_index("uuid"),
+            pa.field("uuid", pa.string(), nullable=True),
+            pa.array(["018f3c7e-6b2a-7c3d-9e4f-5a6b7c8d9e0f"], type=pa.string()),
+        )
+
+        with pytest.raises(hoglake.RequiredColumnsRefusedError, match="cannot be preserved") as held:
+            s.write(batch, kafka_offsets=(("events_json", 0, 0, 0),))
+
+        assert held.value.hold_reason == "hoglake_required_columns"
+        table.prepare_append_tables.assert_not_called()
+        catalog.commit_prepared.assert_not_called()
+
+    @patch("millpond.hoglake.metrics")
+    def test_required_uuid_alignment_retry_refresh_to_variant_holds_before_upload(self, mock_metrics):
+        string_columns = [
+            _col("uuid", "string", 1, 1),
+            _col("event", "string", 2, 2),
+            _col("team_id", "long", 3, 3),
+            _col("properties", "string", 4, 4),
+            _col("_inserted_at", "timestamptz", 5, 5),
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        variant_columns = [_col("uuid", "variant", 1, 1), *string_columns[1:]]
+        s, client, catalog, ns, table = _sink(
+            _cfg(hoglake_allow_python_variant_codec=True),
+            columns=string_columns,
+        )
+        s.require_columns(self._TYPES)
+        s.require_columns_when_present(("uuid",))
+        _set_info_sequence(
+            table,
+            [
+                _FakeInfo(columns=tuple(string_columns)),
+                _FakeInfo(columns=tuple(variant_columns)),
+            ],
+        )
+        table.prepare_append_tables.side_effect = ValidationError(
+            "prepared Parquet columns differ from destination", status_code=422
+        )
+        batch = self._evidence_batch().set_column(
+            self._evidence_batch().schema.get_field_index("uuid"),
+            pa.field("uuid", pa.string(), nullable=True),
+            pa.array(["018f3c7e-6b2a-7c3d-9e4f-5a6b7c8d9e0f"], type=pa.string()),
+        )
+
+        with pytest.raises(hoglake.RequiredColumnsRefusedError, match="cannot be preserved") as held:
+            s.write(batch, kafka_offsets=(("events_json", 0, 0, 0),))
+
+        assert held.value.hold_reason == "hoglake_required_columns"
+        assert table.prepare_append_tables.call_count == 1
+        catalog.commit_prepared.assert_not_called()
+
+    @patch("millpond.hoglake.metrics")
     def test_alignment_retry_refreshed_schema_missing_evidence_refuses_before_upload(self, mock_metrics):
         columns = [
             *_EVENTS_COLUMNS,

@@ -183,6 +183,23 @@ class TestStagedConversion:
         assert table.column(SOURCE_ID_COLUMN).to_pylist() == ["keep-1", "keep-2"]
         assert table.column(COPY_ID_COLUMN).to_pylist() == ["c1", "c8"]
 
+    def test_identifiers_over_utf8_byte_limit_are_rejected(self):
+        result = staged.convert(
+            [
+                _message(source_id="é" * 257, copy_id="c1"),
+                _message(source_id="s2", copy_id="é" * 257),
+                _message(source_id="é" * 256, copy_id="é" * 256),
+            ]
+        )
+
+        assert result.rejections == (
+            staged.REASON_INVALID_SOURCE_ID,
+            staged.REASON_INVALID_COPY_ID,
+            None,
+        )
+        assert result.table is not None
+        assert result.table.column(SOURCE_ID_COLUMN).to_pylist() == ["é" * 256]
+
     def test_case_folded_reserved_columns_are_rejected(self):
         messages = [
             _message(Inserted_At="x"),
@@ -1047,6 +1064,26 @@ class TestStagedSink:
         )
         assert mixed_result.ready is None
         assert mixed_result.reasons == (staged.REASON_CONFLICTING_DUPLICATES,) * 2
+
+    def test_staged_sink_decodes_identity_columns_once_per_write(self, monkeypatch):
+        original = staged._row_keys
+        calls = []
+
+        def counting(table, target_generation):
+            calls.append(target_generation)
+            return original(table, target_generation)
+
+        monkeypatch.setattr(staged, "_row_keys", counting)
+        inner = _FakeSink()
+        receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)
+        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: [receipt])
+        conversion = staged.convert([_message(source_id="s1", copy_id="c1")])
+        assert conversion.table is not None
+
+        assert sink.write(conversion.table) == 1
+
+        assert calls == ["events-v1"]
+        assert len(inner.writes) == 1
 
     def test_staged_sink_holds_before_materializing_receipt_subsets(self):
         inner = _FakeSink()

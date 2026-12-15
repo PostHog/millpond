@@ -66,6 +66,17 @@ REASON_CONFLICTING_DUPLICATES = "conflicting_duplicates"
 _INT64_MAX = 2**63 - 1
 _TEAM_ID_RE = re.compile(r"^[1-9][0-9]*$")
 _MISSING = object()
+MAX_RECEIPT_ID_BYTES = 512
+
+
+def valid_receipt_id(value: object) -> bool:
+    if not isinstance(value, str) or value == "":
+        return False
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return len(encoded) <= MAX_RECEIPT_ID_BYTES
 
 
 @dataclass(frozen=True)
@@ -122,7 +133,7 @@ class Receipt:
             raise ValueError("invalid receipt team_id")
         for name in ("target_generation", "source_id", "copy_id"):
             value = getattr(self, name)
-            if not isinstance(value, str) or value == "":
+            if not valid_receipt_id(value):
                 raise ValueError(f"invalid receipt {name}")
         return ReceiptKey(team_id, self.target_generation, self.source_id, self.copy_id)
 
@@ -258,10 +269,10 @@ def _validate_source_record(record: dict) -> str | None:
         if canonical is not None and key != canonical:
             return REASON_RESERVED_COLUMN
     source_id = record.get(SOURCE_ID_COLUMN, _MISSING)
-    if not isinstance(source_id, str) or source_id == "":
+    if not valid_receipt_id(source_id):
         return REASON_INVALID_SOURCE_ID
     copy_id = record.get(COPY_ID_COLUMN, _MISSING)
-    if not isinstance(copy_id, str) or copy_id == "":
+    if not valid_receipt_id(copy_id):
         return REASON_INVALID_COPY_ID
     team_id = record.get(TEAM_ID_COLUMN, _MISSING)
     if team_id is _MISSING or team_id is None:
@@ -488,11 +499,21 @@ def _row_keys(table: pa.Table, target_generation: str) -> list[tuple[ReceiptKey 
         if team_key is None:
             keys.append((None, REASON_INVALID_TEAM_ID))
             continue
-        if not isinstance(source_id, str) or source_id == "" or not isinstance(copy_id, str) or copy_id == "":
+        if not valid_receipt_id(source_id) or not valid_receipt_id(copy_id):
             keys.append((None, REASON_INVALID_IDENTITY))
             continue
         keys.append((ReceiptKey(team_key, target_generation, source_id, copy_id), None))
     return keys
+
+
+def _unique_receipt_keys(
+    row_keys: Iterable[tuple[ReceiptKey | None, str | None]],
+) -> tuple[ReceiptKey, ...]:
+    seen: dict[ReceiptKey, None] = {}
+    for key, _reason in row_keys:
+        if key is not None:
+            seen.setdefault(key, None)
+    return tuple(seen)
 
 
 def receipt_keys(table: pa.Table | None, *, target_generation: str) -> tuple[ReceiptKey, ...]:
@@ -502,11 +523,7 @@ def receipt_keys(table: pa.Table | None, *, target_generation: str) -> tuple[Rec
     if table is None:
         return ()
     _validate_table(table)
-    seen: dict[ReceiptKey, None] = {}
-    for key, _reason in _row_keys(table, target_generation):
-        if key is not None:
-            seen.setdefault(key, None)
-    return tuple(seen)
+    return _unique_receipt_keys(_row_keys(table, target_generation))
 
 
 @dataclass(frozen=True)
@@ -521,6 +538,7 @@ def _plan_receipt_join(
     receipts: Iterable[Receipt | Mapping[str, object]],
     *,
     target_generation: str,
+    row_keys: list[tuple[ReceiptKey | None, str | None]] | None = None,
 ) -> _ReceiptJoinPlan:
     by_key: dict[ReceiptKey, list[_Evidence]] = {}
     for raw in receipts:
@@ -536,10 +554,12 @@ def _plan_receipt_join(
         by_key.setdefault(key, []).append(receipt.evidence())
     resolved = {key: _resolve_evidence(outcomes) for key, outcomes in by_key.items()}
 
+    if row_keys is None:
+        row_keys = _row_keys(table, target_generation)
     ready_clock: dict[int, datetime | None] = {}
     ready_keys: dict[int, ReceiptKey] = {}
     blocked_reason: dict[int, str] = {}
-    for index, (key, reason) in enumerate(_row_keys(table, target_generation)):
+    for index, (key, reason) in enumerate(row_keys):
         if key is None:
             blocked_reason[index] = reason or REASON_INVALID_IDENTITY
             continue
@@ -737,11 +757,13 @@ class StagedSink:
             if EVENT_UUID_COLUMN in batch.column_names:
                 required[EVENT_UUID_COLUMN] = batch.schema.field(EVENT_UUID_COLUMN).type
             self._sink.require_columns(required)
-        keys = receipt_keys(batch, target_generation=self._target_generation)
+        row_keys = _row_keys(batch, self._target_generation)
+        keys = _unique_receipt_keys(row_keys)
         plan = _plan_receipt_join(
             batch,
             self._receipt_lookup(keys),
             target_generation=self._target_generation,
+            row_keys=row_keys,
         )
         if plan.blocked_reason:
             counts = Counter(plan.blocked_reason.values())

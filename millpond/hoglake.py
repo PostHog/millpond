@@ -253,6 +253,11 @@ _PROMOTIONS: dict[tuple[str, str], str] = {
 # case.
 _UUID_REWRITES: frozenset[tuple[str, str]] = frozenset({("string", "uuid"), ("uuid", "string")})
 
+
+def _is_variant_arrow_type(data_type: pa.DataType) -> bool:
+    return isinstance(data_type, pa.BaseExtensionType) and data_type.extension_name == "arrow.json"
+
+
 # The two values pyhoglake's `variant_on_invalid` takes; config.load()
 # validates MILLPOND_HOGLAKE_VARIANT_ON_INVALID against the same pair.
 _VARIANT_ON_INVALID: frozenset[str] = frozenset({"null", "raise"})
@@ -4699,6 +4704,28 @@ class HoglakeSink:
                 continue
             if name not in batch.column_names or batch.column(name).null_count:
                 raise self._required_columns_null_held(name)
+        for name in sorted(self._required_when_present):
+            if name not in batch.column_names or name not in target.names:
+                continue
+            field = target.field(name)
+            column = batch.column(name)
+            if _is_variant_arrow_type(field.type):
+                if column.null_count < len(column):
+                    raise self._required_columns_preserved_held(
+                        name,
+                        "a live variant column cannot preserve the supplied value",
+                    )
+            elif field.type == arrow_converter.UUID_TYPE and column.type != arrow_converter.UUID_TYPE:
+                for value in column.to_pylist():
+                    if value is None:
+                        continue
+                    try:
+                        arrow_converter.uuid_bytes(value)
+                    except ValueError:
+                        raise self._required_columns_preserved_held(
+                            name,
+                            "a live uuid column cannot preserve the supplied value",
+                        ) from None
 
     def _rewrite_column(self, batch: pa.Table, name: str, live_type: str, want: str) -> pa.Table:
         """Convert a batch column between uuid bytes and uuid text, whichever
