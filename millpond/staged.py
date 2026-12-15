@@ -20,6 +20,7 @@ import inspect
 import json
 import math
 import re
+import sys
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
@@ -51,6 +52,7 @@ MAX_STAGED_PROJECTED_FIELDS = 10_000
 MAX_STAGED_PROJECTED_CELLS = 2_000_000
 MAX_STAGED_DECODED_BYTES = 64 * 1024 * 1024
 MAX_STAGED_JSON_ALLOCATIONS = 1_000_000
+MAX_STAGED_CONVERSION_MEMORY_BYTES = 256 * 1024 * 1024
 INSERTED_AT_COLUMN = "inserted_at"
 SOURCE_INSERTED_AT_VERSION_COLUMN = "_source_inserted_at_version"
 SINK_INSERTED_AT_COLUMN = "_inserted_at"
@@ -265,7 +267,12 @@ def _canonical_json_number(token: bytes) -> bytes:
     return f"{prefix}{''.join(str(digit) for digit in digits)}e{exponent}".encode("ascii")
 
 
-def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> tuple[str, bytes | None, int, int, int]:
+def _scan_raw_source_payload(
+    raw: bytes,
+    *,
+    capture_key: str | None = None,
+    top_level_keys: list[str] | None = None,
+) -> tuple[str, bytes | None, int, int, int]:
     """Hash raw JSON bytes once while optionally capturing one top-level value."""
     digest = hashlib.sha256()
     captured: bytes | None = None
@@ -361,6 +368,8 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
             key = orjson.loads(raw[index:key_end])
             if not isinstance(key, str):
                 raise TypeError("JSON object key is not a string")
+            if top_level and top_level_keys is not None:
+                top_level_keys.append(key)
             index = skip_ws(key_end)
             if index >= len(raw) or raw[index] != 0x3A:
                 raise ValueError("expected JSON colon")
@@ -397,6 +406,22 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
 
     scan_into(0, digest, top_level=True)
     return digest.hexdigest(), captured, container_count, total_object_members, scalar_array_elements
+
+
+def _raw_payload_conversion_limits(raw: bytes) -> tuple[int, frozenset[str]]:
+    """Allocation count and top-level fields for chunk planning.
+
+    Mirrors the scan ``convert`` performs for accepted messages. Invalid
+    payloads contribute nothing here and are left for conversion to reject.
+    """
+    keys: list[str] = []
+    try:
+        _, _, containers, object_members, scalar_elements = _scan_raw_source_payload(
+            raw, top_level_keys=keys
+        )
+    except Exception:
+        return 0, frozenset()
+    return containers + object_members + scalar_elements, frozenset(keys)
 
 
 def _canonical_raw_source_payload(raw: bytes) -> str:
@@ -605,6 +630,104 @@ def staged_table_rejection_summary(table: pa.Table) -> str | None:
     return _rejection_summary_from_table(table)
 
 
+def _python_object_bytes(value: object) -> int:
+    """Estimate the CPython heap held by one parsed JSON record.
+
+    CPython stores a non-ASCII ``str`` as one, two, or four bytes per code
+    point for the whole string, so a mostly-ASCII property carrying one emoji
+    costs about four times its UTF-8 size. Counting the parsed objects plus
+    the JSON strings ``_flatten_nested_to_json`` creates from them bounds the
+    two large representations that exist together during conversion.
+    """
+    total = 0
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        total += sys.getsizeof(item)
+        if isinstance(item, dict):
+            for key, nested in item.items():
+                stack.append(key)
+                stack.append(nested)
+        elif isinstance(item, list):
+            stack.extend(item)
+    return total
+
+
+def _json_string_shape(text: str) -> tuple[int, int]:
+    r"""Return (characters, highest code point) of the JSON string for ``text``.
+
+    This is an upper bound on the string ``orjson.dumps(...).decode()``
+    produces: control characters are budgeted at the six-character ``\u``
+    escape, and quotes/backslashes at two characters.
+    """
+    controls = 0
+    for code in range(32):
+        controls += text.count(chr(code))
+    chars = 2 + len(text) + text.count('"') + text.count("\\") + 5 * controls
+    if text.isascii():
+        return chars, 127
+    return chars, ord(max(text))
+
+
+def _flattened_json_shape(value: object) -> tuple[int, int]:
+    """Return the character count and highest code point of a nested JSON string."""
+    chars = 0
+    max_ord = 0
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            size, highest = _json_string_shape(item)
+            chars += size
+            if highest > max_ord:
+                max_ord = highest
+        elif isinstance(item, dict):
+            count = len(item)
+            chars += 2 + count + max(count - 1, 0)
+            for key, nested in item.items():
+                stack.append(key)
+                stack.append(nested)
+        elif isinstance(item, list):
+            count = len(item)
+            chars += 2 + max(count - 1, 0)
+            stack.extend(item)
+        elif item is True:
+            chars += 4
+        elif item is False:
+            chars += 5
+        elif item is None:
+            chars += 4
+        elif isinstance(item, int):
+            chars += len(str(item))
+        elif isinstance(item, float):
+            chars += len(orjson.dumps(item))
+        else:
+            chars += len(orjson.dumps(item, default=str))
+    return chars, max_ord
+
+
+def _string_width(max_ord: int) -> int:
+    if max_ord <= 0xFF:
+        return 1
+    if max_ord <= 0xFFFF:
+        return 2
+    return 4
+
+
+def _conversion_memory_bytes(record: dict, raw_bytes: int) -> int:
+    """Memory accounted for one accepted message before flattening.
+
+    Includes the decoded JSON bytes, the parsed Python object graph, and the
+    separate flattened JSON strings created while the parsed values live.
+    """
+    total = raw_bytes + _python_object_bytes(record)
+    for value in record.values():
+        if isinstance(value, (dict, list)):
+            chars, max_ord = _flattened_json_shape(value)
+            total += chars * _string_width(max_ord) + 64
+    return total
+
+
 def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> StagedConversion:
     """Convert raw Kafka values into staged rows with immutable identities."""
     reserved_columns = set(json_text_columns) & _IDENTITY_COLUMNS
@@ -618,6 +741,7 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
     raw_uuid_tokens: list[bytes | None] = []
     decoded_bytes = 0
     json_allocations = 0
+    conversion_memory_bytes = 0
     for raw in messages:
         raw_json = arrow_converter.decode_message_raw(raw)
         if raw_json is None:
@@ -663,8 +787,13 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
         if reason is not None:
             rejections.append(reason)
             continue
+        memory_bytes = _conversion_memory_bytes(parsed, len(raw_json))
+        if conversion_memory_bytes + memory_bytes > MAX_STAGED_CONVERSION_MEMORY_BYTES:
+            rejections.append(REASON_UNSUPPORTED_PAYLOAD)
+            continue
         decoded_bytes += len(raw_json)
         json_allocations += allocations
+        conversion_memory_bytes += memory_bytes
         accepted_indices.append(len(rejections))
         records.append(parsed)
         payloads.append(payload)
@@ -1221,9 +1350,14 @@ class StagedSink:
             return self._last_write_replayed
         return getattr(self._sink, "last_write_was_replay", lambda: False)()
 
-    def _accept_generation(self, generation: object) -> str:
+    def _accept_generation(self, generation: object, *, expected: str | None = None) -> str:
         if not valid_receipt_id(generation):
             raise StagingGenerationHeld("destination sink did not return a valid table generation")
+        if expected is not None and generation != expected:
+            raise StagingGenerationHeld(
+                f"destination table generation changed from {expected} to {generation}; "
+                "refusing staged publication against a recreated destination"
+            )
         if self._generation is None:
             self._generation = generation
         elif generation != self._generation:
@@ -1639,6 +1773,8 @@ class StagedSink:
         except Exception as exc:
             if getattr(exc, "generation_changed", False):
                 raise StagingGenerationHeld(str(exc)) from None
+            if getattr(exc, "staged_evidence_changed", False):
+                raise StagingEvidenceHeld(str(exc)) from None
             raise
 
     def prepare_scope(self, batch_schema: pa.Schema):

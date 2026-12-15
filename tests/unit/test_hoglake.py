@@ -7927,6 +7927,42 @@ class TestRequiredColumns:
         catalog.commit_prepared.assert_not_called()
 
     @patch("millpond.hoglake.metrics")
+    def test_replay_refuses_prepared_payload_when_receipt_evidence_changes(self, mock_metrics):
+        columns = [
+            *_EVENTS_COLUMNS,
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        s, client, catalog, ns, table = _sink(columns=columns)
+        s.require_columns(self._TYPES)
+        first = self._evidence_batch()
+        second = first.set_column(
+            first.schema.get_field_index("inserted_at"),
+            pa.field("inserted_at", pa.timestamp("us", tz="UTC"), nullable=True),
+            pa.array([datetime(2026, 1, 2, tzinfo=UTC)], type=pa.timestamp("us", tz="UTC")),
+        )
+        offsets = (("events", 0, 0, 0),)
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("lost"), MagicMock()]
+
+        with pytest.raises(httpx.ReadTimeout):
+            s.write(first, kafka_offsets=offsets, commit_key="staged-key")
+        assert s._prepared is not None
+        assert catalog.commit_prepared.call_count == 1
+        s.reset_caches()
+
+        with pytest.raises(hoglake.HoglakeSinkError) as held:
+            s.write(second, kafka_offsets=offsets, commit_key="staged-key")
+
+        assert held.value.staged_evidence_changed is True
+        assert s._prepared is None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+
+        assert s.write(second, kafka_offsets=offsets, commit_key="staged-key") == 1
+        assert table.prepare_append_tables.call_count == 2
+        assert catalog.commit_prepared.call_count == 2
+
+    @patch("millpond.hoglake.metrics")
     def test_required_evidence_column_variant_rewrite_refuses_before_prepare(self, mock_metrics):
         columns = [
             *_EVENTS_COLUMNS,

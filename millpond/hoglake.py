@@ -1055,10 +1055,18 @@ class HoglakeSinkError(RuntimeError):
     partition spec changing under an already-prepared payload.
     """
 
-    def __init__(self, message: str, *, retryable: bool = False, generation_changed: bool = False) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool = False,
+        generation_changed: bool = False,
+        staged_evidence_changed: bool = False,
+    ) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.generation_changed = generation_changed
+        self.staged_evidence_changed = staged_evidence_changed
 
 
 def is_retryable(exc: BaseException) -> bool:
@@ -1878,6 +1886,36 @@ def _is_authorization_refusal(exc: BaseException) -> bool:
     return isinstance(exc, HoglakeError) and exc.status_code == 403
 
 
+def _staged_evidence_digest(batch: pa.Table) -> str | None:
+    """Fingerprint the receipt-derived columns of a staged batch.
+
+    A retry after a lost commit response replays the prepared payload. The
+    staged commit key names the generation, offsets, and copy identities, not
+    the receipt values joined into that payload, so compare the evidence
+    columns as well and refuse to replay when a new lookup changed them.
+    """
+    names = ("inserted_at", "_source_inserted_at_version")
+    present = [name for name in names if name in batch.column_names]
+    if not present:
+        return None
+    digest = hashlib.sha256()
+    for name in present:
+        field = batch.schema.field(name)
+        column = batch.column(name)
+        if isinstance(column, pa.ChunkedArray):
+            column = column.combine_chunks()
+        digest.update(name.encode("utf-8"))
+        digest.update(str(field.type).encode("utf-8"))
+        digest.update(len(column).to_bytes(8, "big"))
+        for buffer in column.buffers():
+            if buffer is None:
+                digest.update(b"none")
+            else:
+                digest.update(buffer.size.to_bytes(8, "big"))
+                digest.update(buffer.to_pybytes())
+    return digest.hexdigest()
+
+
 class HoglakeSink:
     """The hoglake sink: owns the pyhoglake client, the resolved
     catalog/namespace/table handles, and the live-schema cache.
@@ -2126,6 +2164,7 @@ class HoglakeSink:
         # depends on the live table incarnation, which the retry path
         # deliberately does not re-resolve.
         self._prepared_offsets: tuple | None = None
+        self._prepared_evidence_digest: str | None = None
         # How many times this payload has been sent. >1 on success means
         # the commit was RESOLVED BY REPLAY: the server either answered
         # from its receipt or applied it now, and either way the rows
@@ -2514,6 +2553,7 @@ class HoglakeSink:
             # a 422 the retry loop could never clear.
             return 0
 
+        evidence_digest = _staged_evidence_digest(batch)
         identity = tuple(kafka_offsets) if kafka_offsets else None
         if identity is not None and self._prepared is not None and self._prepared_offsets == identity:
             # A retry of a flush whose registration is already uploaded.
@@ -2534,6 +2574,16 @@ class HoglakeSink:
                         generation_changed=True,
                     )
             if commit_key is None or self._prepared.get("idempotency_key") == commit_key:
+                if evidence_digest != self._prepared_evidence_digest:
+                    self._discard_prepared(
+                        "receipt evidence changed since the prepared payload was built",
+                        reason="staged_evidence_changed",
+                    )
+                    raise HoglakeSinkError(
+                        "prepared staged payload was built from different receipt evidence than this retry; "
+                        "refusing to replay it",
+                        staged_evidence_changed=True,
+                    )
                 return self._commit_prepared(expected_table_uuid=expected_table_uuid)
         # Anything still held at this point belongs to a flush that never
         # resolved and never will — a different offset range, or an
@@ -2591,6 +2641,7 @@ class HoglakeSink:
         # kept, not the batch's — the unplaceable groups are not in the
         # payload and must not be in `records_written_total`.
         self._prepared_offsets = identity
+        self._prepared_evidence_digest = evidence_digest
         self._prepared_sends = 0
         return self._commit_prepared(expected_table_uuid=expected_table_uuid)
 
@@ -4133,6 +4184,7 @@ class HoglakeSink:
         self._prepared = None
         self._prepared_rows = 0
         self._prepared_offsets = None
+        self._prepared_evidence_digest = None
         self._prepared_sends = 0
         self._prepared_variant = None
         self._prepared_skipped = None
