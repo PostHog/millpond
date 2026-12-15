@@ -1,5 +1,6 @@
 import logging
 import math
+import re
 from collections.abc import Collection
 from decimal import Decimal
 
@@ -665,17 +666,18 @@ class DuplicateJSONKeyError(ValueError):
     """A JSON object repeats a key."""
 
 
+_JSON_STRING_SPECIAL = re.compile(rb'["\\]')
+
+
 def _skip_json_string(raw: bytes, index: int) -> int:
     index += 1  # opening quote
-    while index < len(raw):
-        byte = raw[index]
-        if byte == 0x22:
-            return index + 1
-        if byte == 0x5C:
-            index += 2
-            continue
-        index += 1
-    raise ValueError("unterminated JSON string")
+    while True:
+        match = _JSON_STRING_SPECIAL.search(raw, index)
+        if match is None:
+            raise ValueError("unterminated JSON string")
+        if raw[match.start()] == 0x22:
+            return match.end()
+        index = match.end() + 1
 
 
 def decode_message_raw(raw: bytes) -> bytes | None:
