@@ -7445,6 +7445,8 @@ class _TabCallerHoglake:
         self.requests: list[httpx.Request] = []
         self.refused: list[tuple[str, str]] = []
         self.commits: list[dict] = []
+        self.files: list[dict] = []
+        self.receipts: dict[str, tuple[dict, dict]] = {}
         self.snapshot = 41
         # The incarnation the table GETs answer with (a recreate changes it).
         self.table_uuid = _APPEND_TABLE_UUID
@@ -7512,6 +7514,8 @@ class _TabCallerHoglake:
             )
         if method == "GET" and path == table:
             return httpx.Response(200, json=self._table())
+        if method == "GET" and path == f"{table}/files":
+            return httpx.Response(200, json=self.files)
         if method == "GET" and path.startswith(f"{base}/namespaces/") and "/tables/" in path:
             # Any other table, as hoglake words it for a `tab` caller: a
             # resolved table outside the grant is a missing table.
@@ -7557,8 +7561,25 @@ class _TabCallerHoglake:
                     # Step 3's positive path ownership.
                     if not f["path"].startswith(prefix):
                         return httpx.Response(422, json={"error": "validation", "detail": f"path {f['path']}"})
+        key = body.get("idempotency_key")
+        if isinstance(key, str) and key in self.receipts:
+            previous, response = self.receipts[key]
+            if previous != body:
+                return httpx.Response(
+                    422,
+                    json={
+                        "error": "validation",
+                        "detail": "idempotency_key reused with a different request",
+                    },
+                )
+            return httpx.Response(200, json=response)
         self.snapshot += 1
-        return httpx.Response(200, json={"snapshot_id": self.snapshot, "schema_version": 1})
+        response = {"snapshot_id": self.snapshot, "schema_version": 1}
+        if isinstance(key, str):
+            self.receipts[key] = (body, response)
+        for entry in body.get("appends", []):
+            self.files.extend(dict(f) for f in entry.get("files", []))
+        return httpx.Response(200, json=response)
 
 
 _TAB_COLUMNS = [
@@ -7645,6 +7666,56 @@ class TestAppendOnlyTableToken:
             sink.write(conversion.table, kafka_offsets=_OFFSETS)
         assert server.commits == []
         assert tab_server.uploads == []
+
+    def test_staged_replay_after_restart_uses_table_files_evidence(self, tab_server):
+        columns = [
+            *_TAB_COLUMNS,
+            {"name": "inserted_at", "type": "timestamptz", "field_id": 5, "ordinal": 5},
+            {"name": "_source_inserted_at_version", "type": "int16", "field_id": 6, "ordinal": 6},
+        ]
+        server = _TabCallerHoglake(columns=columns)
+        conversion = staged.convert(
+            [
+                b'{"uuid":"u1","event":"$pageview","team_id":1,"source_id":"s1","copy_id":"c1"}'
+            ]
+        )
+        assert conversion.table is not None
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+
+        def lookup(keys):
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
+        def build():
+            inner = tab_server(
+                server,
+                _cfg(hoglake_auth_token="append-token", hoglake_auth_source="token"),
+            )
+            return staged.StagedSink(inner, receipt_lookup=lookup)
+
+        first = build()
+        original = server.handle
+        lost = {"once": True}
+
+        def lose_first_answer(request):
+            response = original(request)
+            if request.url.path.endswith("/commit/prepared") and lost.pop("once", False):
+                raise httpx.ReadTimeout("answer lost", request=request)
+            return response
+
+        server.handle = lose_first_answer
+        with pytest.raises(httpx.ReadTimeout):
+            first.write(conversion.table, kafka_offsets=_OFFSETS)
+        server.handle = original
+        assert len(server.files) == 1
+
+        fresh = build()
+        assert fresh.write(conversion.table, kafka_offsets=_OFFSETS) == 0
+        assert len(server.commits) == 2
+        assert len(server.files) == 1
+        assert not any(route.endswith("/files") for _method, route in server.refused)
 
     def test_the_commit_carries_what_the_append_check_requires(self, tab_server):
         server = _TabCallerHoglake(columns=_TAB_COLUMNS)
@@ -9446,6 +9517,122 @@ class TestValidateCommitReceipt:
     )
     def test_rejects_malformed_or_mismatched_receipt(self, receipt):
         assert not hoglake.validate_commit_receipt(receipt, expected_operation_id="op-1")
+
+
+class TestStagedEvidenceDigest:
+    _TYPES = {"inserted_at": pa.timestamp("us", tz="UTC"), "_source_inserted_at_version": pa.int16()}
+
+    def _table(self, clocks, *, versions=(1, 1), keys=(("7", "s1", "c1"), ("7", "s2", "c2"))):
+        return pa.table(
+            {
+                "team_id": pa.array([int(key[0]) for key in keys], type=pa.int64()),
+                "source_id": pa.array([key[1] for key in keys], type=pa.string()),
+                "copy_id": pa.array([key[2] for key in keys], type=pa.string()),
+                "inserted_at": pa.array(clocks, type=pa.timestamp("us", tz="UTC")),
+                "_source_inserted_at_version": pa.array(list(versions), type=pa.int16()),
+            }
+        )
+
+    def test_digest_uses_logical_rows_not_arrow_offsets_or_chunks(self):
+        clock_a = datetime(2026, 1, 1, tzinfo=UTC)
+        clock_b = datetime(2026, 1, 2, tzinfo=UTC)
+        table = self._table([clock_a, clock_b])
+        whole = hoglake._staged_evidence_digest(table)
+        first = table.slice(0, 1)
+        second = table.slice(1, 1)
+
+        assert hoglake._staged_evidence_digest(first) != hoglake._staged_evidence_digest(second)
+        assert hoglake._staged_evidence_digest(first) != whole
+        assert hoglake._staged_evidence_digest(pa.concat_tables([first, second])) == whole
+        chunked = pa.Table.from_batches(
+            [first.to_batches()[0], second.to_batches()[0]],
+            schema=table.schema,
+        )
+        assert chunked.column("inserted_at").num_chunks == 2
+        assert hoglake._staged_evidence_digest(chunked) == whole
+        reordered = self._table([clock_b, clock_a], keys=(("7", "s2", "c2"), ("7", "s1", "c1")))
+        assert hoglake._staged_evidence_digest(reordered) == whole
+        swapped = self._table([clock_b, clock_a])
+        assert hoglake._staged_evidence_digest(swapped) != whole
+
+    def test_digest_distinguishes_explicit_null_and_presence_version(self):
+        table = self._table([None, datetime(2026, 1, 2, tzinfo=UTC)])
+        changed_null = self._table([datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 2, tzinfo=UTC)])
+        changed_version = self._table(
+            [None, datetime(2026, 1, 2, tzinfo=UTC)],
+            versions=(2, 1),
+        )
+        assert hoglake._staged_evidence_digest(table) != hoglake._staged_evidence_digest(changed_null)
+        assert hoglake._staged_evidence_digest(table) != hoglake._staged_evidence_digest(changed_version)
+
+    @patch("millpond.hoglake.metrics")
+    def test_append_only_replay_verifies_evidence_through_table_files(self, mock_metrics):
+        columns = [
+            *_EVENTS_COLUMNS,
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        s, client, catalog, ns, table = _sink(columns=columns)
+        s.require_columns(self._TYPES)
+        batch = pa.table(
+            {
+                "uuid": ["a"],
+                "inserted_at": pa.array([datetime(2026, 1, 1, tzinfo=UTC)], type=pa.timestamp("us", tz="UTC")),
+                "_source_inserted_at_version": pa.array([1], type=pa.int16()),
+            }
+        )
+        offsets = (("events", 0, 0, 0),)
+        key = "staged-key"
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("response lost")]
+        with pytest.raises(httpx.ReadTimeout):
+            s.write(batch, kafka_offsets=offsets, commit_key=key)
+        assert s._prepared is not None
+        prepared_path = s._prepared["appends"][0]["files"][0]["path"]
+        upload_key = prepared_path.split("/")[-2]
+        assert upload_key != key
+
+        with patch("millpond.hoglake.HoglakeClient", return_value=client):
+            fresh = hoglake.HoglakeSink(_cfg())
+        fresh.require_columns(self._TYPES)
+        catalog.commit_prepared.side_effect = [
+            ValidationError(
+                "validation",
+                status_code=422,
+                detail="idempotency_key reused with a different request",
+            )
+        ]
+        client._request.side_effect = HoglakeError("forbidden", status_code=403, detail="forbidden")
+
+        ns._path.side_effect = lambda suffix="": f"/v1/catalogs/millpond/namespaces/analytics{suffix}"
+
+        def table_request(method, path, **kwargs):
+            if path.endswith("/files"):
+                return [{"path": f"s3://bucket/lake/{upload_key}/0.parquet"}]
+            return {"table_uuid": TABLE_UUID}
+
+        ns._catalog._client._request.side_effect = table_request
+        assert fresh.write(batch, kafka_offsets=offsets, commit_key=key) == 0
+        assert catalog.commit_prepared.call_count == 2
+        assert table.prepare_append_tables.call_count == 2
+
+        with patch("millpond.hoglake.HoglakeClient", return_value=client):
+            changed = hoglake.HoglakeSink(_cfg())
+        changed.require_columns(self._TYPES)
+        changed_batch = batch.set_column(
+            batch.schema.get_field_index("inserted_at"),
+            pa.field("inserted_at", pa.timestamp("us", tz="UTC"), nullable=True),
+            pa.array([datetime(2026, 1, 2, tzinfo=UTC)], type=pa.timestamp("us", tz="UTC")),
+        )
+        catalog.commit_prepared.side_effect = [
+            ValidationError(
+                "validation",
+                status_code=422,
+                detail="idempotency_key reused with a different request",
+            )
+        ]
+        with pytest.raises(hoglake.HoglakeSinkError) as held:
+            changed.write(changed_batch, kafka_offsets=offsets, commit_key=key)
+        assert held.value.staged_evidence_changed is True
 
 
 class TestClientCredentialsAuth:
