@@ -380,6 +380,42 @@ def _validate_source_record(record: dict) -> str | None:
     return None
 
 
+def _uuid_value_preserved(original: object, converted: object) -> bool:
+    """Whether Arrow conversion kept the source UUID value exact."""
+    if original is None or converted is None:
+        return original is None and converted is None
+    if isinstance(original, bool) or isinstance(converted, bool):
+        return type(original) is type(converted) and original == converted
+    if isinstance(original, (int, float)) and isinstance(converted, (int, float)):
+        return original == converted
+    return type(original) is type(converted) and original == converted
+
+
+def _filter_unpreserved_uuids(
+    table: pa.Table | None,
+    records: list[dict],
+    payloads: list[str],
+    accepted_indices: list[int],
+    rejections: list[str | None],
+) -> tuple[pa.Table | None, list[str]]:
+    if table is None:
+        return None, []
+    if EVENT_UUID_COLUMN not in table.column_names:
+        return table, payloads
+    converted = table.column(EVENT_UUID_COLUMN).to_pylist()
+    keep: list[int] = []
+    for row, (record, index, converted_value) in enumerate(zip(records, accepted_indices, converted, strict=True)):
+        if EVENT_UUID_COLUMN in record and not _uuid_value_preserved(record[EVENT_UUID_COLUMN], converted_value):
+            rejections[index] = REASON_UNSUPPORTED_PAYLOAD
+            continue
+        keep.append(row)
+    if len(keep) == table.num_rows:
+        return table, payloads
+    if not keep:
+        return None, []
+    return table.take(pa.array(keep, type=pa.int64())), [payloads[i] for i in keep]
+
+
 def _convert_accepted_records(
     records: list[dict],
     payloads: list[str],
@@ -388,7 +424,7 @@ def _convert_accepted_records(
     rejections: list[str | None],
 ) -> tuple[pa.Table | None, list[str]]:
     try:
-        return arrow_converter.convert_records(records, json_text_columns=json_text_columns), payloads
+        table = arrow_converter.convert_records(records, json_text_columns=json_text_columns)
     except Exception:
         good_records: list[dict] = []
         good_payloads: list[str] = []
@@ -405,11 +441,13 @@ def _convert_accepted_records(
         if not good_records:
             return None, []
         try:
-            return arrow_converter.convert_records(good_records, json_text_columns=json_text_columns), good_payloads
+            table = arrow_converter.convert_records(good_records, json_text_columns=json_text_columns)
         except Exception:
             for index in good_indices:
                 rejections[index] = REASON_UNSUPPORTED_PAYLOAD
             return None, []
+        return _filter_unpreserved_uuids(table, good_records, good_payloads, good_indices, rejections)
+    return _filter_unpreserved_uuids(table, records, payloads, accepted_indices, rejections)
 
 
 def _rejection_summary(counts: Mapping[str, int]) -> str:
