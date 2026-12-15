@@ -245,10 +245,20 @@ def _recover_stale_committed_offsets(consumer: Consumer, cfg: Config, partitions
         if tp.offset >= low:
             n_in_retention += 1
             continue
-        # Stale: records at tp.offset are gone from the broker. Commit the
-        # auto.offset.reset target so OFFSET_STORED resolves to something
-        # in-range. Per-partition WARNING so an operator triaging weird lag can
-        # see exactly which partition recovered and from where.
+        # Stale: records at tp.offset are gone from the broker. With the
+        # recovery ledger enabled, advancing over the missing range would
+        # silently skip uncommitted input; stop and require verified recovery
+        # instead of inferring coverage from the reset target.
+        if getattr(cfg, "recovery_state_path", None):
+            raise RuntimeError(
+                f"Committed offset on {tp.topic} [{tp.partition}] is below retention "
+                f"(committed={tp.offset}, low={low}, high={high}); recovery ledger is enabled, "
+                "so checkpoint advancement stops until the missing range is recovered from a "
+                "verified source"
+            )
+        # Commit the auto.offset.reset target so OFFSET_STORED resolves to
+        # something in-range. Per-partition WARNING so an operator triaging
+        # weird lag can see exactly which partition recovered and from where.
         target = high if cfg.auto_offset_reset == "latest" else low
         log.warning(
             "Stale committed offset on %s [%d]: committed=%d, low=%d, high=%d, recovering to %d (%s)",

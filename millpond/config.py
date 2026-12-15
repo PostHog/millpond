@@ -275,6 +275,11 @@ class Config:
     hoglake_auth_audience: str | None = None
     hoglake_auth_token: str | None = None
     hoglake_auth_token_file: str | None = None
+    # Optional durable writer-ledger path. When set, the pod runs the
+    # destination-scoped ownership, commit-reconciliation and checkpoint
+    # path in millpond/recovery.py. Unset preserves the existing at-least-once
+    # behavior; enabling it is an operator decision, not a production default.
+    recovery_state_path: str | None = None
 
     @property
     def hoglake_auth_source(self) -> str:
@@ -1819,6 +1824,7 @@ def load() -> Config:
         service_namespace=os.environ.get("MILLPOND_SERVICE_NAMESPACE", "millpond"),
         service_instance_id=os.environ.get("MILLPOND_SERVICE_INSTANCE_ID") or None,
         service_version=os.environ.get("MILLPOND_SERVICE_VERSION", _default_service_version()),
+        recovery_state_path=os.environ.get("MILLPOND_RECOVERY_STATE_PATH") or None,
     )
 
     log.info(
@@ -1851,6 +1857,8 @@ def load() -> Config:
             "Dual-write VARIANT columns: %s",
             ", ".join(f"{n} -> {n}{VARIANT_COLUMN_SUFFIX}" for n in cfg.variant_columns),
         )
+    if cfg.recovery_state_path is not None:
+        log.info("Writer recovery ledger: %s", cfg.recovery_state_path)
     if cfg.hoglake_variant_on_invalid is not None:
         log.info(
             "Hoglake variant columns: invalid JSON -> %s (MILLPOND_HOGLAKE_VARIANT_ON_INVALID); codec: %s "

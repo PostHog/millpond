@@ -124,6 +124,7 @@ from millpond.config import (
     variant_codec_backend,
 )
 from millpond.config import hoglake_flush_deadline as config_hoglake_flush_deadline
+from millpond.recovery import DestinationScope
 from millpond.sink import SAFE_IDENTIFIER, FlushHeld, check_reserved_collision
 
 log = logging.getLogger(__name__)
@@ -1974,6 +1975,7 @@ class HoglakeSink:
         *,
         kafka_offsets: tuple[tuple[str, int, int, int], ...] | None = None,
         trigger: str | None = None,
+        commit_key: str | None = None,
     ) -> int:
         """Publish `batch` as ONE idempotent commit.
 
@@ -2052,7 +2054,7 @@ class HoglakeSink:
 
         batch = self._stamp_inserted_at(batch)
         table = self._ensure_table(batch.schema)
-        key = self._flush_key(self._table_uuid, kafka_offsets)
+        key = commit_key or self._flush_key(self._table_uuid, kafka_offsets)
         batch = self._evolve_and_align(table, batch)
         # `_evolve_and_align` holds the flush while any change it was held
         # for is not live; past it, every one is in the table.
@@ -2185,6 +2187,69 @@ class HoglakeSink:
         self._discard_prepared("the sink closed before its commit resolved", reason="shutdown")
         self._client.close()
         self._peek_client.close()
+
+    # -- recovery seam ------------------------------------------------------
+
+    def destination_scope(self) -> DestinationScope | None:
+        """Resolve the live table's destination scope without creating anything."""
+        cfg = self._cfg
+        table_uuid = self._table_uuid
+        if table_uuid is None:
+            try:
+                table = _namespace_handle(self._catalog, cfg.hoglake_namespace).table(cfg.hoglake_table)
+            except NotFoundError:
+                return None
+            table_uuid = table.table_uuid
+        return DestinationScope(
+            catalog=f"hoglake:{cfg.hoglake_catalog}:{cfg.hoglake_namespace}:{cfg.hoglake_table}",
+            table_id=table_uuid,
+            generation=table_uuid,
+            stream=cfg.topic,
+        )
+
+    def prepare_scope(self, batch_schema: pa.Schema) -> DestinationScope:
+        """Ensure namespace/table exists and return its destination scope."""
+        self._ensure_table(batch_schema)
+        scope = self.destination_scope()
+        if scope is None:
+            raise HoglakeSinkError("could not resolve hoglake table scope after ensure")
+        return scope
+
+    def commit_key(
+        self,
+        scope: DestinationScope,
+        kafka_offsets: tuple[tuple[str, int, int, int], ...] | None,
+    ) -> str | None:
+        if not kafka_offsets:
+            return None
+        return self._flush_key(scope.generation, kafka_offsets)
+
+    def reconcile_commit(self, scope: DestinationScope, attempt) -> str:
+        """Look up a durable hoglake commit receipt for an outstanding flush.
+
+        A 200 is committed; a 404 is not committed ONLY under the
+        scale-through-zero handoff this milestone assumes (old owners have
+        stopped).  A server without ``idempotent-append-v1`` cannot answer,
+        so the outcome stays unknown and the replacement writer waits.
+        """
+        key = attempt.commit_key
+        if key is None:
+            return "unknown"
+        caps = tuple(getattr(getattr(self._catalog, "info", None), "capabilities", ()) or ())
+        if "idempotent-append-v1" not in caps:
+            return "unknown"
+        from urllib.parse import quote
+
+        path = f"/catalogs/{quote(self._cfg.hoglake_catalog, safe='')}/commit/receipts/{quote(key, safe='')}"
+        try:
+            self._client._request("GET", path)
+            return "committed"
+        except NotFoundError:
+            return "not_committed"
+        except HoglakeError as e:
+            if e.status_code in (400,):
+                raise
+            return "unknown"
 
     # -- retry policy (read by main._write_with_retry) ---------------------
 

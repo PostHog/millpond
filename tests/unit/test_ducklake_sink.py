@@ -111,17 +111,18 @@ class TestDuckLakeSinkClose:
 
 
 class TestDuckLakeSinkTakesNoFlushIdentity:
-    """The hoglake sink takes per-call keywords (`kafka_offsets`, and now
-    `trigger`, which it writes into the snapshot's commit message). This
-    one takes the batch alone, and `main._sink_write_kwargs` sends it
-    nothing — a DuckLake pod must be unaffected by either keyword.
+    """The hoglake sink takes per-call keywords (`kafka_offsets`, `trigger`,
+    and the recovery `commit_key`). DuckLake takes only the optional
+    `commit_key` used by the recovery ledger to write an atomic commit
+    receipt; without recovery `main._sink_write_kwargs` sends it nothing.
     """
 
-    def test_write_accepts_the_batch_alone(self):
+    def test_write_accepts_the_batch_and_optional_commit_key(self):
         import inspect
 
         params = list(inspect.signature(DuckLakeSink.write).parameters)
-        assert params == ["self", "batch"]
+        assert params == ["self", "batch", "commit_key"]
+        assert inspect.signature(DuckLakeSink.write).parameters["commit_key"].default is None
 
     def test_an_unexpected_keyword_would_be_a_type_error(self):
         # Stated rather than assumed: if this ever stops raising, the

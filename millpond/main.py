@@ -4,6 +4,7 @@ import random
 import signal
 import sys
 import time
+import uuid
 from importlib.metadata import PackageNotFoundError, version
 
 import pyarrow as pa
@@ -19,6 +20,9 @@ from millpond import (
     logging_config,
     metrics,
     server,
+)
+from millpond import (
+    recovery as recovery_mod,
 )
 from millpond import sink as sink_mod
 
@@ -934,7 +938,13 @@ def _write_with_retry(
             time.sleep(delay)
 
 
-def _sink_write_kwargs(cfg, offsets: dict[tuple[str, int], tuple[int, int]], trigger: str = "unknown") -> dict:
+def _sink_write_kwargs(
+    cfg,
+    offsets: dict[tuple[str, int], tuple[int, int]],
+    trigger: str = "unknown",
+    *,
+    commit_key: str | None = None,
+) -> dict:
     """Per-call arguments for backends that need to know WHICH batch this
     is, not only what is in it.
 
@@ -971,9 +981,14 @@ def _sink_write_kwargs(cfg, offsets: dict[tuple[str, int], tuple[int, int]], tri
     `final-iceberg`.
     """
     if cfg.destination != "hoglake":
-        return {}
+        if commit_key is None:
+            return {}
+        return {"commit_key": commit_key}
     flushed = tuple(sorted((topic, partition, first, last) for (topic, partition), (first, last) in offsets.items()))
-    return {"kafka_offsets": flushed, "trigger": trigger}
+    kwargs = {"kafka_offsets": flushed, "trigger": trigger}
+    if commit_key is not None:
+        kwargs["commit_key"] = commit_key
+    return kwargs
 
 
 def _flush(
@@ -986,24 +1001,48 @@ def _flush(
     offsets,
     elapsed,
     trigger="time",
+    *,
+    recovery=None,
 ):
     """Write to the sink, commit offsets, update metrics."""
     consolidated = _apply_sort(consolidated, cfg)
+
+    attempt = None
+    commit_key = None
+    if recovery is not None:
+        recovery.ensure_bound(sink, consolidated.schema)
+        ranges = tuple((topic, partition, first, last) for (topic, partition), (first, last) in sorted(offsets.items()))
+        commit_key_fn = getattr(sink, "commit_key", None)
+        if commit_key_fn is not None:
+            commit_key = commit_key_fn(recovery.scope, ranges)
+        if commit_key is None:
+            commit_key = recovery_mod.derive_commit_key(recovery.scope, ranges)
+        attempt = recovery.begin_flush(ranges, commit_key=commit_key)
+        commit_key = attempt.commit_key or commit_key
 
     t0 = time.monotonic()
     records_written = _write_with_retry(
         sink,
         consolidated,
         destination=cfg.destination,
-        write_kwargs=_sink_write_kwargs(cfg, offsets, trigger),
+        write_kwargs=_sink_write_kwargs(cfg, offsets, trigger, commit_key=commit_key),
     )
     write_duration = time.monotonic() - t0
 
-    # Commit offsets synchronously — at-least-once requires knowing commit succeeded
-    tp_offsets = [
-        TopicPartition(topic, partition, last + 1)  # +1: committed offset is next-to-fetch
-        for (topic, partition), (_first, last) in offsets.items()
-    ]
+    if recovery is not None:
+        recovery.commit_flush(attempt)
+        tp_offsets = []
+        for topic, partition in sorted(offsets):
+            recovery.advance_checkpoint(topic, partition)
+            checkpoint = recovery.checkpoint(topic, partition)
+            if checkpoint is not None:
+                tp_offsets.append(TopicPartition(topic, partition, checkpoint.committed_offset))
+    else:
+        # Commit offsets synchronously — at-least-once requires knowing commit succeeded
+        tp_offsets = [
+            TopicPartition(topic, partition, last + 1)  # +1: committed offset is next-to-fetch
+            for (topic, partition), (_first, last) in offsets.items()
+        ]
     for attempt in range(_COMMIT_MAX_RETRIES):
         try:
             kafka.commit(offsets=tp_offsets, asynchronous=False)
@@ -1094,6 +1133,69 @@ def _update_lag_metrics(kafka, admin, tp_offsets, auto_offset_reset):
         metrics.consumer_lag.labels(partition=str(partition)).set(max(0, high - position))
 
 
+def _seed_recovery_checkpoints(recovery, kafka) -> None:
+    """Align Kafka committed offsets with the durable writer ledger at startup."""
+    if recovery is None or recovery.token is None:
+        return
+    try:
+        assigned = kafka.assignment()
+    except Exception:
+        log.warning("Recovery ledger: could not read Kafka assignment; skipping checkpoint seed", exc_info=True)
+        return
+    if not assigned:
+        return
+    try:
+        committed = kafka.committed(assigned, timeout=10)
+    except Exception:
+        log.warning("Recovery ledger: could not read Kafka committed offsets; skipping seed", exc_info=True)
+        committed = []
+    committed_by_key = {}
+    for tp in committed:
+        if getattr(tp, "error", None) is None and tp.offset >= 0:
+            committed_by_key[(tp.topic, tp.partition)] = tp.offset
+            try:
+                recovery.initialize_checkpoint(tp.topic, tp.partition, start_offset=tp.offset)
+            except Exception:
+                log.warning(
+                    "Recovery ledger: could not initialize checkpoint for %s[%d]",
+                    tp.topic,
+                    tp.partition,
+                    exc_info=True,
+                )
+    for tp in assigned:
+        try:
+            if recovery.checkpoint(tp.topic, tp.partition) is not None:
+                recovery.advance_checkpoint(tp.topic, tp.partition)
+        except Exception:
+            log.warning(
+                "Recovery ledger: could not advance checkpoint for %s[%d]",
+                tp.topic,
+                tp.partition,
+                exc_info=True,
+            )
+    ledger_offsets = recovery.checkpoint_offsets()
+    to_commit = []
+    for tp in assigned:
+        ledger_offset = ledger_offsets.get((tp.topic, tp.partition))
+        if ledger_offset is None:
+            continue
+        kafka_offset = committed_by_key.get((tp.topic, tp.partition), -1)
+        if kafka_offset > ledger_offset:
+            raise RuntimeError(
+                f"Kafka committed offset {kafka_offset} on {tp.topic} [{tp.partition}] is ahead of the "
+                f"recovery ledger checkpoint {ledger_offset}; coverage is uncertain, refusing to skip "
+                "the unproven range"
+            )
+        if ledger_offset > kafka_offset:
+            to_commit.append(TopicPartition(tp.topic, tp.partition, ledger_offset))
+    if to_commit:
+        try:
+            kafka.commit(offsets=to_commit, asynchronous=False)
+            log.info("Recovery ledger: advanced %d Kafka offset(s) to durable checkpoints", len(to_commit))
+        except Exception:
+            log.warning("Recovery ledger: could not commit recovered offsets to Kafka", exc_info=True)
+
+
 def main():
     logging_config.setup_stdout()
     try:
@@ -1109,6 +1211,7 @@ def main():
     kafka = None
     logger_provider = None
     include_source = None
+    recovery = None
 
     cfg = config.load()
     # metrics.init() FIRST so a failure in OTLP setup (DNS lookup at
@@ -1146,9 +1249,23 @@ def main():
         # benefit when the restart path already handles offset replay correctly.
         sink = sink_mod.make_sink(cfg)
         log.info("Sink ready: destination=%s table=%s", cfg.destination, cfg.table_label)
+        if cfg.recovery_state_path:
+            recovery = recovery_mod.RecoveryController.open(
+                cfg.recovery_state_path,
+                sink,
+                owner_id=f"{cfg.table_label}-{cfg.ordinal}-{uuid.uuid4().hex}",
+            )
+            if recovery.scope is not None:
+                log.info(
+                    "Recovery ledger ready: scope=%s generation=%s",
+                    recovery.scope.key[:12],
+                    recovery.token.generation if recovery.token is not None else None,
+                )
         kafka = consumer.create(cfg)
         lag_admin = consumer.make_admin_client(cfg)
         log.info("Kafka consumer created, partitions assigned")
+        if recovery is not None:
+            _seed_recovery_checkpoints(recovery, kafka)
         backpressure.init(cfg.consume_batch_size)
 
         # Include-values source: what the filter reads each batch. In
@@ -1204,6 +1321,7 @@ def main():
 
             if msgs:
                 values = []
+                delivered: list[tuple[str, int, int]] = []
                 for msg in msgs:
                     if msg.error():
                         metrics.errors_total.labels(type="kafka").inc()
@@ -1216,6 +1334,9 @@ def main():
                         offset = msg.offset()
                         first, last = offsets.get(key, (offset, offset))
                         offsets[key] = (min(first, offset), max(last, offset))
+                        if recovery is not None:
+                            recovery.record_delivery(msg.topic(), msg.partition(), offset)
+                            delivered.append((msg.topic(), msg.partition(), offset))
 
                 if values:
                     skipped = 0
@@ -1232,6 +1353,9 @@ def main():
                             metrics.pending_bytes.set(pending_bytes)
                     else:
                         skipped = len(values)
+                        if recovery is not None and recovery.token is not None:
+                            for topic, partition, offset in delivered:
+                                recovery.record_outside_selection(topic, partition, offset, reason="json_parse")
 
                     if skipped > 0:
                         metrics.records_skipped_total.labels(reason="json_parse").inc(skipped)
@@ -1265,6 +1389,7 @@ def main():
                         offsets,
                         elapsed,
                         trigger,
+                        recovery=recovery,
                     )
                 except sink_mod.FlushHeld as held:
                     # Nothing published, nothing committed: keep the
@@ -1336,6 +1461,7 @@ def main():
                     offsets,
                     elapsed,
                     "final",
+                    recovery=recovery,
                 )
             except Exception:
                 log.exception("Final flush failed — data safe in Kafka, will replay on restart")
@@ -1348,6 +1474,11 @@ def main():
                 kafka.close()
             except Exception:
                 log.exception("Kafka consumer close failed")
+        if recovery is not None:
+            try:
+                recovery.close()
+            except Exception:
+                log.exception("Recovery ledger close failed")
         if sink is not None:
             try:
                 sink.close()
