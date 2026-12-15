@@ -1444,6 +1444,75 @@ class TestPublishedCopyCredit:
         assert ctrl.checkpoint("events", 0).committed_offset == 11
         ctrl.close()
 
+    def test_expired_sibling_exclusion_in_planned_loop_keeps_published_proof(self, tmp_path):
+        clock = _Clock(100.0)
+        scope = _scope()
+        path = tmp_path / "state.db"
+        ledger = RecoveryLedger(path, now=clock)
+        token = ledger.acquire(scope, "w1")
+        ledger.record_delivery(token, "events", 0, 10, ["c1", "c2"])
+        planned = [PublishedCopy("events", 0, 10, "c1"), PublishedCopy("events", 0, 10, "c2")]
+        key = derive_commit_key(scope, [("events", 0, 10, 10)], planned_copies=planned)
+        attempt = ledger.begin_flush(
+            token,
+            [("events", 0, 10, 10)],
+            commit_key=key,
+            planned_copies=planned,
+            exact=True,
+        )
+        ledger.mark_submitted(token, attempt)
+        selection = SealedSelection(
+            "rev-1",
+            team_id=7,
+            copy_ids=frozenset({"c1"}),
+            cutoff_us=50,
+            expires_at=110.0,
+        )
+        ledger.record_verified_exclusion(
+            token,
+            "events",
+            0,
+            10,
+            "c1",
+            selection,
+            team_id=7,
+            source_clock_us=50,
+            source_clock_present=True,
+        )
+        clock.value = 111.0
+        ledger.close()
+
+        ledger2 = RecoveryLedger(path, now=clock)
+        token2 = ledger2.acquire(scope, "w2")
+        ledger2.mark_committed(token2, attempt, published_copies=[planned[1]])
+        assert ledger2.is_committed(scope, "events", 0, 10)
+        assert ledger2.advance_checkpoint(token2, "events", 0) == 10
+        rows = ledger2._conn.execute(
+            "SELECT copy_id, outcome FROM outcomes WHERE scope_key = ? ORDER BY copy_id",
+            (scope.key,),
+        ).fetchall()
+        assert rows == [("c1", "excluded"), ("c2", "committed")]
+        fresh = SealedSelection(
+            "rev-2",
+            team_id=7,
+            copy_ids=frozenset({"c1"}),
+            cutoff_us=60,
+            expires_at=200.0,
+        )
+        ledger2.record_verified_exclusion(
+            token2,
+            "events",
+            0,
+            10,
+            "c1",
+            fresh,
+            team_id=7,
+            source_clock_us=50,
+            source_clock_present=True,
+        )
+        assert ledger2.advance_checkpoint(token2, "events", 0) == 11
+        ledger2.close()
+
     def test_non_exact_attempt_cannot_be_committed(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
         token = ledger.acquire(_scope(), "w1")
