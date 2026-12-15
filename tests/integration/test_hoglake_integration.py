@@ -5510,6 +5510,11 @@ class TestStagedRecoveryLive:
                 "query_watermarks",
                 lambda admin, tps: {0: (0, 150)},
             )
+            monkeypatch.setattr(
+                main_module.consumer,
+                "resolve_stream_identity",
+                lambda admin, topic: "stream-incarnation-a",
+            )
             positions = main_module._seed_recovery_checkpoints(restarted, kafka, cfg, MagicMock())
             assert positions == {(topic, 0): 100}
             seeded_commit = kafka.commit.call_args.kwargs["offsets"]

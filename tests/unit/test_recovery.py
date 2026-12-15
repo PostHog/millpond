@@ -627,7 +627,6 @@ class TestCheckpointRecovery:
             ledger._conn,
             scope.key,
             "events",
-            0,
             f"committed-copy:events:0:{tip}:{deterministic_copy_id('events', 0, tip)}",
             deterministic_copy_id("events", 0, tip),
         )
@@ -1563,6 +1562,32 @@ class TestSeedRecoveryCheckpoints:
         committed = kafka.commits[0][0]
         assert [(tp.topic, tp.partition, tp.offset) for tp in committed] == [("events", 0, 11)]
         assert [(tp.topic, tp.partition, tp.offset) for tp in kafka.seeks] == [("events", 0, 11)]
+        ctrl.close()
+
+    def test_operator_initialized_checkpoint_preserves_existing_group_progress(self, tmp_path):
+        expected = "kafka:cluster-A:events:topic-old"
+        sink = _FakeSink(_scope())
+        ctrl = RecoveryController.open(
+            tmp_path / "state.db",
+            sink,
+            "cutover",
+            reconcile_wait_s=0,
+            stream_identity=expected,
+        )
+        ctrl.initialize_checkpoint("events", 0, start_offset=100)
+        assigned = [TopicPartition("events", 0)]
+        kafka = _FakeKafka(assigned, [TopicPartition("events", 0, 100)])
+        cfg = MagicMock()
+        cfg.auto_offset_reset = "earliest"
+        admin = MagicMock()
+        with (
+            patch("millpond.main.consumer.query_watermarks", return_value={0: (0, 150)}),
+            patch("millpond.main.consumer.resolve_stream_identity", return_value=expected),
+        ):
+            positions = _seed_recovery_checkpoints(ctrl, kafka, cfg, admin)
+        assert positions == {("events", 0): 100}
+        assert kafka.commits == []
+        assert [(tp.topic, tp.partition, tp.offset) for tp in kafka.seeks] == [("events", 0, 100)]
         ctrl.close()
 
     def test_seeks_without_commit_when_offsets_match(self, tmp_path):
