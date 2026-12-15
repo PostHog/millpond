@@ -5436,17 +5436,28 @@ class TestStagedSink:
         )
         assert batch.table is not None
         replacement = None
-        original_reconcile = inner.reconcile_staged_receipt
+        original_reconcile = inner.reconcile_staged_receipt_with_evidence
 
-        def replace_during_probe(commit_key, *, expected_table_uuid=None):
+        def replace_during_probe(
+            commit_key,
+            batch,
+            *,
+            expected_table_uuid=None,
+            staged_evidence_digest=None,
+        ):
             nonlocal replacement
             old_info = _table(client, cfg).info(totals=False)
             ns = client.catalog(cfg.hoglake_catalog).namespace(cfg.hoglake_namespace)
             ns.table(cfg.hoglake_table).drop(**_EXTERNAL_DROP)
             replacement = ns.create_table(cfg.hoglake_table, columns_to_arrow_schema(old_info.columns))
-            return original_reconcile(commit_key, expected_table_uuid=expected_table_uuid)
+            return original_reconcile(
+                commit_key,
+                batch,
+                expected_table_uuid=expected_table_uuid,
+                staged_evidence_digest=staged_evidence_digest,
+            )
 
-        monkeypatch.setattr(inner, "reconcile_staged_receipt", replace_during_probe)
+        monkeypatch.setattr(inner, "reconcile_staged_receipt_with_evidence", replace_during_probe)
         kafka = MagicMock()
         try:
             with pytest.raises(staged.StagingGenerationHeld):

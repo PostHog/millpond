@@ -2834,6 +2834,49 @@ class HoglakeSink:
             )
             self.reset_caches()
             return None
+        if self._prepared_evidence_digest is not None:
+            evidence_status, stored, _manifest = self._published_evidence_details(key)
+            if evidence_status == "forbidden":
+                raise HoglakeSinkError(
+                    "staged recovery requires commit-receipt and snapshot evidence read permission: the destination "
+                    "credential was refused the receipt or snapshot route. Append-only table tokens do not grant "
+                    "those reads; use a credential permitted to read commit receipts for staged recovery.",
+                    staged_evidence_changed=True,
+                )
+            if evidence_status == "unavailable":
+                raise HoglakeSinkError(
+                    f"could not verify stored staged publication evidence for idempotency key {key}; "
+                    "retaining prepared state and refusing to advance offsets",
+                    staged_evidence_changed=True,
+                )
+            if evidence_status != "ok" or stored is None:
+                raise HoglakeSinkError(
+                    "stored staged publication evidence is unavailable; refusing to acknowledge the existing receipt",
+                    staged_evidence_changed=True,
+                )
+            if stored != self._prepared_evidence_digest:
+                raise HoglakeSinkError(
+                    "stored staged publication evidence does not match this prepared payload; "
+                    "refusing to acknowledge the existing receipt",
+                    staged_evidence_changed=True,
+                )
+            after_evidence_uuid = self._live_destination_table_uuid()
+            if after_evidence_uuid is None:
+                raise HoglakeSinkError(
+                    "live destination table is missing; refusing to confirm prepared receipt for "
+                    f"idempotency key {key}",
+                    retryable=True,
+                )
+            if after_evidence_uuid != live_uuid:
+                log.warning(
+                    "Live destination table changed from %s to %s after checking prepared receipt evidence for "
+                    "idempotency key %s; refusing to confirm it",
+                    live_uuid,
+                    after_evidence_uuid,
+                    key,
+                )
+                self.reset_caches()
+                return None
         rows = self._prepared_rows
         self._observe_variant_rows()
         self._book_skipped()
