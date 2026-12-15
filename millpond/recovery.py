@@ -618,6 +618,30 @@ def _validate_already_handled_plan(
             raise ValueError(f"already-handled copy {duplicate!r} is outside flush attempt ranges")
 
 
+def _require_attempt_matches_stored(
+    attempt: FlushAttempt,
+    ranges: tuple[OffsetRange, ...],
+    planned: tuple[PublishedCopy, ...],
+    stored_key: str | None,
+    *,
+    exact: bool,
+    staged_plan: tuple[StagedPlanCopy, ...] = (),
+    handled: tuple[tuple[PublishedCopy, PublishedCopy], ...] = (),
+) -> None:
+    if (
+        _normalize_ranges(attempt.ranges) != ranges
+        or _normalize_published_copies(attempt.planned_copies) != planned
+        or _normalize_staged_plan(attempt.staged_plan) != staged_plan
+        or _normalize_already_handled_copies(attempt.already_handled_copies) != handled
+        or attempt.commit_key != stored_key
+        or bool(attempt.exact) != exact
+    ):
+        raise OutcomeConflictError(
+            f"flush attempt {attempt.flush_id} callback does not match the stored submission plan; "
+            "refusing to mark a superseded or different attempt"
+        )
+
+
 def _offset_spans(offsets: Iterable[int]) -> list[tuple[int, int]]:
     if isinstance(offsets, range):
         if len(offsets) == 0:
@@ -823,6 +847,9 @@ class RecoveryLedger:
                 CREATE INDEX IF NOT EXISTS outcomes_excluded_expiry
                     ON outcomes(scope_key, topic, partition_id, expires_at)
                     WHERE outcome = 'excluded';
+                CREATE INDEX IF NOT EXISTS outcomes_already_handled_reason
+                    ON outcomes(scope_key, reason)
+                    WHERE outcome = 'already_handled';
                 CREATE TABLE IF NOT EXISTS checkpoints (
                     scope_key TEXT NOT NULL,
                     topic TEXT NOT NULL,
@@ -1466,8 +1493,9 @@ class RecoveryLedger:
         with self._tx() as conn:
             self._require_owner(conn, token)
             row = conn.execute(
-                "SELECT state, exact, ranges_json, planned_copies_json, already_handled_copies_json, "
-                "staged_plan_json FROM flushes WHERE flush_id = ? AND scope_key = ?",
+                "SELECT state, exact, ranges_json, planned_copies_json, staged_plan_json, "
+                "already_handled_copies_json, commit_key FROM flushes "
+                "WHERE flush_id = ? AND scope_key = ?",
                 (attempt.flush_id, token.scope.key),
             ).fetchone()
             if row is None:
@@ -1478,15 +1506,31 @@ class RecoveryLedger:
             for stored_range in stored_ranges:
                 ranges_by_partition.setdefault((stored_range.topic, stored_range.partition), []).append(stored_range)
             stored_plan = _normalize_published_copies(json.loads(row[3] or "[]"))
+            stored_staged_plan = _normalize_staged_plan(json.loads(row[4] or "[]"))
             stored_handled = _normalize_already_handled_copies(
                 [
                     (PublishedCopy.from_wire(pair[0]), PublishedCopy.from_wire(pair[1]))
-                    for pair in json.loads(row[4] or "[]")
+                    for pair in json.loads(row[5] or "[]")
                 ]
             )
-            stored_staged_plan = _normalize_staged_plan(json.loads(row[5] or "[]"))
+            stored_key = row[6]
             _validate_staged_plan_projection(stored_staged_plan, stored_plan)
             _validate_already_handled_plan(stored_handled, stored_plan, stored_ranges, staged_plan=stored_staged_plan)
+            _require_attempt_matches_stored(
+                attempt,
+                stored_ranges,
+                stored_plan,
+                stored_key,
+                exact=exact,
+                staged_plan=stored_staged_plan,
+                handled=stored_handled,
+            )
+            plan_identities = [(c.topic, c.partition, c.offset, c.copy_id) for c in stored_plan]
+            if len(plan_identities) != len(set(plan_identities)):
+                raise UnsupportedRecoveryTransformError(
+                    f"flush attempt {attempt.flush_id} publication plan contains duplicate copy identities; "
+                    "refusing to credit it"
+                )
             if state == "aborted":
                 raise ValueError(f"flush attempt {attempt.flush_id} was aborted")
             if state == "unproven":
@@ -1752,17 +1796,15 @@ class RecoveryLedger:
             stored_key = row[6]
             _validate_staged_plan_projection(staged_plan, planned)
             _validate_already_handled_plan(handled, planned, ranges, staged_plan=staged_plan)
-            if (
-                _normalize_ranges(attempt.ranges) != ranges
-                or _normalize_published_copies(attempt.planned_copies) != planned
-                or _normalize_staged_plan(attempt.staged_plan) != staged_plan
-                or _normalize_already_handled_copies(attempt.already_handled_copies) != handled
-                or attempt.commit_key != stored_key
-            ):
-                raise OutcomeConflictError(
-                    f"flush attempt {attempt.flush_id} callback does not match the stored submission plan; "
-                    "refusing to mark a superseded or different attempt"
-                )
+            _require_attempt_matches_stored(
+                attempt,
+                ranges,
+                planned,
+                stored_key,
+                exact=exact,
+                staged_plan=staged_plan,
+                handled=handled,
+            )
             if not exact:
                 raise UnsupportedRecoveryTransformError(
                     f"flush attempt {attempt.flush_id} was not recorded as an exact row-preserving flush; "
@@ -1773,6 +1815,12 @@ class RecoveryLedger:
             if state != STATE_PREPARING:
                 raise ValueError(f"flush attempt {attempt.flush_id} is already {state}")
             self._require_planned_copies_finalizable(conn, token.scope.key, planned)
+            plan_identities = [(c.topic, c.partition, c.offset, c.copy_id) for c in planned]
+            if len(plan_identities) != len(set(plan_identities)):
+                raise UnsupportedRecoveryTransformError(
+                    f"flush attempt {attempt.flush_id} submitted copy plan contains duplicate copy identities; "
+                    "refusing to submit"
+                )
             if staged_plan:
                 if not isinstance(stored_key, str) or not stored_key:
                     raise UnsupportedRecoveryTransformError(
@@ -1794,10 +1842,6 @@ class RecoveryLedger:
                         unmatched.discard(key)
                         continue
                     if self._has_non_commit_outcome(conn, token.scope.key, topic, partition, offset, copy_id, now):
-                        continue
-                    if self._has_expired_exclusion_outcome(
-                        conn, token.scope.key, topic, partition, offset, copy_id, now
-                    ):
                         continue
                     raise UnsupportedRecoveryTransformError(
                         f"delivery {topic}:{partition}:{offset} copy {copy_id!r} is omitted from the exact "
@@ -1839,17 +1883,40 @@ class RecoveryLedger:
         with self._tx() as conn:
             self._require_owner(conn, token)
             row = conn.execute(
-                "SELECT state FROM flushes WHERE flush_id = ? AND scope_key = ?",
+                "SELECT state, exact, ranges_json, planned_copies_json, staged_plan_json, "
+                "already_handled_copies_json, commit_key FROM flushes "
+                "WHERE flush_id = ? AND scope_key = ?",
                 (attempt.flush_id, token.scope.key),
             ).fetchone()
             if row is None:
                 raise ValueError(f"unknown flush attempt {attempt.flush_id}")
-            if row[0] in {"committed", "aborted"}:
-                raise ValueError(f"flush attempt {attempt.flush_id} is already {row[0]}")
-            if row[0] == "unproven":
+            state, exact = row[0], bool(row[1])
+            ranges = tuple(OffsetRange.from_wire(x) for x in json.loads(row[2]))
+            planned = _normalize_published_copies(json.loads(row[3] or "[]"))
+            staged_plan = _normalize_staged_plan(json.loads(row[4] or "[]"))
+            handled = _normalize_already_handled_copies(
+                [
+                    (PublishedCopy.from_wire(pair[0]), PublishedCopy.from_wire(pair[1]))
+                    for pair in json.loads(row[5] or "[]")
+                ]
+            )
+            _validate_staged_plan_projection(staged_plan, planned)
+            _validate_already_handled_plan(handled, planned, ranges, staged_plan=staged_plan)
+            _require_attempt_matches_stored(
+                attempt,
+                ranges,
+                planned,
+                row[6],
+                exact=exact,
+                staged_plan=staged_plan,
+                handled=handled,
+            )
+            if state in {"committed", "aborted"}:
+                raise ValueError(f"flush attempt {attempt.flush_id} is already {state}")
+            if state == "unproven":
                 return
-            if row[0] not in _OPEN_FLUSH_STATES:
-                raise ValueError(f"flush attempt {attempt.flush_id} has invalid state {row[0]!r}")
+            if state not in _OPEN_FLUSH_STATES:
+                raise ValueError(f"flush attempt {attempt.flush_id} has invalid state {state!r}")
             conn.execute(
                 "UPDATE flushes SET state = 'unproven', resolved_at = ? WHERE flush_id = ?",
                 (now, attempt.flush_id),
@@ -1866,18 +1933,41 @@ class RecoveryLedger:
         with self._tx() as conn:
             self._require_owner(conn, token)
             row = conn.execute(
-                "SELECT state FROM flushes WHERE flush_id = ? AND scope_key = ?",
+                "SELECT state, exact, ranges_json, planned_copies_json, staged_plan_json, "
+                "already_handled_copies_json, commit_key FROM flushes "
+                "WHERE flush_id = ? AND scope_key = ?",
                 (attempt.flush_id, token.scope.key),
             ).fetchone()
             if row is None:
                 raise ValueError(f"unknown flush attempt {attempt.flush_id}")
-            if row[0] == "committed":
+            state, exact = row[0], bool(row[1])
+            ranges = tuple(OffsetRange.from_wire(x) for x in json.loads(row[2]))
+            planned = _normalize_published_copies(json.loads(row[3] or "[]"))
+            staged_plan = _normalize_staged_plan(json.loads(row[4] or "[]"))
+            handled = _normalize_already_handled_copies(
+                [
+                    (PublishedCopy.from_wire(pair[0]), PublishedCopy.from_wire(pair[1]))
+                    for pair in json.loads(row[5] or "[]")
+                ]
+            )
+            _validate_staged_plan_projection(staged_plan, planned)
+            _validate_already_handled_plan(handled, planned, ranges, staged_plan=staged_plan)
+            _require_attempt_matches_stored(
+                attempt,
+                ranges,
+                planned,
+                row[6],
+                exact=exact,
+                staged_plan=staged_plan,
+                handled=handled,
+            )
+            if state == "committed":
                 raise ValueError(f"flush attempt {attempt.flush_id} is already committed")
-            if row[0] == "aborted":
+            if state == "aborted":
                 return
-            if row[0] in {STATE_UNCERTAIN, "unproven"} and not verified_not_committed:
+            if state in {STATE_UNCERTAIN, "unproven"} and not verified_not_committed:
                 raise OutcomeConflictError(
-                    f"flush attempt {attempt.flush_id} is {row[0]}; only a definitive "
+                    f"flush attempt {attempt.flush_id} is {state}; only a definitive "
                     "reconciliation outcome may abort it"
                 )
             conn.execute(
@@ -2869,6 +2959,24 @@ class RecoveryLedger:
               )
             """,
             (scope_key, topic, partition, scope_key, topic, partition, committed_offset, now, now),
+        )
+        conn.execute(
+            """
+            DELETE FROM outcomes
+            WHERE scope_key = ? AND topic = ? AND partition_id = ?
+              AND offset_value < ? AND outcome = 'excluded'
+              AND expires_at IS NOT NULL AND expires_at <= ?
+              AND EXISTS (
+                  SELECT 1 FROM outcomes o
+                  WHERE o.scope_key = outcomes.scope_key
+                    AND o.topic = outcomes.topic
+                    AND o.partition_id = outcomes.partition_id
+                    AND o.offset_value = outcomes.offset_value
+                    AND o.outcome = 'excluded'
+                    AND (o.expires_at IS NULL OR o.expires_at > ?)
+              )
+            """,
+            (scope_key, topic, partition, committed_offset, now, now),
         )
         conn.execute(
             """

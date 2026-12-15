@@ -1301,6 +1301,39 @@ class TestCheckpointRecovery:
         assert ledger._conn.execute("SELECT count(*) FROM committed_copies").fetchone()[0] == 0
         ledger.close()
 
+    def test_expired_exclusion_with_live_sibling_is_pruned(self, tmp_path):
+        clock = _Clock(100.0)
+        ledger = RecoveryLedger(tmp_path / "state.db", now=clock)
+        token = ledger.acquire(_scope(), "w1")
+        ledger.record_delivery(token, "events", 0, 0, ["c1", "c2"])
+        temporary = SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=50, expires_at=200.0)
+        ledger.record_verified_exclusion(
+            token, "events", 0, 0, "c1", temporary, team_id=7, source_clock_us=50, source_clock_present=True
+        )
+        permanent = SealedSelection("purge-1", team_id=7, permanent=True)
+        ledger.record_verified_exclusion(
+            token,
+            "events",
+            0,
+            0,
+            "c2",
+            permanent,
+            team_id=7,
+            source_clock_us=None,
+            source_clock_present=False,
+        )
+        assert ledger.advance_checkpoint(token, "events", 0) == 1
+        clock.value = 201.0
+        ledger.record_delivery(token, "events", 0, 1, ["c3"])
+        _mark_committed(ledger, token, "events", 0, 1, "c3")
+        assert ledger.advance_checkpoint(token, "events", 0) == 2
+        rows = ledger._conn.execute(
+            "SELECT copy_id, outcome FROM outcomes WHERE offset_value = 0 ORDER BY copy_id"
+        ).fetchall()
+        assert rows == [("c2", "excluded")]
+        assert ledger._conn.execute("SELECT count(*) FROM deliveries WHERE offset_value = 0").fetchone()[0] == 1
+        ledger.close()
+
 
 class TestVerifiedExclusions:
     def test_sealed_selection_matches_team_copy_and_cutoff(self):
@@ -1751,6 +1784,10 @@ class TestPublishedCopyCredit:
         ledger.mark_submitted(token, new)
         with pytest.raises(OutcomeConflictError, match="does not match the stored submission plan"):
             ledger.mark_submitted(token, old)
+        with pytest.raises(OutcomeConflictError, match="does not match the stored submission plan"):
+            ledger.mark_aborted(token, old, verified_not_committed=True)
+        with pytest.raises(OutcomeConflictError, match="does not match the stored submission plan"):
+            ledger.mark_unproven(token, old)
         state, key = ledger._conn.execute(
             "SELECT state, commit_key FROM flushes WHERE flush_id = ?", (old.flush_id,)
         ).fetchone()
@@ -1848,6 +1885,55 @@ class TestPublishedCopyCredit:
         ledger.mark_submitted(token, attempt)
         ledger.mark_committed(token, attempt, published_copies=[kept])
         assert ledger.is_committed(scope, "events", 0, 10)
+        ledger.close()
+
+    def test_mark_submitted_rejects_expired_exclusion_for_omitted_copy(self, tmp_path):
+        clock = _Clock(100.0)
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db", now=clock)
+        token = ledger.acquire(scope, "w1")
+        kept = _copy("events", 0, 10, "c2")
+        ledger.record_delivery(token, "events", 0, 10, ["c1", "c2"])
+        selection = SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=100, expires_at=110.0)
+        ledger.record_verified_exclusion(
+            token,
+            "events",
+            0,
+            10,
+            "c1",
+            selection,
+            team_id=7,
+            source_clock_us=50,
+            source_clock_present=True,
+        )
+        ranges = [("events", 0, 10, 10)]
+        key = derive_commit_key(scope, ranges, planned_copies=[kept])
+        attempt = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=[kept], exact=True)
+        clock.value = 111.0
+        with pytest.raises(UnsupportedRecoveryTransformError, match="omitted from the exact submitted copy set"):
+            ledger.mark_submitted(token, attempt)
+        assert (
+            ledger._conn.execute("SELECT state FROM flushes WHERE flush_id = ?", (attempt.flush_id,)).fetchone()[0]
+            == "preparing"
+        )
+        ledger.close()
+
+    def test_mark_submitted_rejects_duplicate_planned_copy_identity(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(scope, "w1")
+        copy = _copy("events", 0, 10, "c1")
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        ranges = [("events", 0, 10, 10)]
+        planned = [copy, copy]
+        key = derive_commit_key(scope, ranges, planned_copies=planned)
+        attempt = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=planned, exact=True)
+        with pytest.raises(UnsupportedRecoveryTransformError, match="duplicate copy identities"):
+            ledger.mark_submitted(token, attempt)
+        assert (
+            ledger._conn.execute("SELECT state FROM flushes WHERE flush_id = ?", (attempt.flush_id,)).fetchone()[0]
+            == "preparing"
+        )
         ledger.close()
 
     def test_non_exact_attempt_cannot_be_committed(self, tmp_path):
