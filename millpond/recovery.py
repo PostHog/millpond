@@ -1065,17 +1065,30 @@ class RecoveryLedger:
         conn: sqlite3.Connection,
         scope_key: str,
         planned: tuple[PublishedCopy, ...],
+        ranges: tuple[OffsetRange, ...],
     ) -> tuple[PublishedCopy, str] | None:
-        for copy in planned:
+        outcomes: dict[tuple[str, int, int], list[tuple[str, str, Any, Any, Any]]] = {}
+        for r in ranges:
             rows = conn.execute(
                 """
-                SELECT outcome, deletion_revision, reason, expires_at FROM outcomes
+                SELECT topic, partition_id, offset_value, copy_id, outcome,
+                       deletion_revision, reason, expires_at
+                FROM outcomes
                 WHERE scope_key = ? AND topic = ? AND partition_id = ?
-                  AND offset_value = ? AND copy_id IN (?, '')
+                  AND offset_value BETWEEN ? AND ?
                 """,
-                (scope_key, copy.topic, copy.partition, copy.offset, copy.copy_id),
+                (scope_key, r.topic, r.partition, r.first, r.last),
             ).fetchall()
-            for outcome, deletion_revision, reason, expires_at in rows:
+            for topic, partition, offset, copy_id, outcome, deletion_revision, reason, expires_at in rows:
+                outcomes.setdefault((topic, int(partition), int(offset)), []).append(
+                    (copy_id, outcome, deletion_revision, reason, expires_at)
+                )
+        for copy in planned:
+            for row_copy_id, outcome, deletion_revision, reason, expires_at in outcomes.get(
+                (copy.topic, copy.partition, copy.offset), ()
+            ):
+                if row_copy_id not in (copy.copy_id, ""):
+                    continue
                 if outcome == "committed" and deletion_revision is None and reason is None and expires_at is None:
                     continue
                 return copy, str(outcome)
@@ -1086,8 +1099,9 @@ class RecoveryLedger:
         conn: sqlite3.Connection,
         scope_key: str,
         planned: tuple[PublishedCopy, ...],
+        ranges: tuple[OffsetRange, ...],
     ) -> None:
-        conflicting = self._conflicting_planned_copy(conn, scope_key, planned)
+        conflicting = self._conflicting_planned_copy(conn, scope_key, planned, ranges)
         if conflicting is None:
             return
         copy, outcome = conflicting
@@ -1159,14 +1173,15 @@ class RecoveryLedger:
         now = self._now()
         with self._tx() as conn:
             self._require_owner(conn, token)
-            self._require_planned_copies_finalizable(conn, token.scope.key, planned)
+            self._require_planned_copies_finalizable(conn, token.scope.key, planned, normalized)
             existing = conn.execute(
                 """
                 SELECT flush_id, ranges_json, commit_key, state, generation,
                        planned_copies_json, exact, already_handled_copies_json, staged_plan_json
                 FROM flushes
                 WHERE scope_key = ? AND flush_key = ?
-                ORDER BY created_at DESC, flush_id DESC
+                ORDER BY CASE WHEN state = 'aborted' THEN 1 ELSE 0 END,
+                         created_at DESC, flush_id DESC
                 LIMIT 1
                 """,
                 (token.scope.key, flush_key),
@@ -1225,40 +1240,8 @@ class RecoveryLedger:
                         "retry the existing flush or wait for its preparation to finish"
                     )
                 # An aborted attempt can be retried under the current owner.
-                flush_id = existing[0]
-                conn.execute(
-                    """
-                    UPDATE flushes
-                    SET generation = ?, owner_id = ?, commit_key = ?, state = ?,
-                        planned_copies_json = ?, staged_plan_json = ?, already_handled_copies_json = ?,
-                        exact = ?, created_at = ?, resolved_at = NULL
-                    WHERE flush_id = ?
-                    """,
-                    (
-                        token.generation,
-                        token.owner_id,
-                        commit_key,
-                        STATE_PREPARING,
-                        json.dumps([c.to_wire() for c in planned]),
-                        json.dumps([c.to_wire() for c in normalized_staged_plan]),
-                        json.dumps([[dup.to_wire(), done.to_wire()] for dup, done in handled]),
-                        int(exact),
-                        now,
-                        flush_id,
-                    ),
-                )
-                return FlushAttempt(
-                    scope=token.scope,
-                    flush_id=flush_id,
-                    ranges=normalized,
-                    commit_key=commit_key,
-                    state=STATE_PREPARING,
-                    generation=token.generation,
-                    planned_copies=planned,
-                    exact=exact,
-                    already_handled_copies=handled,
-                    staged_plan=normalized_staged_plan,
-                )
+                # A fresh flush ID keeps late callbacks from the aborted
+                # attempt from resolving the replacement attempt.
             unproven = self._unproven_overlap(conn, token.scope.key, normalized)
             if unproven is not None:
                 raise UnsupportedRecoveryTransformError(
@@ -1814,7 +1797,7 @@ class RecoveryLedger:
                 return
             if state != STATE_PREPARING:
                 raise ValueError(f"flush attempt {attempt.flush_id} is already {state}")
-            self._require_planned_copies_finalizable(conn, token.scope.key, planned)
+            self._require_planned_copies_finalizable(conn, token.scope.key, planned, ranges)
             plan_identities = [(c.topic, c.partition, c.offset, c.copy_id) for c in planned]
             if len(plan_identities) != len(set(plan_identities)):
                 raise UnsupportedRecoveryTransformError(
@@ -2055,6 +2038,19 @@ class RecoveryLedger:
                     f"delivery {topic}:{partition}:{offset} was already recorded with different copies"
                 )
         else:
+            submitted = conn.execute(
+                "SELECT flush_id, ranges_json FROM flushes WHERE scope_key = ? AND state = ?",
+                (token.scope.key, STATE_UNCERTAIN),
+            ).fetchall()
+            for flush_id, ranges_json in submitted:
+                if any(
+                    r.topic == topic and r.partition == partition and r.first <= offset <= r.last
+                    for r in (OffsetRange.from_wire(item) for item in json.loads(ranges_json))
+                ):
+                    raise OutcomeConflictError(
+                        f"delivery {topic}:{partition}:{offset} is inside submitted flush {flush_id} "
+                        "range; refusing to add a new delivery"
+                    )
             conn.execute(
                 """
                 INSERT INTO deliveries
@@ -2864,13 +2860,12 @@ class RecoveryLedger:
         so sparse partitions stay bounded while keeping one recent proof.
         Deterministic copy proofs are recorded as compact ranges, and
         non-expired exclusion rows stay until their replay expiry.
-        Deterministic and per-copy proofs below the checkpoint are dropped
-        unless a retained outcome still references them, so proofs are
-        bounded by the uncheckpointed window plus outstanding references.
-        Cleanup only scans the newly covered offset range and separately
-        sweeps expired exclusions through the partial expiry index, so
-        retained permanent exclusions do not make every advance rescan
-        partition history.
+        Deterministic and per-copy proofs are pruned topic-wide by
+        ``_prune_topic_proofs`` once per checkpoint batch, not once per
+        advancing partition. Cleanup here only scans the newly covered
+        offset range and separately sweeps expired exclusions through the
+        partial expiry index, so retained permanent exclusions do not make
+        every advance rescan partition history.
         """
         lower = 0 if previous_offset is None else max(0, int(previous_offset))
         conn.execute(
@@ -2985,6 +2980,14 @@ class RecoveryLedger:
             """,
             (scope_key, topic, partition, committed_offset),
         )
+
+    def _prune_topic_proofs(self, conn: sqlite3.Connection, scope_key: str, topic: str) -> None:
+        """Drop topic-wide publication proofs below the current checkpoints.
+
+        This runs once per topic after a checkpoint batch has applied all
+        partition updates, so a wide staged flush does not rescan the topic
+        once for every advancing partition.
+        """
         conn.execute(
             """
             DELETE FROM committed_copies
@@ -3076,6 +3079,7 @@ class RecoveryLedger:
         now: float,
         pending_ranges: list[OffsetRange],
         plan_cache: dict[str, set[tuple[str, int, int, str]] | None],
+        changed_topics: set[str] | None = None,
     ) -> int | None:
         row = conn.execute(
             """
@@ -3168,6 +3172,8 @@ class RecoveryLedger:
                 now,
                 previous_offset=committed,
             )
+            if changed_topics is not None:
+                changed_topics.add(topic)
         return candidate
 
     def advance_checkpoints(
@@ -3184,10 +3190,13 @@ class RecoveryLedger:
             self._require_owner(conn, token)
             pending_ranges = self._pending_ranges(conn, token.scope.key)
             plan_cache: dict[str, set[tuple[str, int, int, str]] | None] = {}
+            changed_topics: set[str] = set()
             for topic, partition in pairs:
                 result[(topic, partition)] = self._advance_partition_checkpoint(
-                    conn, token, topic, partition, now, pending_ranges, plan_cache
+                    conn, token, topic, partition, now, pending_ranges, plan_cache, changed_topics
                 )
+            for topic in sorted(changed_topics):
+                self._prune_topic_proofs(conn, token.scope.key, topic)
             self._prune_resolved_flushes(conn, token.scope.key)
         return result
 

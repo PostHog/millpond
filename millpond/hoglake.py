@@ -2990,6 +2990,27 @@ class HoglakeSink:
                 "writer recovery requires the destination catalog to advertise "
                 "idempotent-append-v1 so uncertain commits can be reconciled from durable receipts"
             )
+        probe_key = str(uuid.uuid5(_IDEMPOTENCY_NAMESPACE, f"recovery-receipt-probe:{self._cfg.hoglake_catalog}"))
+        path = f"/catalogs/{quote(self._cfg.hoglake_catalog, safe='')}/commit/receipts/{quote(probe_key, safe='')}"
+        try:
+            self._client._request("GET", path)
+        except NotFoundError:
+            pass
+        except HoglakeError as exc:
+            if exc.status_code in (401, 403):
+                raise HoglakeSinkError(
+                    "writer recovery requires commit-receipt read permission: the destination credential "
+                    "was refused GET /catalogs/<catalog>/commit/receipts/<key>. Append-only table tokens do "
+                    "not grant receipt reads; use a credential permitted to read commit receipts."
+                ) from exc
+            raise HoglakeSinkError(
+                f"writer recovery could not verify commit-receipt read permission (HTTP {exc.status_code}); "
+                "refusing recovery traffic"
+            ) from exc
+        except Exception as exc:
+            raise HoglakeSinkError(
+                f"writer recovery could not verify commit-receipt read permission: {exc}; refusing recovery traffic"
+            ) from exc
 
     def resolve_recovery_scope(self, batch_schema: pa.Schema) -> DestinationScope | None:
         """Resolve the existing table's scope for a recovery-bound writer.

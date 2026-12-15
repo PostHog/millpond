@@ -1229,6 +1229,8 @@ class TestCheckpointRecovery:
             if "FROM checkpoints" in statement and statement.lstrip().upper().startswith("SELECT")
         ]
         assert len(checkpoint_selects) <= partition_count + 4
+        topic_proof_cleanups = [statement for statement in statements if "DELETE FROM committed_copies" in statement]
+        assert len(topic_proof_cleanups) <= 2
         ledger.close()
 
     def test_sparse_only_checkpoint_batch_skips_checkpoint_snapshot_without_resolved_flushes(self, tmp_path):
@@ -1774,24 +1776,93 @@ class TestPublishedCopyCredit:
         )
         new_key = derive_commit_key(scope, ranges, planned_copies=[c2])
         new = ledger.begin_flush(token, ranges, commit_key=new_key, planned_copies=[c2], exact=True)
-        assert new.flush_id == old.flush_id
-        with pytest.raises(OutcomeConflictError, match="does not match the stored submission plan"):
+        assert new.flush_id != old.flush_id
+        with pytest.raises(ValueError, match="already aborted"):
             ledger.mark_submitted(token, old)
         state, key = ledger._conn.execute(
             "SELECT state, commit_key FROM flushes WHERE flush_id = ?", (old.flush_id,)
+        ).fetchone()
+        assert (state, key) == ("aborted", old_key)
+        state, key = ledger._conn.execute(
+            "SELECT state, commit_key FROM flushes WHERE flush_id = ?", (new.flush_id,)
         ).fetchone()
         assert (state, key) == ("preparing", new_key)
         ledger.mark_submitted(token, new)
-        with pytest.raises(OutcomeConflictError, match="does not match the stored submission plan"):
+        with pytest.raises(ValueError, match="already aborted"):
             ledger.mark_submitted(token, old)
-        with pytest.raises(OutcomeConflictError, match="does not match the stored submission plan"):
-            ledger.mark_aborted(token, old, verified_not_committed=True)
-        with pytest.raises(OutcomeConflictError, match="does not match the stored submission plan"):
+        ledger.mark_aborted(token, old, verified_not_committed=True)
+        with pytest.raises(ValueError, match="already aborted"):
             ledger.mark_unproven(token, old)
         state, key = ledger._conn.execute(
-            "SELECT state, commit_key FROM flushes WHERE flush_id = ?", (old.flush_id,)
+            "SELECT state, commit_key FROM flushes WHERE flush_id = ?", (new.flush_id,)
         ).fetchone()
         assert (state, key) == ("uncertain", new_key)
+        ledger.close()
+
+    def test_stale_abort_callback_cannot_abort_identical_retry(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(scope, "w1")
+        copy = _copy("events", 0, 10, "c1")
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        ranges = [("events", 0, 10, 10)]
+        key = derive_commit_key(scope, ranges, planned_copies=[copy])
+        old = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=[copy], exact=True)
+        ledger.mark_aborted(token, old)
+        new = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=[copy], exact=True)
+        assert new.flush_id != old.flush_id
+        ledger.mark_submitted(token, new)
+        ledger.mark_aborted(token, old, verified_not_committed=True)
+        state, stored_key = ledger._conn.execute(
+            "SELECT state, commit_key FROM flushes WHERE flush_id = ?", (new.flush_id,)
+        ).fetchone()
+        assert (state, stored_key) == ("uncertain", key)
+        ledger.mark_committed(token, new, published_copies=[copy])
+        assert ledger.is_committed(scope, "events", 0, 10)
+        ledger.close()
+
+    def test_record_delivery_cannot_add_new_copy_inside_uncertain_flush_range(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(scope, "w1")
+        c10 = _copy("events", 0, 10, "c10")
+        c12 = _copy("events", 0, 12, "c12")
+        ledger.record_deliveries(token, [("events", 0, 10, ("c10",)), ("events", 0, 12, ("c12",))])
+        ranges = [("events", 0, 10, 12)]
+        key = derive_commit_key(scope, ranges, planned_copies=[c10, c12])
+        attempt = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=[c10, c12], exact=True)
+        ledger.mark_submitted(token, attempt)
+        with pytest.raises(OutcomeConflictError, match="inside submitted flush"):
+            ledger.record_delivery(token, "events", 0, 11, ["late"])
+        assert ledger._conn.execute("SELECT count(*) FROM deliveries WHERE offset_value = 11").fetchone()[0] == 0
+        ledger.record_delivery(token, "events", 0, 10, ["c10"])
+        ledger.mark_committed(token, attempt, published_copies=[c10, c12])
+        assert ledger.is_committed(scope, "events", 0, 10)
+        assert ledger.is_committed(scope, "events", 0, 12)
+        ledger.close()
+
+    def test_begin_flush_batches_planned_conflict_outcome_queries(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(scope, "w1")
+        planned = [_copy("events", 0, offset, f"c{offset}") for offset in range(50)]
+        ledger.record_deliveries(token, [("events", 0, copy.offset, (copy.copy_id,)) for copy in planned])
+        ranges = [("events", 0, 0, 49)]
+        key = derive_commit_key(scope, ranges, planned_copies=planned)
+        statements = []
+        ledger._conn.set_trace_callback(statements.append)
+        try:
+            attempt = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=planned, exact=True)
+        finally:
+            ledger._conn.set_trace_callback(None)
+        assert len([sql for sql in statements if "FROM outcomes" in sql]) == 1
+        statements.clear()
+        ledger._conn.set_trace_callback(statements.append)
+        try:
+            ledger.mark_submitted(token, attempt)
+        finally:
+            ledger._conn.set_trace_callback(None)
+        assert len([sql for sql in statements if "FROM outcomes" in sql]) == 1
         ledger.close()
 
     def test_record_already_handled_rejects_copy_in_submitted_plan(self, tmp_path):
@@ -3033,6 +3104,19 @@ class TestHoglakeCommitReconciliation:
         with pytest.raises(HoglakeSinkError, match="idempotent-append-v1"):
             sink.require_recovery_capabilities()
         self._sink().require_recovery_capabilities()
+
+    def test_recovery_capability_probes_receipt_read_permission(self):
+        from pyhoglake import HoglakeError, NotFoundError
+
+        from millpond.hoglake import HoglakeSinkError
+
+        sink = self._sink()
+        sink._client._request.side_effect = HoglakeError("forbidden", status_code=403)
+        with pytest.raises(HoglakeSinkError, match="commit-receipt read permission"):
+            sink.require_recovery_capabilities()
+        allowed = self._sink()
+        allowed._client._request.side_effect = NotFoundError("missing")
+        allowed.require_recovery_capabilities()
 
 
 class TestRecoveryMessagePosition:
