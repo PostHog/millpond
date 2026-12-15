@@ -7597,7 +7597,7 @@ class TestAppendOnlyTableToken:
         # not in the `tab` allowlist).
         assert {route for _method, route in server.refused} <= {"/v1/catalogs/{catalog}/options"}
 
-    def test_staged_replay_after_restart_uses_table_files_evidence(self, tab_server):
+    def test_staged_replay_after_restart_requires_receipt_read_permission(self, tab_server):
         columns = [
             *_TAB_COLUMNS,
             {"name": "inserted_at", "type": "timestamptz", "field_id": 5, "ordinal": 5},
@@ -7638,12 +7638,35 @@ class TestAppendOnlyTableToken:
         assert len(server.files) == 1
 
         fresh = build()
-        assert fresh.write(conversion.table, kafka_offsets=_OFFSETS) == 0
-        assert fresh.last_write_was_replay() is True
-        assert len(server.commits) == 1
+        with pytest.raises(staged.StagingEvidenceHeld, match="commit-receipt"):
+            fresh.write(conversion.table, kafka_offsets=_OFFSETS)
         assert len(server.files) == 1
-        assert len(tab_server.uploads) == 1
-        assert not any(route.endswith("/files") for _method, route in server.refused)
+        assert not any(request.url.path.endswith("/files") for request in server.requests)
+
+    def test_staged_first_publication_under_append_only_does_not_list_files(self, tab_server):
+        columns = [
+            *_TAB_COLUMNS,
+            {"name": "inserted_at", "type": "timestamptz", "field_id": 5, "ordinal": 5},
+            {"name": "_source_inserted_at_version", "type": "int16", "field_id": 6, "ordinal": 6},
+        ]
+        server = _TabCallerHoglake(columns=columns)
+        conversion = staged.convert([b'{"uuid":"u1","event":"$pageview","team_id":1,"source_id":"s1","copy_id":"c1"}'])
+        assert conversion.table is not None
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        inner = tab_server(
+            server,
+            _cfg(hoglake_auth_token="append-token", hoglake_auth_source="token"),
+        )
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ],
+        )
+        assert sink.write(conversion.table, kafka_offsets=_OFFSETS) == 1
+        assert len(server.commits) == 1
+        assert not any(request.url.path.endswith("/files") for request in server.requests)
 
     def test_the_commit_carries_what_the_append_check_requires(self, tab_server):
         server = _TabCallerHoglake(columns=_TAB_COLUMNS)
@@ -8907,15 +8930,19 @@ class TestStagedPreparedReconciliation:
             )
             == 1
         )
-        assert catalog.commit_prepared.call_args.args[0]["idempotency_key"] == planned_key
+        payload = catalog.commit_prepared.call_args.args[0]
+        assert payload["idempotency_key"] == planned_key
 
         client._request.side_effect = None
         client._request.return_value = {"operation_id": planned_key, "snapshot_id": 7, "schema_version": 1}
+        catalog.snapshots.return_value = [SimpleNamespace(snapshot_id=7, message=payload["message"])]
         with patch("millpond.hoglake.HoglakeClient", return_value=client):
             fresh_inner = hoglake.HoglakeSink(_cfg())
+        lookup_calls = []
         fresh_sink = staged.StagedSink(
             fresh_inner,
-            receipt_lookup=lambda keys: (_ for _ in ()).throw(AssertionError("source lookup")),
+            receipt_lookup=lambda keys: lookup_calls.append(tuple(keys))
+            or [staged.Receipt(7, TABLE_UUID, "s1", "c1", datetime(2026, 3, 1, tzinfo=UTC), 1)],
         )
         assert (
             fresh_sink.write(
@@ -8927,10 +8954,55 @@ class TestStagedPreparedReconciliation:
             )
             == 0
         )
+        assert lookup_calls
         assert fresh_sink.last_write_was_replay() is True
         assert table.prepare_append_tables.call_count == 1
         assert catalog.commit_prepared.call_count == 1
         assert ns.create_table.call_count == 0
+
+    def test_staged_explicit_commit_key_recovery_holds_on_changed_active_clock(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        scope = MagicMock(generation=TABLE_UUID, stream_identity=None)
+        offsets = (("events_json", 0, 0, 0),)
+        planned = [SimpleNamespace(topic="events_json", partition=0, offset=0, team_id=7, source_id="s1", copy_id="c1")]
+        original_clock = datetime(2026, 3, 1, tzinfo=UTC)
+        changed_clock = datetime(2026, 3, 2, tzinfo=UTC)
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [staged.Receipt(7, TABLE_UUID, "s1", "c1", original_clock, 1)],
+        )
+        planned_key = sink.commit_key(scope, offsets, planned_copies=planned)
+        assert planned_key is not None
+        assert (
+            sink.write(
+                conversion.table,
+                kafka_offsets=offsets,
+                commit_key=planned_key,
+                commit_plan=planned,
+            )
+            == 1
+        )
+        payload = catalog.commit_prepared.call_args.args[0]
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": planned_key, "snapshot_id": 7, "schema_version": 1}
+        catalog.snapshots.return_value = [SimpleNamespace(snapshot_id=7, message=payload["message"])]
+        with patch("millpond.hoglake.HoglakeClient", return_value=client):
+            fresh_inner = hoglake.HoglakeSink(_cfg())
+        fresh_sink = staged.StagedSink(
+            fresh_inner,
+            receipt_lookup=lambda keys: [staged.Receipt(7, TABLE_UUID, "s1", "c1", changed_clock, 1)],
+        )
+        with pytest.raises(staged.StagingEvidenceHeld, match="stored staged publication evidence does not match"):
+            fresh_sink.write(
+                conversion.table,
+                kafka_offsets=offsets,
+                commit_key=planned_key,
+                commit_plan=planned,
+                expected_table_uuid=TABLE_UUID,
+            )
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
 
     def test_staged_explicit_ordinary_commit_key_is_rejected_before_lookup(self):
         inner, _client, _catalog, _ns, _table = _sink(columns=self._columns())
@@ -9679,7 +9751,7 @@ class TestStagedEvidenceDigest:
         assert hoglake._staged_evidence_digest(table) != hoglake._staged_evidence_digest(changed_version)
 
     @patch("millpond.hoglake.metrics")
-    def test_append_only_replay_verifies_evidence_through_table_files(self, mock_metrics):
+    def test_append_only_replay_requires_receipt_read_permission(self, mock_metrics):
         columns = [
             *_EVENTS_COLUMNS,
             _col("inserted_at", "timestamptz", 6, 6),
@@ -9700,9 +9772,6 @@ class TestStagedEvidenceDigest:
         with pytest.raises(httpx.ReadTimeout):
             s.write(batch, kafka_offsets=offsets, commit_key=key)
         assert s._prepared is not None
-        prepared_path = s._prepared["appends"][0]["files"][0]["path"]
-        upload_key = prepared_path.split("/")[-2]
-        assert upload_key != key
 
         with patch("millpond.hoglake.HoglakeClient", return_value=client):
             fresh = hoglake.HoglakeSink(_cfg())
@@ -9715,37 +9784,21 @@ class TestStagedEvidenceDigest:
             )
         ]
         client._request.side_effect = HoglakeError("forbidden", status_code=403, detail="forbidden")
-
-        ns._path.side_effect = lambda suffix="": f"/v1/catalogs/millpond/namespaces/analytics{suffix}"
+        file_requests = []
 
         def table_request(method, path, **kwargs):
             if path.endswith("/files"):
-                return [{"path": f"s3://bucket/lake/{upload_key}/0.parquet"}]
+                file_requests.append(path)
+                raise AssertionError("append-only recovery must not list table files")
             return {"table_uuid": TABLE_UUID}
 
         ns._catalog._client._request.side_effect = table_request
-        assert fresh.write(batch, kafka_offsets=offsets, commit_key=key) == 0
+        with pytest.raises(hoglake.HoglakeSinkError, match="commit-receipt") as held:
+            fresh.write(batch, kafka_offsets=offsets, commit_key=key)
+        assert held.value.staged_evidence_changed is True
+        assert file_requests == []
         assert catalog.commit_prepared.call_count == 2
         assert table.prepare_append_tables.call_count == 2
-
-        with patch("millpond.hoglake.HoglakeClient", return_value=client):
-            changed = hoglake.HoglakeSink(_cfg())
-        changed.require_columns(self._TYPES)
-        changed_batch = batch.set_column(
-            batch.schema.get_field_index("inserted_at"),
-            pa.field("inserted_at", pa.timestamp("us", tz="UTC"), nullable=True),
-            pa.array([datetime(2026, 1, 2, tzinfo=UTC)], type=pa.timestamp("us", tz="UTC")),
-        )
-        catalog.commit_prepared.side_effect = [
-            ValidationError(
-                "validation",
-                status_code=422,
-                detail="idempotency_key reused with a different request",
-            )
-        ]
-        with pytest.raises(hoglake.HoglakeSinkError) as held:
-            changed.write(changed_batch, kafka_offsets=offsets, commit_key=key)
-        assert held.value.staged_evidence_changed is True
 
 
 class TestClientCredentialsAuth:

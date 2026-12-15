@@ -25,6 +25,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import httpx
@@ -3909,6 +3910,95 @@ class TestStagedSink:
             fresh_inner.close()
         kafka.commit.assert_called_once()
         assert len(fresh_lookup_calls) == 1
+        assert _record_count(client, cfg) == 1
+        assert len(_snapshots(client, cfg)) == 1
+
+    def test_fresh_sink_explicit_key_changed_clock_holds_before_publication(self, hog_stack, client):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        conversion = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-1",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                )
+            ]
+        )
+        assert conversion.table is not None
+        original_clock = datetime(2026, 3, 1, tzinfo=UTC)
+        changed_clock = datetime(2026, 3, 2, tzinfo=UTC)
+        offsets = (("events_json", 0, 0, 0),)
+        catalog = client.catalog(cfg.hoglake_catalog)
+        try:
+            ns = catalog.namespace(cfg.hoglake_namespace)
+        except NotFoundError:
+            ns = catalog.create_namespace(cfg.hoglake_namespace, author="setup", message="explicit staged test")
+        table_uuid = ns.create_table(
+            cfg.hoglake_table,
+            table_schema_for_batch(pa.table({"uuid": ["x"], "event": ["x"], "team_id": [7]}).schema),
+        ).table_uuid
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [
+                staged.Receipt(7, key.target_generation, "s1", "c1", original_clock, 1)
+                for key in keys
+            ],
+        )
+        scope = SimpleNamespace(generation=table_uuid, stream_identity=None)
+        planned = [
+            SimpleNamespace(
+                topic="events_json",
+                partition=0,
+                offset=0,
+                team_id=7,
+                source_id="s1",
+                copy_id="c1",
+            )
+        ]
+        planned_key = sink.commit_key(scope, offsets, planned_copies=planned)
+        assert planned_key is not None
+        try:
+            assert (
+                sink.write(
+                    conversion.table,
+                    kafka_offsets=offsets,
+                    trigger="size",
+                    commit_key=planned_key,
+                    commit_plan=planned,
+                    expected_table_uuid=table_uuid,
+                )
+                == 1
+            )
+            assert staged._staged_identities(conversion.table, table_uuid) == (("7", "s1", "c1"),)
+        finally:
+            inner.close()
+        assert _record_count(client, cfg) == 1
+        assert len(_snapshots(client, cfg)) == 1
+
+        fresh_inner = HoglakeSink(cfg)
+        fresh_sink = staged.StagedSink(
+            fresh_inner,
+            receipt_lookup=lambda keys: [
+                staged.Receipt(7, key.target_generation, "s1", "c1", changed_clock, 1)
+                for key in keys
+            ],
+        )
+        try:
+            with pytest.raises(staged.StagingEvidenceHeld, match="does not match"):
+                fresh_sink.write(
+                    conversion.table,
+                    kafka_offsets=offsets,
+                    commit_key=planned_key,
+                    commit_plan=planned,
+                    expected_table_uuid=table_uuid,
+                )
+        finally:
+            fresh_inner.close()
         assert _record_count(client, cfg) == 1
         assert len(_snapshots(client, cfg)) == 1
 
