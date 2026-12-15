@@ -8061,7 +8061,7 @@ class TestStagedPreparedReconciliation:
             sink.write(conversion.table, kafka_offsets=offsets)
         assert inner._prepared is not None
         key = inner._prepared["idempotency_key"]
-        client._request.return_value = {"operation_id": key}
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
 
         assert sink.write(conversion.table, kafka_offsets=offsets) == 1
 
@@ -8070,7 +8070,7 @@ class TestStagedPreparedReconciliation:
         assert catalog.commit_prepared.call_count == 1
         assert inner._prepared is None
 
-    def test_unknown_receipt_confirmation_holds_without_resend(self):
+    def test_unknown_receipt_confirmation_fails_closed_without_resend(self):
         inner, client, catalog, ns, table = _sink(columns=self._columns())
         catalog.commit_prepared.side_effect = [httpx.ReadTimeout("response lost")]
         conversion = self._conversion()
@@ -8090,11 +8090,107 @@ class TestStagedPreparedReconciliation:
             sink.write(conversion.table, kafka_offsets=offsets)
         client._request.side_effect = httpx.ReadTimeout("receipt confirmation timed out")
 
-        with pytest.raises(staged.StagingEvidenceHeld, match="missing_receipt=1"):
+        with pytest.raises(hoglake.HoglakeSinkError, match="could not confirm commit receipt"):
             sink.write(conversion.table, kafka_offsets=offsets)
 
+        assert len(lookup_calls) == 1
         assert catalog.commit_prepared.call_count == 1
         assert table.prepare_append_tables.call_count == 1
+        assert inner._prepared is not None
+
+    @pytest.mark.parametrize(
+        "receipt",
+        [
+            {},
+            {"operation_id": None, "snapshot_id": 7, "schema_version": 1},
+            {"operation_id": 7, "snapshot_id": 7, "schema_version": 1},
+            {"operation_id": "other", "snapshot_id": 7, "schema_version": 1},
+            {"operation_id": "key", "snapshot_id": 7},
+            {"operation_id": "key", "schema_version": 1},
+            {"operation_id": "key", "snapshot_id": True, "schema_version": 1},
+            {"operation_id": "key", "snapshot_id": -1, "schema_version": 1},
+            {"operation_id": "key", "snapshot_id": "7", "schema_version": 1},
+            {"operation_id": "key", "snapshot_id": 7, "schema_version": False},
+            {"operation_id": "key", "snapshot_id": 7, "schema_version": -1},
+            {"operation_id": "key", "snapshot_id": 7, "schema_version": 1.0},
+        ],
+    )
+    def test_malformed_receipt_200_fails_closed_without_resend(self, receipt):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("response lost")]
+        conversion = self._conversion()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        lookup_calls = []
+
+        def lookup(keys):
+            lookup_calls.append(tuple(keys))
+            if len(lookup_calls) > 1:
+                return ()
+            return [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        offsets = (("events_json", 0, 0, 0),)
+
+        with pytest.raises(httpx.ReadTimeout):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        key = inner._prepared["idempotency_key"]
+        body = {**receipt}
+        if body.get("operation_id") == "key":
+            body["operation_id"] = key
+        client._request.return_value = body
+
+        with pytest.raises(hoglake.HoglakeSinkError, match="malformed commit receipt"):
+            sink.write(conversion.table, kafka_offsets=offsets)
+
+        assert len(lookup_calls) == 1
+        assert catalog.commit_prepared.call_count == 1
+        assert table.prepare_append_tables.call_count == 1
+        assert inner._prepared is not None
+
+    @patch("millpond.main.time")
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
+    def test_malformed_receipt_200_with_expired_evidence_does_not_advance_offsets(
+        self, mock_metrics, mock_server, mock_time
+    ):
+        from millpond import main
+
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("response lost")]
+        conversion = self._conversion()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        lookup_calls = []
+
+        def lookup(keys):
+            lookup_calls.append(tuple(keys))
+            if len(lookup_calls) > 1:
+                return ()
+            return [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1)]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        offsets = (("events_json", 0, 0, 0),)
+
+        with pytest.raises(httpx.ReadTimeout):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        key = inner._prepared["idempotency_key"]
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7}
+
+        kafka = MagicMock()
+        with pytest.raises(hoglake.HoglakeSinkError, match="malformed commit receipt"):
+            main._flush(
+                sink,
+                _cfg(),
+                kafka,
+                conversion.table,
+                100,
+                1,
+                {("events_json", 0): (0, 0)},
+                1.0,
+            )
+
+        kafka.commit.assert_not_called()
+        assert len(lookup_calls) == 1
+        assert catalog.commit_prepared.call_count == 1
         assert inner._prepared is not None
 
     def test_failed_send_before_publication_holds_without_resend_when_evidence_expired(self):
@@ -8151,6 +8247,36 @@ class TestStagedPreparedReconciliation:
         assert catalog.commit_prepared.call_count == 2
         assert table.prepare_append_tables.call_count == 1
         assert inner._prepared is None
+
+
+class TestValidateCommitReceipt:
+    def test_accepts_complete_receipt_for_exact_operation(self):
+        receipt = {"operation_id": "op-1", "snapshot_id": 0, "schema_version": 0, "ended_files": []}
+        assert hoglake.validate_commit_receipt(receipt, expected_operation_id="op-1")
+
+    @pytest.mark.parametrize(
+        "receipt",
+        [
+            None,
+            [],
+            "receipt",
+            {},
+            {"operation_id": None, "snapshot_id": 1, "schema_version": 1},
+            {"operation_id": 1, "snapshot_id": 1, "schema_version": 1},
+            {"operation_id": "op-2", "snapshot_id": 1, "schema_version": 1},
+            {"operation_id": "op-1", "snapshot_id": 1},
+            {"operation_id": "op-1", "schema_version": 1},
+            {"operation_id": "op-1", "snapshot_id": True, "schema_version": 1},
+            {"operation_id": "op-1", "snapshot_id": -1, "schema_version": 1},
+            {"operation_id": "op-1", "snapshot_id": 1.0, "schema_version": 1},
+            {"operation_id": "op-1", "snapshot_id": "1", "schema_version": 1},
+            {"operation_id": "op-1", "snapshot_id": 1, "schema_version": False},
+            {"operation_id": "op-1", "snapshot_id": 1, "schema_version": -1},
+            {"operation_id": "op-1", "snapshot_id": 1, "schema_version": "1"},
+        ],
+    )
+    def test_rejects_malformed_or_mismatched_receipt(self, receipt):
+        assert not hoglake.validate_commit_receipt(receipt, expected_operation_id="op-1")
 
 
 class TestClientCredentialsAuth:

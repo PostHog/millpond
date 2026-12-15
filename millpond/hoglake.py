@@ -880,6 +880,25 @@ def make_catalog_auth(cfg: Config) -> httpx.Auth | None:
     return None
 
 
+def validate_commit_receipt(receipt: object, *, expected_operation_id: str) -> bool:
+    """Validate a complete commit receipt DTO for an exact operation key.
+
+    HogLake's CommitReceiptDto requires operation_id, snapshot_id and
+    schema_version. A successful HTTP 200 with a partial, mistyped or
+    mismatched body is not confirmation that the commit published.
+    """
+    if not isinstance(receipt, dict):
+        return False
+    operation_id = receipt.get("operation_id")
+    if not isinstance(operation_id, str) or operation_id != expected_operation_id:
+        return False
+    for field in ("snapshot_id", "schema_version"):
+        value = receipt.get(field)
+        if type(value) is not int or value < 0:
+            return False
+    return True
+
+
 class HoglakeSinkError(RuntimeError):
     """A refusal raised by THIS module, not by the server or the client.
 
@@ -2047,12 +2066,13 @@ class HoglakeSink:
             raise HoglakeSinkError("could not resolve hoglake table uuid after ensure")
         return self._table_uuid
 
-    def _prepared_receipt_confirmed(self, key: str) -> bool:
-        """Read-only confirmation that a prepared commit already published.
+    def _prepared_receipt_status(self, key: str) -> str:
+        """Read-only receipt state: confirmed, absent, malformed or unknown.
 
-        A receipt is written in the same transaction as the publication, so a
-        matching receipt proves an earlier attempt landed without sending a
-        commit that could create the first snapshot after evidence expired.
+        A valid complete receipt confirms an earlier publication. A 404 is
+        confirmed absence and allows the caller's evidence gate to decide
+        whether a resend is allowed. Any other error or a malformed 200 is
+        unknown and must fail closed without clearing prepared state.
         """
         from urllib.parse import quote
 
@@ -2060,24 +2080,17 @@ class HoglakeSink:
         try:
             receipt = self._client._request("GET", path)
         except NotFoundError:
-            return False
+            return "absent"
         except HoglakeError as exc:
             if exc.status_code == 400:
                 raise
-            return False
+            return "unknown"
         except Exception:
-            return False
-        if not isinstance(receipt, dict):
-            return False
-        operation_id = receipt.get("operation_id")
-        if operation_id is not None and str(operation_id) != key:
-            log.warning(
-                "Commit receipt for idempotency key %s carries operation_id %s; refusing to confirm",
-                key,
-                operation_id,
-            )
-            return False
-        return True
+            return "unknown"
+        if validate_commit_receipt(receipt, expected_operation_id=key):
+            return "confirmed"
+        log.warning("Malformed commit receipt for idempotency key %s; refusing to confirm", key)
+        return "malformed"
 
     def reconcile_prepared(
         self,
@@ -2106,8 +2119,20 @@ class HoglakeSink:
             return None
         if not isinstance(key, str) or not key:
             return None
-        if not self._prepared_receipt_confirmed(key):
+        status = self._prepared_receipt_status(key)
+        if status == "absent":
             return None
+        if status == "malformed":
+            raise HoglakeSinkError(
+                f"malformed commit receipt for idempotency key {key}; "
+                "refusing to clear prepared state or advance offsets"
+            )
+        if status != "confirmed":
+            raise HoglakeSinkError(
+                f"could not confirm commit receipt for idempotency key {key}; "
+                "refusing to clear prepared state or advance offsets",
+                retryable=True,
+            )
         rows = self._prepared_rows
         self._observe_variant_rows()
         self._book_skipped()
