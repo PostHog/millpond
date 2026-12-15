@@ -3400,6 +3400,41 @@ class TestPinnedPublicationHolds:
         assert kwargs["params"] == {"expected_table_uuid": TABLE_UUID}
         assert kwargs["json"]["ops"][0]["op"] == "add_column"
 
+    def test_pinned_table_info_missing_destination_holds(self):
+        s, client, catalog, ns, table = _sink()
+        table.info.side_effect = NotFoundError("missing", status_code=404)
+
+        with pytest.raises(hoglake.HoglakeSinkError, match="missing") as held:
+            s._table_info(table, expected_table_uuid=TABLE_UUID)
+
+        assert held.value.generation_changed is True
+
+    @patch("millpond.hoglake.metrics")
+    def test_pinned_prepare_missing_destination_holds_after_counting_orphans(self, mock_metrics):
+        s, client, catalog, ns, table = _sink()
+        uris = (f"{_URI_BASE}/aaaa-0.parquet", f"{_URI_BASE}/bbbb-1.parquet")
+        table.prepare_append_tables.side_effect = _stamped(NotFoundError("missing", status_code=404), 2, uris)
+
+        with pytest.raises(hoglake.HoglakeSinkError, match="missing") as held:
+            s.write(_batch(), expected_table_uuid=TABLE_UUID, kafka_offsets=self.OFFSETS)
+
+        assert held.value.generation_changed is True
+        assert _orphans(mock_metrics) == [("prepare_failed", 2)]
+        catalog.commit_prepared.assert_not_called()
+
+    @patch("millpond.hoglake.metrics")
+    def test_pinned_commit_missing_destination_holds_after_counting_orphans(self, mock_metrics):
+        s, client, catalog, ns, table = _sink()
+        catalog.commit_prepared.side_effect = NotFoundError("missing", status_code=404)
+
+        with pytest.raises(hoglake.HoglakeSinkError, match="missing") as held:
+            s.write(_batch(), expected_table_uuid=TABLE_UUID, kafka_offsets=self.OFFSETS)
+
+        assert held.value.generation_changed is True
+        assert _orphans(mock_metrics) == [("table_recreated", 1)]
+        assert s._prepared is None
+        assert s._table is None
+
     @patch("millpond.hoglake.metrics")
     def test_pinned_prepare_recreation_holds_after_counting_orphans(self, mock_metrics):
         s, client, catalog, ns, table = _sink()

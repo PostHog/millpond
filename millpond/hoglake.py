@@ -3417,11 +3417,12 @@ class HoglakeSink:
                     f"{self._cfg.hoglake_namespace}.{self._cfg.hoglake_table}; install pyhoglake-variant-codec "
                     f"(the `variant-codec` extra) or set PYHOGLAKE_VARIANT_CODEC=auto. Not retried."
                 ) from e
-            if expected_table_uuid is not None and isinstance(e, IncarnationChangedError):
+            if expected_table_uuid is not None and isinstance(e, (IncarnationChangedError, NotFoundError)):
                 raise HoglakeSinkError(
-                    f"destination table {self._cfg.hoglake_namespace}.{self._cfg.hoglake_table} was recreated "
-                    f"while preparing a generation-pinned flush for table_uuid {expected_table_uuid} ({e}). "
-                    "The uploaded files are abandoned; refusing to publish against a recreated destination.",
+                    f"destination table {self._cfg.hoglake_namespace}.{self._cfg.hoglake_table} is missing or "
+                    f"was recreated while preparing a generation-pinned flush for table_uuid {expected_table_uuid} "
+                    f"({e}). The uploaded files are abandoned; refusing to publish against a missing or recreated "
+                    "destination.",
                     generation_changed=True,
                 ) from e
             raise
@@ -3751,6 +3752,15 @@ class HoglakeSink:
             # stated differently in each.
             if isinstance(e, ValidationError) and _REUSED_KEY_MARKER in _error_text(e):
                 return self._accept_already_published(payload, files)
+            if expected_table_uuid is not None and isinstance(e, NotFoundError):
+                self._discard_prepared("the destination table is missing before the commit", reason="table_recreated")
+                self.reset_caches()
+                raise HoglakeSinkError(
+                    f"destination table {self._cfg.hoglake_namespace}.{self._cfg.hoglake_table} is missing "
+                    f"while committing a generation-pinned flush for table_uuid {expected_table_uuid} ({e}); "
+                    "refusing to publish",
+                    generation_changed=True,
+                ) from e
             if isinstance(e, _DESTINATION_MOVED):
                 raise self._destination_moved(e, pinned=expected_table_uuid is not None) from e
             if isinstance(e, ObjectPrefixViolationError):
@@ -5185,7 +5195,16 @@ class HoglakeSink:
                 # once per flush.
                 self._reconcile_specs(table, self._live_info, expected_table_uuid=expected_table_uuid)
             return self._live_info
-        info = table.info(totals=False)
+        try:
+            info = table.info(totals=False)
+        except NotFoundError as e:
+            if expected_table_uuid is not None:
+                raise HoglakeSinkError(
+                    f"destination table {self._cfg.hoglake_namespace}.{self._cfg.hoglake_table} is missing, "
+                    f"but this flush pins generation {expected_table_uuid}; refusing to prepare",
+                    generation_changed=True,
+                ) from e
+            raise
         if expected_table_uuid is not None and (
             self._table_uuid != expected_table_uuid or info.table_uuid != expected_table_uuid
         ):

@@ -4135,6 +4135,72 @@ class TestStagedSink:
         if schema_change:
             assert "plan" not in {column.name for column in _table(client, cfg).info(totals=False).columns}
 
+    def test_dropped_table_during_receipt_lookup_holds_with_one_attempt_budget(self, hog_stack, client, monkeypatch):
+        cfg = _fresh()
+        inner = HoglakeSink(cfg)
+        monkeypatch.setattr(inner, "write_retry_budget", lambda: (1, 0.0))
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        lookup_calls = 0
+
+        def lookup(keys):
+            nonlocal lookup_calls
+            lookup_calls += 1
+            if lookup_calls == 2:
+                ns = client.catalog(cfg.hoglake_catalog).namespace(cfg.hoglake_namespace)
+                ns.table(cfg.hoglake_table).drop(**_EXTERNAL_DROP)
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, clock, 1)
+                for key in keys
+            ]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        first = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-1",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c1",
+                    }
+                )
+            ]
+        )
+        assert first.table is not None
+        second = staged.convert(
+            [
+                orjson.dumps(
+                    {
+                        "uuid": "event-2",
+                        "event": "pageview",
+                        "team_id": 7,
+                        "source_id": "s1",
+                        "copy_id": "c2",
+                    }
+                )
+            ]
+        )
+        assert second.table is not None
+        try:
+            assert sink.write(first.table, kafka_offsets=(("events_json", 0, 0, 0),), trigger="size") == 1
+            inner._live_info_read_at = None
+            kafka = MagicMock()
+            with pytest.raises(staged.StagingGenerationHeld):
+                _flush(
+                    sink,
+                    cfg,
+                    kafka,
+                    second.table,
+                    100,
+                    1,
+                    {("events_json", 0): (1, 1)},
+                    1.0,
+                )
+            kafka.commit.assert_not_called()
+        finally:
+            inner.close()
+
     def test_initial_configured_generation_mismatch_holds_without_lookup_or_creation(self, hog_stack, client):
         cfg = _fresh()
         inner = HoglakeSink(cfg)
