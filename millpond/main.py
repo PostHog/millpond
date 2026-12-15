@@ -1307,6 +1307,30 @@ def _recovery_message_position(
     return sparse
 
 
+def _sparse_proof_covers(spans, first: int, last: int) -> bool:
+    """Whether source-confirmed sparse spans cover every offset in [first, last]."""
+    if first > last:
+        return True
+    cursor = first
+    for span_first, span_last in sorted(spans):
+        if span_last < cursor:
+            continue
+        if span_first > cursor:
+            return False
+        cursor = int(span_last) + 1
+        if cursor > last:
+            return True
+    return False
+
+
+def _expected_recovery_stream_identity(recovery) -> str | None:
+    scope = getattr(recovery, "scope", None)
+    scope_identity = getattr(scope, "stream_identity", None) if scope is not None else None
+    if scope_identity is not None:
+        return scope_identity
+    return getattr(recovery, "stream_identity", None)
+
+
 def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> dict[tuple[str, int], int]:
     """Align Kafka offsets and fetch positions with the durable ledger.
 
@@ -1319,9 +1343,11 @@ def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> dict[tu
     before the first table bind, when the controller has no scope yet. A
     fresh partition with neither is positioned explicitly at the broker's
     low watermark under the earliest policy; starting from latest is
-    refused rather than silently skipping retained input. Every exception
-    propagates: a partial seed must stop startup rather than silently
-    continue from an unverified position.
+    refused rather than silently skipping retained input. Saved bootstrap
+    positions are validated against the current broker range and any
+    retention gap must be covered by source-confirmed sparse proof. Every
+    exception propagates: a partial seed must stop startup rather than
+    silently continue from an unverified position.
 
     Returns the validated next-to-fetch position for every assigned
     partition, which the consume loop uses to detect gaps and tombstones.
@@ -1335,6 +1361,22 @@ def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> dict[tu
         raise RuntimeError("recovery seed requires config to validate fetch positions")
     if admin is None:
         admin = consumer.make_admin_client(cfg)
+    expected_stream_identity = _expected_recovery_stream_identity(recovery)
+    assigned_topics = sorted({tp.topic for tp in assigned})
+
+    def verify_stream_identity() -> None:
+        if expected_stream_identity is None:
+            return
+        for topic in assigned_topics:
+            actual = consumer.resolve_stream_identity(admin, topic)
+            if actual != expected_stream_identity:
+                raise RuntimeError(
+                    f"recovery seed: Kafka stream identity for {topic!r} changed from "
+                    f"{expected_stream_identity!r} to {actual!r}; refusing to commit or seek "
+                    "a replacement topic"
+                )
+
+    verify_stream_identity()
     watermarks = consumer.query_watermarks(admin, assigned)
     committed = kafka.committed(assigned, timeout=10)
     committed_by_key: dict[tuple[str, int], int] = {}
@@ -1360,6 +1402,9 @@ def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> dict[tu
     to_seek = []
     positions: dict[tuple[str, int], int] = {}
     fresh_seeks = 0
+    bootstrap_positions: dict[tuple[str, int], tuple[int, int]] = {}
+    bootstrap_sparse: dict[tuple[str, int], list[tuple[int, int]]] = {}
+    bootstrap_loaded = False
     for tp in assigned:
         key = (tp.topic, tp.partition)
         watermark = watermarks.get(tp.partition)
@@ -1386,8 +1431,29 @@ def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> dict[tu
                     f"[{tp.partition}]; auto.offset.reset={cfg.auto_offset_reset!r} would start from "
                     "the latest offset and skip retained input, refusing to start from latest"
                 )
-            to_seek.append(TopicPartition(tp.topic, tp.partition, low))
-            positions[key] = low
+            if not bootstrap_loaded:
+                bootstrap_positions = recovery.bootstrap_fetch_positions()
+                bootstrap_sparse = recovery.bootstrap_sparse_ranges()
+                bootstrap_loaded = True
+            saved_bootstrap = bootstrap_positions.get(key)
+            if saved_bootstrap is not None:
+                saved_start = int(saved_bootstrap[0])
+                if saved_start > high:
+                    raise RuntimeError(
+                        f"recovery seed: saved bootstrap start {saved_start} on {tp.topic} [{tp.partition}] "
+                        f"is outside the broker range [{low}, {high}]; refusing to seek to an unverified position"
+                    )
+                if low > saved_start and not _sparse_proof_covers(bootstrap_sparse.get(key, ()), saved_start, low - 1):
+                    raise RuntimeError(
+                        f"recovery seed: broker low watermark {low} on {tp.topic} [{tp.partition}] is past "
+                        f"the saved bootstrap start {saved_start} without source-confirmed sparse proof "
+                        f"for offsets {saved_start}-{low - 1}; refusing to skip unproven offsets"
+                    )
+                start = low if low > saved_start else saved_start
+            else:
+                start = low
+            to_seek.append(TopicPartition(tp.topic, tp.partition, start))
+            positions[key] = start
             fresh_seeks += 1
             continue
         if ledger_offset < low or ledger_offset > high:
@@ -1406,9 +1472,11 @@ def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> dict[tu
         to_seek.append(TopicPartition(tp.topic, tp.partition, ledger_offset))
         positions[key] = ledger_offset
     if to_commit:
+        verify_stream_identity()
         kafka.commit(offsets=to_commit, asynchronous=False)
         log.info("Recovery ledger: advanced %d Kafka offset(s) to durable checkpoints", len(to_commit))
     if to_seek:
+        verify_stream_identity()
         assign = getattr(kafka, "assign", None)
         if assign is not None:
             # Reassign with the validated positions instead of seek():

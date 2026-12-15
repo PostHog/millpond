@@ -1731,6 +1731,10 @@ def load() -> Config:
 
     filter_keep_field, filter_drop_field, filter_values, filter_drop_values = _load_filter_fields()
     recovery_state_path = os.environ.get("MILLPOND_RECOVERY_STATE_PATH") or None
+    if recovery_state_path == ":memory:":
+        raise RuntimeError(
+            "MILLPOND_RECOVERY_STATE_PATH cannot be ':memory:': the durable writer ledger must survive restarts"
+        )
     if recovery_state_path is not None:
         if destination != "hoglake":
             raise RuntimeError(
