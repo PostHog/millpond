@@ -120,6 +120,7 @@ from pyhoglake.auth import BearerToken
 from pyhoglake.types import arrow_type_to_coltype, column_to_arrow_field, columns_to_arrow_schema
 
 from millpond import arrow_converter, metrics
+from millpond import staged as staged_mod
 from millpond.config import (
     _BACKOFF_CAP_S,
     _BACKOFF_JITTER,
@@ -1892,33 +1893,68 @@ def _is_authorization_refusal(exc: BaseException) -> bool:
 
 
 def _staged_evidence_digest(batch: pa.Table) -> str | None:
-    """Fingerprint the receipt-derived columns of a staged batch.
+    """Canonical fingerprint of the receipt-derived columns of a staged batch.
 
-    A retry after a lost commit response replays the prepared payload. The
-    staged commit key names the generation, offsets, and copy identities, not
-    the receipt values joined into that payload, so compare the evidence
-    columns as well and refuse to replay when a new lookup changed them.
+    The digest covers logical row values, not Arrow buffers, so slicing,
+    chunk layout and concatenation do not change it. A retry after a lost
+    commit response replays the prepared payload. The staged commit key names
+    the generation, offsets, and copy identities, not the receipt values
+    joined into that payload, so compare the evidence columns as well and
+    refuse to replay when a new lookup changed them.
     """
-    names = ("inserted_at", "_source_inserted_at_version")
-    present = [name for name in names if name in batch.column_names]
-    if not present:
+    names = (staged_mod.INSERTED_AT_COLUMN, staged_mod.SOURCE_INSERTED_AT_VERSION_COLUMN)
+    if not any(name in batch.column_names for name in names):
         return None
-    digest = hashlib.sha256()
-    for name in present:
-        field = batch.schema.field(name)
-        column = batch.column(name)
-        digest.update(name.encode("utf-8"))
-        digest.update(str(field.type).encode("utf-8"))
-        chunks = column.chunks if isinstance(column, pa.ChunkedArray) else [column]
-        for chunk in chunks:
-            digest.update(len(chunk).to_bytes(8, "big"))
-            for buffer in chunk.buffers():
-                if buffer is None:
-                    digest.update(b"none")
-                else:
-                    digest.update(buffer.size.to_bytes(8, "big"))
-                    digest.update(memoryview(buffer))
-    return digest.hexdigest()
+    rows = batch.num_rows
+    clocks = (
+        batch.column(staged_mod.INSERTED_AT_COLUMN).to_pylist()
+        if staged_mod.INSERTED_AT_COLUMN in batch.column_names
+        else [None] * rows
+    )
+    versions = (
+        batch.column(staged_mod.SOURCE_INSERTED_AT_VERSION_COLUMN).to_pylist()
+        if staged_mod.SOURCE_INSERTED_AT_VERSION_COLUMN in batch.column_names
+        else [None] * rows
+    )
+    has_keys = all(
+        name in batch.column_names
+        for name in (staged_mod.TEAM_ID_COLUMN, staged_mod.SOURCE_ID_COLUMN, staged_mod.COPY_ID_COLUMN)
+    )
+    if has_keys:
+        team_ids = batch.column(staged_mod.TEAM_ID_COLUMN).to_pylist()
+        source_ids = batch.column(staged_mod.SOURCE_ID_COLUMN).to_pylist()
+        copy_ids = batch.column(staged_mod.COPY_ID_COLUMN).to_pylist()
+    entries = []
+    for index in range(rows):
+        if has_keys:
+            team_key = staged_mod._team_key(team_ids[index])
+            key_fields: tuple[object, ...] = (
+                team_key if team_key is not None else str(team_ids[index]),
+                "",
+                str(source_ids[index]),
+                str(copy_ids[index]),
+            )
+        else:
+            key_fields = ()
+        entries.append((key_fields, versions[index], clocks[index]))
+    return staged_mod.staged_evidence_digest(entries)
+
+
+def _staged_upload_key(commit_key: str, evidence_digest: str | None) -> str | None:
+    """Directory key for staged uploads, derived from commit key and evidence.
+
+    The server receipt is keyed by the stable commit key, while the uploaded
+    file paths carry this derived key. A replay after a restart with the same
+    evidence lands in the same directory, so a table-scoped file read can
+    verify it when receipt reads are forbidden. Different evidence derives a
+    different directory and cannot match the earlier publication.
+    """
+    if not isinstance(commit_key, str) or not commit_key:
+        return None
+    if not isinstance(evidence_digest, str) or not evidence_digest:
+        return None
+    name = f"staged-upload\n{commit_key}\n{evidence_digest}"
+    return str(uuid.uuid5(_IDEMPOTENCY_NAMESPACE, name))
 
 
 class HoglakeSink:
@@ -2294,6 +2330,23 @@ class HoglakeSink:
         """Read the live destination table UUID without creating a missing table."""
         return self._live_destination_table_uuid()
 
+    def _live_destination_table_uuid(self) -> str | None:
+        """Read the current destination incarnation without creating the table."""
+        cfg = self._cfg
+        try:
+            namespace = _namespace_handle(self._catalog, cfg.hoglake_namespace)
+            body = namespace._catalog._client._request(
+                "GET",
+                namespace._path(f"/tables/{quote(cfg.hoglake_table, safe='')}"),
+                params={"totals": "false"},
+            )
+        except NotFoundError:
+            return None
+        if not isinstance(body, Mapping):
+            return None
+        table_uuid = body.get("table_uuid")
+        return table_uuid if isinstance(table_uuid, str) and table_uuid else None
+
     def staged_commit_key(
         self,
         table_uuid: str | None,
@@ -2518,6 +2571,7 @@ class HoglakeSink:
         commit_key: str | None = None,
         expected_table_uuid: str | None = None,
         require_all_rows: bool = False,
+        staged_evidence_digest: str | None = None,
     ) -> int:
         """Publish `batch` as ONE idempotent commit.
 
@@ -2588,7 +2642,11 @@ class HoglakeSink:
             # a 422 the retry loop could never clear.
             return 0
 
-        evidence_digest = _staged_evidence_digest(batch) if commit_key is not None else None
+        evidence_digest = (
+            staged_evidence_digest
+            if staged_evidence_digest is not None
+            else (_staged_evidence_digest(batch) if commit_key is not None else None)
+        )
         identity = tuple(kafka_offsets) if kafka_offsets else None
         if identity is not None and self._prepared is not None and self._prepared_offsets == identity:
             # A retry of a flush whose registration is already uploaded.
@@ -3396,10 +3454,11 @@ class HoglakeSink:
         # it, in main.py's whole-write histogram. The semantics are
         # written up once, on the metric in metrics.py.
         prepare_started = self._monotonic()
+        upload_key = _staged_upload_key(key, facts.staged_evidence) if facts.staged_evidence is not None else key
         try:
             payload = table.prepare_append_tables(
                 [(part, partition_values) for partition_values, part in groups],
-                idempotency_key=key,
+                idempotency_key=upload_key,
                 # PINNED, not defaulted. Left to its default, pyhoglake
                 # reads `self.table_uuid` off its own `_info` — which any
                 # refresh of its cache rebases onto whatever the name
@@ -3428,6 +3487,8 @@ class HoglakeSink:
                 variant_on_invalid=self._variant_on_invalid,
                 variant_report=report,
             )
+            if isinstance(payload, dict) and upload_key != key:
+                payload["idempotency_key"] = key
         except Exception as e:
             prepare_seconds = self._monotonic() - prepare_started
             # ONE arm, because there is now one question and pyhoglake
@@ -4100,35 +4161,140 @@ class HoglakeSink:
             retryable=False,
         )
 
-    def _published_evidence_digest(self, key: str) -> str | None:
-        """The staged evidence digest recorded on the snapshot a commit receipt names."""
-        from urllib.parse import quote
+    def _published_evidence_status(self, key: str) -> tuple[str, str | None]:
+        """Read the staged evidence digest recorded on the receipt's snapshot.
 
+        Returns ``("ok", digest)`` when receipt and snapshot reads were
+        allowed, ``("forbidden", None)`` when the credential cannot read the
+        receipt or snapshot routes, and ``("unavailable", None)`` for a
+        transient or malformed response.
+        """
         path = f"/catalogs/{quote(self._cfg.hoglake_catalog, safe='')}/commit/receipts/{quote(key, safe='')}"
         try:
             receipt = self._client._request("GET", path)
+        except HoglakeError as exc:
+            if exc.status_code == 403:
+                return "forbidden", None
+            return "unavailable", None
         except Exception:
-            return None
+            return "unavailable", None
         if not isinstance(receipt, Mapping):
-            return None
+            return "ok", None
         snapshot_id = receipt.get("snapshot_id")
         if type(snapshot_id) is not int or snapshot_id < 0:
-            return None
+            return "ok", None
         try:
             snapshots = self._catalog.snapshots(before=snapshot_id + 1, limit=1)
             snapshot = next(iter(snapshots), None)
+        except HoglakeError as exc:
+            if exc.status_code == 403:
+                return "forbidden", None
+            return "unavailable", None
         except Exception:
-            return None
+            return "unavailable", None
         if snapshot is None or getattr(snapshot, "snapshot_id", None) != snapshot_id:
-            return None
+            return "ok", None
         message = getattr(snapshot, "message", None)
         if not isinstance(message, str):
-            return None
+            return "ok", None
         prefix = "staged_evidence="
         for line in message.splitlines():
             if line.startswith(prefix):
-                return line[len(prefix) :]
-        return None
+                return "ok", line[len(prefix) :]
+        return "ok", None
+
+    def _published_evidence_digest(self, key: str) -> str | None:
+        """The staged evidence digest recorded on the snapshot a commit receipt names."""
+        status, digest = self._published_evidence_status(key)
+        return digest if status == "ok" else None
+
+    def _table_has_upload_key(self, upload_key: str, *, expected_table_uuid: str | None = None) -> bool:
+        """Whether the live table registers a file under this staged upload key."""
+        if not isinstance(upload_key, str) or not upload_key:
+            return False
+        live_uuid = self._live_destination_table_uuid()
+        if live_uuid is None:
+            raise HoglakeSinkError(
+                "live destination table is missing; refusing to verify staged publication evidence",
+                retryable=True,
+            )
+        if expected_table_uuid is not None and live_uuid != expected_table_uuid:
+            log.warning(
+                "Staged publication evidence expected table_uuid %s, but live destination resolves to %s; "
+                "refusing to verify it",
+                expected_table_uuid,
+                live_uuid,
+            )
+            self.reset_caches()
+            return False
+        cfg = self._cfg
+        namespace = _namespace_handle(self._catalog, cfg.hoglake_namespace)
+        try:
+            body = namespace._catalog._client._request(
+                "GET",
+                namespace._path(f"/tables/{quote(cfg.hoglake_table, safe='')}/files"),
+            )
+        except NotFoundError:
+            raise HoglakeSinkError(
+                "live destination table is missing; refusing to verify staged publication evidence",
+                retryable=True,
+            ) from None
+        except HoglakeError as exc:
+            if exc.status_code == 403:
+                raise HoglakeSinkError(
+                    "staged publication requires table file read permission: the destination credential "
+                    "was refused GET /catalogs/<catalog>/namespaces/<namespace>/tables/<table>/files."
+                ) from exc
+            raise HoglakeSinkError(
+                "could not read destination table files to verify staged publication evidence",
+                retryable=True,
+            ) from exc
+        except Exception as exc:
+            raise HoglakeSinkError(
+                "could not read destination table files to verify staged publication evidence",
+                retryable=True,
+            ) from exc
+        after_uuid = self._live_destination_table_uuid()
+        if after_uuid is None:
+            raise HoglakeSinkError(
+                "live destination table is missing; refusing to verify staged publication evidence",
+                retryable=True,
+            )
+        if after_uuid != live_uuid:
+            log.warning(
+                "Live destination table changed from %s to %s while verifying staged publication evidence; "
+                "refusing to verify it",
+                live_uuid,
+                after_uuid,
+            )
+            self.reset_caches()
+            return False
+        if not isinstance(body, list):
+            return False
+        for entry in body:
+            if not isinstance(entry, Mapping):
+                continue
+            path = entry.get("path")
+            if isinstance(path, str) and upload_key in path.split("/"):
+                return True
+        return False
+
+    def _publication_evidence_matches(
+        self,
+        key: str,
+        digest: str,
+        *,
+        expected_table_uuid: str | None = None,
+    ) -> bool:
+        status, stored = self._published_evidence_status(key)
+        if status == "ok":
+            return stored is not None and stored == digest
+        if status == "forbidden":
+            upload_key = _staged_upload_key(key, digest)
+            if upload_key is None:
+                return False
+            return self._table_has_upload_key(upload_key, expected_table_uuid=expected_table_uuid)
+        return False
 
     def _accept_already_published(self, payload: dict, files: list) -> int:
         """The receipt exists and our request is not the one it was
@@ -4205,8 +4371,14 @@ class HoglakeSink:
         warning below names the key so it can be traced.
         """
         if self._prepared_evidence_digest is not None:
-            stored_evidence = self._published_evidence_digest(payload["idempotency_key"])
-            if stored_evidence != self._prepared_evidence_digest:
+            expected_uuid = (payload.get("appends") or [{}])[0].get("expected_table_uuid")
+            if not isinstance(expected_uuid, str) or not expected_uuid:
+                expected_uuid = None
+            if not self._publication_evidence_matches(
+                payload["idempotency_key"],
+                self._prepared_evidence_digest,
+                expected_table_uuid=expected_uuid,
+            ):
                 self._discard_prepared(
                     "stored staged publication evidence does not match this registration",
                     reason="staged_evidence_changed",

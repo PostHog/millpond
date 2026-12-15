@@ -22,7 +22,7 @@ import math
 import re
 import sys
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -1258,6 +1258,78 @@ def _published_schema(schema: pa.Schema) -> pa.Schema:
     return pa.schema(fields)
 
 
+def _accepts_keyword(fn, name: str) -> bool:
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    parameter = parameters.get(name)
+    return parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _evidence_field(value: bytes) -> bytes:
+    return len(value).to_bytes(8, "big") + value
+
+
+def _evidence_clock(value: datetime | None) -> bytes:
+    if value is None:
+        return b"n"
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        return b"x"
+    utc = value.astimezone(UTC)
+    delta = utc - _EPOCH
+    micros = (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+    return b"t" + str(micros).encode("ascii")
+
+
+def staged_evidence_digest(
+    entries: Iterable[tuple[Sequence[object], int | None, datetime | None]],
+) -> str:
+    """Canonical digest of receipt-derived rows.
+
+    Each entry is ``(key_fields, presence_version, inserted_at)``. Rows are
+    sorted by their canonical encoding so chunk layout, Arrow offsets and row
+    order do not affect the digest, while swapping evidence between receipt
+    keys or changing an explicit null does. ``None`` is a distinct value for
+    both the presence marker and the clock.
+    """
+    encoded_rows: list[bytes] = []
+    for key_fields, version, clock in entries:
+        fields = [_evidence_field(b"s" + str(value).encode("utf-8")) for value in key_fields]
+        version_bytes = b"n" if version is None else b"i" + str(version).encode("ascii")
+        fields.append(_evidence_field(version_bytes))
+        fields.append(_evidence_field(_evidence_clock(clock)))
+        encoded_rows.append(b"".join(fields))
+    encoded_rows.sort()
+    digest = hashlib.sha256()
+    digest.update(b"staged-evidence-v2\0")
+    digest.update(len(encoded_rows).to_bytes(8, "big"))
+    for row in encoded_rows:
+        digest.update(len(row).to_bytes(8, "big"))
+        digest.update(row)
+    return digest.hexdigest()
+
+
+def plan_evidence_digest(plan: _ReceiptJoinPlan) -> str:
+    entries = []
+    for index in sorted(plan.ready_keys):
+        key = plan.ready_keys[index]
+        entries.append(
+            (
+                (key.team_id, key.target_generation, key.source_id, key.copy_id),
+                SOURCE_INSERTED_AT_VERSION,
+                plan.ready_clock.get(index),
+            )
+        )
+    return staged_evidence_digest(entries)
+
+
 class StagedSink:
     """Sink wrapper that joins staged rows to receipts before publication.
 
@@ -1825,6 +1897,7 @@ class StagedSink:
                 f"holding flush of {batch.num_rows} row(s): {len(plan.blocked_reason)} row(s) "
                 f"lack publishable receipt evidence ({summary})"
             )
+        evidence_digest = plan_evidence_digest(plan)
         joined = _materialize_receipt_join(batch, plan)
         if joined.ready is None:
             return 0
@@ -1861,6 +1934,8 @@ class StagedSink:
             inner_write_kwargs["commit_key"] = staged_key
         if callable(staged_key_fn) or dynamic_generation:
             inner_write_kwargs["expected_table_uuid"] = generation
+        if _accepts_keyword(self._sink.write, "staged_evidence_digest"):
+            inner_write_kwargs["staged_evidence_digest"] = evidence_digest
         self._inner_write_attempted = True
         try:
             return self._sink.write(published, **inner_write_kwargs)

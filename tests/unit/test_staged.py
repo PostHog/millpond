@@ -2051,3 +2051,77 @@ class TestStagedSink:
         stable_sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=stable_lookup)
         assert stable_sink.write(conversion.table) == 1
         assert inner.writes[0][1]["expected_table_uuid"] == "events-v1"
+
+
+class TestStagedEvidenceDigest:
+    def _plan(self, table, receipts):
+        row_keys = staged._row_keys(table, "events-v1")
+        return staged._plan_receipt_join(
+            table,
+            receipts,
+            target_generation="events-v1",
+            row_keys=row_keys,
+        )
+
+    def test_plan_digest_is_keyed_order_independent_and_detects_clock_swap(self):
+        conversion = staged.convert(
+            [
+                _message(uuid="u1", source_id="s1", copy_id="c1"),
+                _message(uuid="u2", source_id="s2", copy_id="c2"),
+            ]
+        )
+        assert conversion.table is not None
+        table = conversion.table
+        receipts = [
+            _receipt(source_id="s2", copy_id="c2", inserted_at=CLOCK_B),
+            _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A),
+        ]
+        digest = staged.plan_evidence_digest(self._plan(table, receipts))
+        reordered = table.take([1, 0])
+        assert staged.plan_evidence_digest(self._plan(reordered, list(reversed(receipts)))) == digest
+        swapped = [
+            _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_B),
+            _receipt(source_id="s2", copy_id="c2", inserted_at=CLOCK_A),
+        ]
+        assert staged.plan_evidence_digest(self._plan(table, swapped)) != digest
+        explicit_null = [
+            _receipt(source_id="s1", copy_id="c1", inserted_at=None),
+            _receipt(source_id="s2", copy_id="c2", inserted_at=CLOCK_B),
+        ]
+        assert staged.plan_evidence_digest(self._plan(table, explicit_null)) != digest
+
+    def test_staged_sink_passes_canonical_digest_for_reordered_rows(self):
+        class _EvidenceSink(_FakeSink):
+            def __init__(self):
+                super().__init__()
+                self.digests = []
+
+            def write(self, batch, *, expected_table_uuid=None, staged_evidence_digest=None, **kwargs):
+                self.digests.append(staged_evidence_digest)
+                return super().write(batch, expected_table_uuid=expected_table_uuid, **kwargs)
+
+        conversion = staged.convert(
+            [
+                _message(uuid="u1", source_id="s1", copy_id="c1"),
+                _message(uuid="u2", source_id="s2", copy_id="c2"),
+            ]
+        )
+        assert conversion.table is not None
+        receipts = [
+            _receipt(source_id="s2", copy_id="c2", inserted_at=CLOCK_B),
+            _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A),
+        ]
+        inner = _EvidenceSink()
+        sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: receipts)
+        assert sink.write(conversion.table) == 2
+        reordered = conversion.table.take([1, 0])
+        assert sink.write(reordered) == 2
+        assert inner.digests[0] == inner.digests[1]
+        assert inner.digests[0] is not None
+        swapped = [
+            _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_B),
+            _receipt(source_id="s2", copy_id="c2", inserted_at=CLOCK_A),
+        ]
+        swapped_sink = StagedSink(inner, target_generation="events-v1", receipt_lookup=lambda keys: swapped)
+        assert swapped_sink.write(conversion.table) == 2
+        assert inner.digests[2] != inner.digests[0]
