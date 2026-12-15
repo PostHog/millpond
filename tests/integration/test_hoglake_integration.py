@@ -4513,7 +4513,6 @@ class TestStagedSink:
         with pytest.raises(NotFoundError):
             _table(client, cfg).info(totals=False)
 
-
     def test_raw_staged_tables_hold_before_plain_sink_without_snapshot_or_commit(self, hog_stack, client):
         cfg = _fresh()
         inner = HoglakeSink(cfg)

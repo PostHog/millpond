@@ -567,9 +567,7 @@ class TestCheckpointRecovery:
         assert ledger.committed_intervals(scope, "events", 0) == [(10, 10)]
         assert ledger.is_committed(scope, "events", 0, 10)
         assert not ledger.is_committed(scope, "events", 0, 11)
-        outcome = ledger._conn.execute(
-            "SELECT outcome, reason FROM outcomes WHERE offset_value = 11"
-        ).fetchone()
+        outcome = ledger._conn.execute("SELECT outcome, reason FROM outcomes WHERE offset_value = 11").fetchone()
         assert outcome == ("already_handled", "committed-copy:events:0:10:c1")
         assert ledger.advance_checkpoint(token, "events", 0) == 12
         ledger.close()

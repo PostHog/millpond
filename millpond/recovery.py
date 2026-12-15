@@ -651,9 +651,7 @@ class RecoveryLedger:
         )
         columns = {row[1] for row in self._conn.execute("PRAGMA table_info(flushes)").fetchall()}
         if "already_handled_copies_json" not in columns:
-            self._conn.execute(
-                "ALTER TABLE flushes ADD COLUMN already_handled_copies_json TEXT NOT NULL DEFAULT '[]'"
-            )
+            self._conn.execute("ALTER TABLE flushes ADD COLUMN already_handled_copies_json TEXT NOT NULL DEFAULT '[]'")
         # Rows written before preparation and uncertain submission were
         # separate states are uncertain: a commit request may have been sent.
         self._conn.execute("UPDATE flushes SET state = 'uncertain' WHERE state = 'pending'")
@@ -795,9 +793,7 @@ class RecoveryLedger:
         *,
         commit_key: str | None = None,
         planned_copies: Iterable[PublishedCopy | Sequence[Any]] | None = None,
-        already_handled_copies: Iterable[
-            tuple[PublishedCopy | Sequence[Any], PublishedCopy | Sequence[Any]]
-        ]
+        already_handled_copies: Iterable[tuple[PublishedCopy | Sequence[Any], PublishedCopy | Sequence[Any]]]
         | None = None,
         exact: bool = False,
     ) -> FlushAttempt:
@@ -1177,7 +1173,9 @@ class RecoveryLedger:
                     (token.scope.key, duplicate.topic, duplicate.partition, duplicate.offset),
                 ).fetchone()
                 if delivery is None or duplicate.copy_id not in json.loads(delivery[0]):
-                    raise ValueError(f"already-handled copy {duplicate!r} is not an expected copy of a delivered record")
+                    raise ValueError(
+                        f"already-handled copy {duplicate!r} is not an expected copy of a delivered record"
+                    )
                 handled_ids.add(duplicate_key)
             for planned_copy in stored_plan:
                 key = (planned_copy.topic, planned_copy.partition, planned_copy.offset, planned_copy.copy_id)
@@ -1286,8 +1284,7 @@ class RecoveryLedger:
                     duplicate.copy_id,
                     "already_handled",
                     reason=(
-                        f"committed-copy:{committed.topic}:{committed.partition}:"
-                        f"{committed.offset}:{committed.copy_id}"
+                        f"committed-copy:{committed.topic}:{committed.partition}:{committed.offset}:{committed.copy_id}"
                     ),
                     now=now,
                 )
@@ -2704,9 +2701,7 @@ class RecoveryController:
                             f"pending flush {attempt.flush_id} has a commit key that is not bound to its "
                             "recovery publication plan; refusing to credit a reused receipt"
                         )
-                    self.ledger.mark_committed(
-                        self.token, attempt, published_copies=attempt.published_plan_copies
-                    )
+                    self.ledger.mark_committed(self.token, attempt, published_copies=attempt.published_plan_copies)
                     for topic, partition in sorted({(r.topic, r.partition) for r in attempt.ranges}):
                         self.ledger.advance_checkpoint(self.token, topic, partition)
                 elif outcome == "not_committed":
@@ -2727,9 +2722,7 @@ class RecoveryController:
         *,
         commit_key: str | None = None,
         planned_copies: Iterable[PublishedCopy | Sequence[Any]] | None = None,
-        already_handled_copies: Iterable[
-            tuple[PublishedCopy | Sequence[Any], PublishedCopy | Sequence[Any]]
-        ]
+        already_handled_copies: Iterable[tuple[PublishedCopy | Sequence[Any], PublishedCopy | Sequence[Any]]]
         | None = None,
         exact: bool = False,
     ) -> FlushAttempt:

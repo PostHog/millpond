@@ -8449,13 +8449,8 @@ class TestStagedPreparedReconciliation:
         assert not sink.commit_key_matches(scope_b, offsets, planned, key_a)
         assert not sink.commit_key_matches(scope_a, offsets, planned, key_b)
         identities = staged._staged_copy_identities(planned)
-        assert (
-            inner.staged_commit_key(TABLE_UUID, offsets, identities, stream_identity="stream-a")
-            == key_a
-        )
-        assert not inner.staged_commit_key_matches(
-            TABLE_UUID, offsets, identities, key_a, stream_identity="stream-b"
-        )
+        assert inner.staged_commit_key(TABLE_UUID, offsets, identities, stream_identity="stream-a") == key_a
+        assert not inner.staged_commit_key_matches(TABLE_UUID, offsets, identities, key_a, stream_identity="stream-b")
 
     def test_staged_explicit_commit_key_replays_fresh_sink_receipt(self):
         inner, client, catalog, ns, table = _sink(columns=self._columns())

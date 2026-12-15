@@ -1278,9 +1278,7 @@ def _flush(
     staged_input_copy_ids: tuple[str, ...] = ()
     expected_published_copy_ids: tuple[str, ...] = ()
     expected_published_copies: tuple[recovery_mod.PublishedCopy, ...] = ()
-    already_handled_copies: tuple[
-        tuple[recovery_mod.PublishedCopy, recovery_mod.PublishedCopy], ...
-    ] = ()
+    already_handled_copies: tuple[tuple[recovery_mod.PublishedCopy, recovery_mod.PublishedCopy], ...] = ()
     expected_published_count = pending_records
     deliveries_to_record = None
     ranges = ()
