@@ -8527,7 +8527,100 @@ class TestStagedEvidenceDigest:
         assert s.write(batch, kafka_offsets=offsets, commit_key=key) == 0
         assert s._prepared is None
         assert table.prepare_append_tables.call_count == 1
-        assert catalog.commit_prepared.call_count == 2
+        assert catalog.commit_prepared.call_count == 1
+
+    @patch("millpond.hoglake.metrics")
+    def test_reused_key_evidence_recreation_holds_before_success(self, mock_metrics):
+        columns = [
+            *_EVENTS_COLUMNS,
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        s, client, catalog, ns, table = _sink(columns=columns)
+        s.require_columns(self._TYPES)
+        batch = pa.table(
+            {
+                "uuid": ["a"],
+                "inserted_at": pa.array([datetime(2026, 1, 1, tzinfo=UTC)], type=pa.timestamp("us", tz="UTC")),
+                "_source_inserted_at_version": pa.array([1], type=pa.int16()),
+            }
+        )
+        offsets = (("events", 0, 0, 0),)
+        key = "staged-key"
+        digest = hoglake._staged_evidence_digest(batch)
+        catalog.commit_prepared.side_effect = [
+            ValidationError(
+                "validation",
+                status_code=422,
+                detail="idempotency_key reused with a different request",
+            )
+        ]
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+        replacement = "0e0b6c8e-0000-0000-0000-000000000099"
+
+        def snapshots(*args, **kwargs):
+            table.table_uuid = replacement
+            return [MagicMock(snapshot_id=7, message=f"staged_evidence={digest}")]
+
+        catalog.snapshots.side_effect = snapshots
+        with pytest.raises(hoglake.HoglakeSinkError, match="generation changed") as held:
+            s.write(batch, kafka_offsets=offsets, commit_key=key)
+        assert held.value.generation_changed is True
+        assert s._prepared is not None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+
+    @patch("millpond.hoglake.metrics")
+    def test_reused_key_corrected_receipt_releases_prepared_replay(self, mock_metrics):
+        columns = [
+            *_EVENTS_COLUMNS,
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        s, client, catalog, ns, table = _sink(columns=columns)
+        s.require_columns(self._TYPES)
+        clock_a = datetime(2026, 1, 1, tzinfo=UTC)
+        clock_b = datetime(2026, 1, 2, tzinfo=UTC)
+        batch_a = pa.table(
+            {
+                "uuid": ["a"],
+                "inserted_at": pa.array([clock_a], type=pa.timestamp("us", tz="UTC")),
+                "_source_inserted_at_version": pa.array([1], type=pa.int16()),
+            }
+        )
+        batch_b = pa.table(
+            {
+                "uuid": ["a"],
+                "inserted_at": pa.array([clock_b], type=pa.timestamp("us", tz="UTC")),
+                "_source_inserted_at_version": pa.array([1], type=pa.int16()),
+            }
+        )
+        offsets = (("events", 0, 0, 0),)
+        key = "staged-key"
+        digest_a = hoglake._staged_evidence_digest(batch_a)
+        catalog.commit_prepared.side_effect = [
+            ValidationError(
+                "validation",
+                status_code=422,
+                detail="idempotency_key reused with a different request",
+            )
+        ]
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+        catalog.snapshots.return_value = [MagicMock(snapshot_id=7, message=f"staged_evidence={digest_a}")]
+        with pytest.raises(hoglake.HoglakeSinkError, match="does not match") as held:
+            s.write(batch_b, kafka_offsets=offsets, commit_key=key)
+        assert held.value.staged_evidence_changed is True
+        assert s._prepared is not None
+        assert s._prepared_reused_key == key
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+
+        assert s.write(batch_a, kafka_offsets=offsets, commit_key=key) == 0
+        assert s._prepared is None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
 
 
 class TestClientCredentialsAuth:
