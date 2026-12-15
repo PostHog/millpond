@@ -935,6 +935,13 @@ def _is_permanent_write_failure(exc: BaseException | None) -> bool:
     return exc is not None and getattr(exc, _PERMANENT_WRITE_ATTR, False) is True
 
 
+def _mark_permanent_write_failure(exc: BaseException) -> None:
+    try:
+        setattr(exc, _PERMANENT_WRITE_ATTR, True)
+    except AttributeError:
+        pass  # an exception type with __slots__: the final flush just runs
+
+
 def _final_flush_decision(pending_records: int, loop_error: BaseException | None, started: bool) -> str:
     """What main()'s shutdown path does with the pending buffer:
     `none` (nothing pending, or startup never got a sink and consumer),
@@ -1203,10 +1210,7 @@ def _write_with_retry(
                     error_type,
                     exc_info=True,
                 )
-                try:
-                    setattr(exc, _PERMANENT_WRITE_ATTR, True)
-                except AttributeError:
-                    pass  # an exception type with __slots__: the final flush just runs
+                _mark_permanent_write_failure(exc)
                 raise
             if attempt == max_attempts - 1:
                 raise
@@ -1751,6 +1755,10 @@ def _flush(
                 "refusing to rebuild or resend until reconciliation proves the outcome",
                 attempt.flush_id,
             )
+            # This raise exits before the retry loop can tag the failure
+            # permanent. Keep shutdown's final flush from reopening the
+            # uncertain attempt and rebuilding a fresh request.
+            _mark_permanent_write_failure(_exc)
             raise _exc
         if definitive:
             # The server answered and refused this commit, so no receipt
