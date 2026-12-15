@@ -2237,9 +2237,7 @@ def main():
                 if recovery is not None:
                     pending_deliveries.extend(
                         (topic, partition, offset, copy_id)
-                        for (topic, partition, offset), copy_id in zip(
-                            next_deliveries, next_copy_ids, strict=True
-                        )
+                        for (topic, partition, offset), copy_id in zip(next_deliveries, next_copy_ids, strict=True)
                     )
                 staged_pending.add(staged.StagedConversion(table=next_table))
                 _merge_offset_ranges(offsets, next_offsets)
