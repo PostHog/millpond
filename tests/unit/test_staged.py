@@ -1609,11 +1609,12 @@ class TestStagedSink:
         assert COPY_ID_COLUMN not in inner.writes[0][0].column_names
 
     def test_staged_sink_forwards_recovery_write_kwargs_and_delegates_flags(self):
-        inner = _FakeSink()
+        generation = "0e0b6c8e-0000-0000-0000-000000000001"
+        inner = _FakeSink(generation=generation)
         inner.last_write_was_pre_submit = lambda: False
         inner.last_write_was_definitive_refusal = lambda: True
         inner.last_write_was_replay = lambda: True
-        receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)
+        receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A, target_generation=generation)
         sink = StagedSink(inner, receipt_lookup=lambda keys: [receipt])
         conversion = staged.convert([_message(source_id="s1", copy_id="c1")])
         assert conversion.table is not None
@@ -1622,13 +1623,13 @@ class TestStagedSink:
             sink.write(
                 conversion.table,
                 kafka_offsets=(("events", 0, 0, 0),),
-                expected_table_uuid="0e0b6c8e-0000-0000-0000-000000000001",
+                expected_table_uuid=generation,
                 require_all_rows=True,
             )
             == 1
         )
 
-        assert inner.writes[0][1]["expected_table_uuid"] == "0e0b6c8e-0000-0000-0000-000000000001"
+        assert inner.writes[0][1]["expected_table_uuid"] == generation
         assert inner.writes[0][1]["require_all_rows"] is True
         assert sink.last_write_was_pre_submit() is False
         assert sink.last_write_was_definitive_refusal() is True

@@ -1089,9 +1089,17 @@ class HoglakeSinkError(RuntimeError):
     partition spec changing under an already-prepared payload.
     """
 
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    def __init__(self, message: str, *, retryable: bool = False, generation_changed: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.generation_changed = generation_changed
+
+
+class _GenerationChangedError(HoglakeSinkError, DestinationChangedError):
+    """A pinned write observed a different destination table generation."""
+
+    def __init__(self, message: str) -> None:
+        HoglakeSinkError.__init__(self, message, generation_changed=True)
 
 
 def is_retryable(exc: BaseException) -> bool:
@@ -2622,9 +2630,9 @@ class HoglakeSink:
             if expected_table_uuid is not None:
                 prepared_for = (self._prepared.get("appends") or [{}])[0].get("expected_table_uuid")
                 if prepared_for != expected_table_uuid:
-                    raise DestinationChangedError(
-                        f"prepared payload targets table_uuid {prepared_for}, but the recovery ledger "
-                        f"pins generation {expected_table_uuid}; refusing to replay the predecessor's key"
+                    raise _GenerationChangedError(
+                        f"prepared payload targets table_uuid {prepared_for}, but this flush pins "
+                        f"generation {expected_table_uuid}; refusing to replay it"
                     )
             if commit_key is None or self._prepared.get("idempotency_key") == commit_key:
                 return self._commit_prepared(on_commit_submit=on_commit_submit)
@@ -2640,9 +2648,9 @@ class HoglakeSink:
         else:
             table = self._ensure_table(batch.schema)
         if expected_table_uuid is not None and self._table_uuid != expected_table_uuid:
-            raise DestinationChangedError(
-                f"destination table generation changed to {self._table_uuid}, but the recovery ledger "
-                f"pins {expected_table_uuid}; refusing to prepare or commit under the predecessor's key"
+            raise _GenerationChangedError(
+                f"destination table generation changed to {self._table_uuid}, but this flush pins "
+                f"{expected_table_uuid}; refusing to prepare or commit"
             )
         key = commit_key or self._flush_key(self._table_uuid, kafka_offsets)
         batch = self._evolve_and_align(table, batch)
@@ -2731,9 +2739,9 @@ class HoglakeSink:
             # This sink has never read one.
             self._adopt_info(table.info(totals=False))
             if expected_table_uuid is not None and self._live_info.table_uuid != expected_table_uuid:
-                raise DestinationChangedError(
-                    f"destination table generation changed to {self._live_info.table_uuid}, but the recovery "
-                    f"ledger pins {expected_table_uuid}; refusing to prepare under the predecessor's key"
+                raise _GenerationChangedError(
+                    f"destination table generation changed to {self._live_info.table_uuid}, but this flush pins "
+                    f"{expected_table_uuid}; refusing to prepare under the predecessor's key"
                 )
             batch = self._null_fill_missing(batch)
             return self._prepare(table, batch, key, facts, **prepare_kwargs)
@@ -2816,7 +2824,7 @@ class HoglakeSink:
             self._refresh_handle(reconcile=reconcile)
         if self._table is not None:
             if expected_table_uuid is not None and self._table_uuid != expected_table_uuid:
-                raise DestinationChangedError(
+                raise _GenerationChangedError(
                     f"destination table generation changed to {self._table_uuid}, but the recovery ledger "
                     f"pins {expected_table_uuid}; refusing metadata changes on the replacement table"
                 )
@@ -2824,7 +2832,7 @@ class HoglakeSink:
         cfg = self._cfg
         table = _namespace_handle(self._catalog, cfg.hoglake_namespace).table(cfg.hoglake_table)
         if expected_table_uuid is not None and table.table_uuid != expected_table_uuid:
-            raise DestinationChangedError(
+            raise _GenerationChangedError(
                 f"destination table generation changed to {table.table_uuid}, but the recovery ledger "
                 f"pins {expected_table_uuid}; refusing metadata changes on the replacement table"
             )
@@ -2832,7 +2840,7 @@ class HoglakeSink:
         if expected_table_uuid is not None:
             info = table.info(totals=False)
             if info.table_uuid != expected_table_uuid:
-                raise DestinationChangedError(
+                raise _GenerationChangedError(
                     f"destination table generation changed to {info.table_uuid}, but the recovery ledger "
                     f"pins {expected_table_uuid}; refusing metadata changes on the replacement table"
                 )
@@ -2853,7 +2861,7 @@ class HoglakeSink:
             self._refresh_handle()
         if self._table is not None:
             if self._table_uuid != expected_table_uuid:
-                raise DestinationChangedError(
+                raise _GenerationChangedError(
                     f"destination table generation changed to {self._table_uuid}, but the recovery ledger "
                     f"pins {expected_table_uuid}; refusing to prepare or commit under the predecessor's key"
                 )
@@ -2861,7 +2869,7 @@ class HoglakeSink:
         try:
             return self._resolve_existing_table(expected_table_uuid=expected_table_uuid)
         except NotFoundError as e:
-            raise DestinationChangedError(
+            raise _GenerationChangedError(
                 f"destination table {self._cfg.hoglake_namespace}.{self._cfg.hoglake_table} is missing, "
                 f"but the recovery ledger pins generation {expected_table_uuid}; refusing to recreate it"
             ) from e
@@ -2927,7 +2935,7 @@ class HoglakeSink:
         else:
             table = self._table
             if expected_uuid is not None and self._table_uuid != expected_uuid:
-                raise DestinationChangedError(
+                raise _GenerationChangedError(
                     f"destination table generation changed to {self._table_uuid}, but the recovery ledger "
                     f"pins {expected_uuid}; refusing metadata changes on the replacement table"
                 )
@@ -5376,7 +5384,7 @@ class HoglakeSink:
         """
         if self._live_info_is_fresh() and not self._write_handle_behind:
             if expected_table_uuid is not None and self._live_info.table_uuid != expected_table_uuid:
-                raise DestinationChangedError(
+                raise _GenerationChangedError(
                     f"destination table generation changed to {self._live_info.table_uuid}, but the recovery "
                     f"ledger pins {expected_table_uuid}; refusing metadata changes on the replacement table"
                 )
@@ -5401,7 +5409,7 @@ class HoglakeSink:
             return self._live_info
         info = self._adopt_info(table.info(totals=False))
         if expected_table_uuid is not None and info.table_uuid != expected_table_uuid:
-            raise DestinationChangedError(
+            raise _GenerationChangedError(
                 f"destination table generation changed to {info.table_uuid}, but the recovery ledger "
                 f"pins {expected_table_uuid}; refusing metadata changes on the replacement table"
             )

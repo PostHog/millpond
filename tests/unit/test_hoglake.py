@@ -8766,8 +8766,6 @@ class TestStagedPreparedReconciliation:
         catalog.commit_prepared.assert_not_called()
 
     def test_staged_pinned_binding_drop_after_receipt_miss_does_not_create_table(self, monkeypatch):
-        from millpond.recovery import DestinationChangedError
-
         inner, _client, catalog, ns, table = _sink(columns=self._columns())
         conversion = self._conversion()
         clock = datetime(2026, 3, 1, tzinfo=UTC)
@@ -8785,7 +8783,7 @@ class TestStagedPreparedReconciliation:
             return result
 
         monkeypatch.setattr(inner, "reconcile_staged_receipt", drop_after_probe)
-        with pytest.raises(DestinationChangedError, match="missing"):
+        with pytest.raises(staged.StagingGenerationHeld, match="missing"):
             sink.write(
                 conversion.table,
                 kafka_offsets=(("events_json", 0, 0, 0),),
