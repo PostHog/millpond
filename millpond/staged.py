@@ -36,6 +36,8 @@ STAGED_TABLE_METADATA_KEY = b"millpond.staged_table"
 STAGED_TABLE_METADATA_VALUE = b"v1"
 MAX_CANONICAL_OBJECT_MEMBERS = 100_000
 MAX_CANONICAL_TOTAL_OBJECT_MEMBERS = 500_000
+MAX_CANONICAL_CONTAINERS = 100_000
+MAX_SCAN_FAILURE_PARSE_BYTES = 64 * 1024
 INSERTED_AT_COLUMN = "inserted_at"
 SOURCE_INSERTED_AT_VERSION_COLUMN = "_source_inserted_at_version"
 SINK_INSERTED_AT_COLUMN = "_inserted_at"
@@ -249,6 +251,13 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
     digest = hashlib.sha256()
     captured: bytes | None = None
     total_object_members = 0
+    container_count = 0
+
+    def consume_container() -> None:
+        nonlocal container_count
+        if container_count >= MAX_CANONICAL_CONTAINERS:
+            raise _CanonicalPayloadLimitError("JSON container limit exceeded")
+        container_count += 1
 
     def skip_ws(index: int) -> int:
         while index < len(raw) and raw[index] in b" \t\r\n":
@@ -271,6 +280,7 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
         if byte == 0x7B:
             return scan_object(index, target, top_level=top_level)
         if byte == 0x5B:
+            consume_container()
             target.update(b"l")
             index = skip_ws(index + 1)
             if index < len(raw) and raw[index] == 0x5D:
@@ -310,6 +320,7 @@ def _scan_raw_source_payload(raw: bytes, *, capture_key: str | None = None) -> t
 
     def scan_object(index: int, target, *, top_level: bool = False) -> int:
         nonlocal captured, total_object_members
+        consume_container()
         index = skip_ws(index + 1)
         entries: dict[str, bytes] = {}
         if index < len(raw) and raw[index] == 0x7D:
@@ -570,7 +581,13 @@ def convert(messages: list[bytes], json_text_columns: Collection[str] = ()) -> S
         except _CanonicalPayloadLimitError:
             rejections.append(REASON_UNSUPPORTED_PAYLOAD)
             continue
+        except MemoryError:
+            rejections.append(REASON_UNSUPPORTED_PAYLOAD)
+            continue
         except Exception:
+            if len(raw_json) > MAX_SCAN_FAILURE_PARSE_BYTES:
+                rejections.append(REASON_UNSUPPORTED_PAYLOAD)
+                continue
             scan_failed = True
             payload = ""
             raw_uuid_token = None
