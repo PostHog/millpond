@@ -9476,6 +9476,170 @@ class TestStagedPreparedReconciliation:
         assert table.prepare_append_tables.call_count == 1
         assert catalog.commit_prepared.call_count == 2
 
+    @patch("millpond.main.time")
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
+    def test_prepared_evidence_timeout_holds_through_flush_and_retries_without_upload(
+        self, mock_metrics, mock_server, mock_time
+    ):
+        from millpond import main
+
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("response lost")]
+        conversion = self._conversion()
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [staged.Receipt(7, TABLE_UUID, "s1", "c1", clock, 1) for _ in keys],
+        )
+        offsets = (("events_json", 0, 0, 0),)
+        with pytest.raises(httpx.ReadTimeout):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        key = inner._prepared["idempotency_key"]
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+        snapshot_calls = {"count": 0}
+
+        def snapshots(*args, **kwargs):
+            snapshot_calls["count"] += 1
+            if snapshot_calls["count"] == 1:
+                raise httpx.ReadTimeout("snapshot timeout")
+            return [SimpleNamespace(snapshot_id=7, message=f"staged_evidence={inner._prepared_evidence_digest}")]
+
+        catalog.snapshots.side_effect = snapshots
+        kafka = MagicMock()
+        with pytest.raises(staged.StagingEvidenceHeld):
+            main._flush(
+                sink,
+                _cfg(),
+                kafka,
+                conversion.table,
+                100,
+                1,
+                {("events_json", 0): (0, 0)},
+                1.0,
+            )
+        kafka.commit.assert_not_called()
+        assert inner._prepared is not None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+
+        main._flush(
+            sink,
+            _cfg(),
+            kafka,
+            conversion.table,
+            100,
+            1,
+            {("events_json", 0): (0, 0)},
+            1.0,
+        )
+        kafka.commit.assert_called_once()
+        assert inner._prepared is None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+        assert snapshot_calls["count"] == 2
+
+    def test_reused_key_evidence_recreation_holds_before_success(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        batch = pa.table(
+            {
+                "uuid": ["a"],
+                "inserted_at": pa.array([datetime(2026, 1, 1, tzinfo=UTC)], type=pa.timestamp("us", tz="UTC")),
+                "_source_inserted_at_version": pa.array([1], type=pa.int16()),
+            }
+        )
+        offsets = (("events", 0, 0, 0),)
+        key = "staged-key"
+        digest = hoglake._staged_evidence_digest(batch)
+        catalog.commit_prepared.side_effect = [
+            ValidationError(
+                "validation",
+                status_code=422,
+                detail="idempotency_key reused with a different request",
+            )
+        ]
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+        replacement = "0e0b6c8e-0000-0000-0000-000000000099"
+
+        def snapshots(*args, **kwargs):
+            table.table_uuid = replacement
+            return [SimpleNamespace(snapshot_id=7, message=f"staged_evidence={digest}")]
+
+        catalog.snapshots.side_effect = snapshots
+        with pytest.raises(hoglake.HoglakeSinkError, match="generation changed") as held:
+            inner.write(batch, kafka_offsets=offsets, commit_key=key)
+        assert held.value.generation_changed is True
+        assert inner._prepared is not None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+
+    def test_corrected_receipt_releases_reused_key_prepared_replay(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        scope = SimpleNamespace(generation=TABLE_UUID, stream_identity=None)
+        offsets = (("events_json", 0, 0, 0),)
+        planned = [SimpleNamespace(topic="events_json", partition=0, offset=0, team_id=7, source_id="s1", copy_id="c1")]
+        clock_a = datetime(2026, 3, 1, tzinfo=UTC)
+        clock_b = datetime(2026, 3, 2, tzinfo=UTC)
+        current_clock = {"value": clock_b}
+        sink = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [
+                staged.Receipt(7, TABLE_UUID, "s1", "c1", current_clock["value"], 1) for _ in keys
+            ],
+        )
+        key = sink.commit_key(scope, offsets, planned_copies=planned)
+        assert key is not None
+        digest_a = staged.staged_evidence_digest([((7, TABLE_UUID, "s1", "c1"), 1, clock_a)])
+        receipt_available = {"value": False}
+
+        def commit(*args, **kwargs):
+            receipt_available["value"] = True
+            raise ValidationError(
+                "validation",
+                status_code=422,
+                detail="idempotency_key reused with a different request",
+            )
+
+        def request(method, path, **kwargs):
+            if not receipt_available["value"]:
+                raise NotFoundError("no receipt", status_code=404)
+            return {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+
+        catalog.commit_prepared.side_effect = commit
+        client._request.side_effect = request
+        catalog.snapshots.return_value = [SimpleNamespace(snapshot_id=7, message=f"staged_evidence={digest_a}")]
+        with pytest.raises(staged.StagingEvidenceHeld, match="does not match"):
+            sink.write(
+                conversion.table,
+                kafka_offsets=offsets,
+                commit_key=key,
+                commit_plan=planned,
+                expected_table_uuid=TABLE_UUID,
+            )
+        assert inner._prepared is not None
+        assert inner._prepared_reused_key == key
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+
+        current_clock["value"] = clock_a
+        assert (
+            sink.write(
+                conversion.table,
+                kafka_offsets=offsets,
+                commit_key=key,
+                commit_plan=planned,
+                expected_table_uuid=TABLE_UUID,
+            )
+            == 1
+        )
+        assert sink.last_write_was_replay() is True
+        assert inner._prepared is None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+
     def test_staged_evidence_aware_write_skips_plain_receipt_probe(self):
         inner, client, catalog, ns, table = _sink(columns=self._columns())
         conversion = self._conversion()
@@ -9952,7 +10116,7 @@ class TestStagedEvidenceDigest:
         assert s.write(batch, kafka_offsets=offsets, commit_key=key) == 0
         assert s._prepared is None
         assert table.prepare_append_tables.call_count == 1
-        assert catalog.commit_prepared.call_count == 2
+        assert catalog.commit_prepared.call_count == 1
 
 
 class TestClientCredentialsAuth:
