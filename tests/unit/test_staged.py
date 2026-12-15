@@ -1741,3 +1741,42 @@ class TestStagedSink:
         assert sink.last_write_was_pre_submit() is True
         assert sink.last_write_was_definitive_refusal() is False
         assert sink.last_write_was_replay() is False
+
+    def test_staged_sink_checks_getter_only_generation_against_configured_and_bound_pins(self):
+        class _GetterOnlySink(_FakeSink):
+            def __init__(self, generation):
+                super().__init__()
+                self.generation = generation
+                self.prepare_staged_generation = None
+
+            def staged_generation(self):
+                return self.generation
+
+        inner = _GetterOnlySink("events-v2")
+        lookup_calls = []
+        sink = StagedSink(
+            inner,
+            target_generation="events-v1",
+            receipt_lookup=lambda keys: lookup_calls.append(tuple(keys)) or (),
+        )
+        conversion = staged.convert([_message()])
+        assert conversion.table is not None
+        with pytest.raises(staged.StagingGenerationHeld):
+            sink.write(conversion.table)
+        assert lookup_calls == []
+        assert inner.writes == []
+
+        inner.generation = "events-v1"
+        receipt = _receipt()
+        bound_sink = StagedSink(
+            inner,
+            receipt_lookup=lambda keys: lookup_calls.append(tuple(keys)) or [receipt],
+        )
+        assert bound_sink.write(conversion.table) == 1
+        assert lookup_calls
+        inner.generation = "events-v2"
+        lookup_calls.clear()
+        with pytest.raises(staged.StagingGenerationHeld):
+            bound_sink.write(conversion.table)
+        assert lookup_calls == []
+        assert len(inner.writes) == 1

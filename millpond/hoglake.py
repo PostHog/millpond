@@ -2646,13 +2646,16 @@ class HoglakeSink:
             # and the specs, and the totals are a count plus two sums
             # over every live file row of the table (~15M on prod-us).
             # This sink has never read one.
-            self._adopt_info(table.info(totals=False))
-            if expected_table_uuid is not None and self._live_info.table_uuid != expected_table_uuid:
+            refreshed_info = table.info(totals=False)
+            if expected_table_uuid is not None and (
+                self._table_uuid != expected_table_uuid or refreshed_info.table_uuid != expected_table_uuid
+            ):
                 raise HoglakeSinkError(
-                    f"destination table generation changed to {self._live_info.table_uuid}, but this flush pins "
+                    f"destination table generation changed to {refreshed_info.table_uuid}, but this flush pins "
                     f"{expected_table_uuid}; refusing to prepare under the predecessor's key",
                     generation_changed=True,
                 )
+            self._adopt_info(refreshed_info)
             batch = self._null_fill_missing(batch)
             return self._prepare(table, batch, key, facts, **prepare_kwargs)
 
@@ -3219,7 +3222,7 @@ class HoglakeSink:
         directories as it has values, which is one more reason
         `_count_orphans` names uris and not a prefix.
         """
-        info = self._table_info(table)
+        info = self._table_info(table, expected_table_uuid=expected_table_uuid)
         if expected_table_uuid is not None and (
             self._table_uuid != expected_table_uuid or info.table_uuid != expected_table_uuid
         ):
@@ -4984,7 +4987,7 @@ class HoglakeSink:
             return False
         return self._monotonic() - self._live_info_read_at < self._live_info_ttl_s()
 
-    def _table_info(self, table):
+    def _table_info(self, table, *, expected_table_uuid: str | None = None):
         """The destination's live shape, from this sink's cached copy,
         re-reading only on a cold cache or past `_live_info_ttl_s`.
 
@@ -5085,6 +5088,14 @@ class HoglakeSink:
         peek saw before the writer did.
         """
         if self._live_info_is_fresh() and not self._write_handle_behind:
+            if expected_table_uuid is not None and (
+                self._table_uuid != expected_table_uuid or self._live_info.table_uuid != expected_table_uuid
+            ):
+                raise HoglakeSinkError(
+                    f"destination table generation is {self._live_info.table_uuid}, but this flush pins "
+                    f"{expected_table_uuid}; refusing to prepare",
+                    generation_changed=True,
+                )
             if _spec_identity(self._live_info) != self._reconciled_specs:
                 # A FRESH SHAPE IS NOT NECESSARILY A RECONCILED ONE, and
                 # the early return above used to assume it was.
@@ -5104,7 +5115,16 @@ class HoglakeSink:
                 # once per flush.
                 self._reconcile_specs(table, self._live_info)
             return self._live_info
-        info = self._adopt_info(table.info(totals=False))
+        info = table.info(totals=False)
+        if expected_table_uuid is not None and (
+            self._table_uuid != expected_table_uuid or info.table_uuid != expected_table_uuid
+        ):
+            raise HoglakeSinkError(
+                f"destination table generation is {info.table_uuid}, but this flush pins "
+                f"{expected_table_uuid}; refusing to prepare",
+                generation_changed=True,
+            )
+        self._adopt_info(info)
         # Against the info just read, so this costs no second request —
         # and AFTER the adopt, because the comparison resolves config
         # column names through `self._live_columns`.

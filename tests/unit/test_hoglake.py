@@ -2953,6 +2953,20 @@ class TestIdempotentPublication:
         d = self._key(s, (("events", 0, 41, 41), ("events", 1, 17, 17)))
         assert c != d
 
+    def test_pinned_table_info_refuses_replacement_before_spec_reconcile(self, monkeypatch):
+        s, client, catalog, ns, table = _sink()
+        assert s.write(_rows(1)) == 1
+        s._live_info_read_at = None
+        reborn = "deadbeef-0000-0000-0000-000000000000"
+        _set_info(table, _FakeInfo(columns=tuple(_EVENTS_COLUMNS), table_uuid=reborn))
+        reconciled = []
+        monkeypatch.setattr(s, "_reconcile_specs", lambda *args, **kwargs: reconciled.append((args, kwargs)))
+        with pytest.raises(hoglake.HoglakeSinkError, match="pins") as held:
+            s._table_info(table, expected_table_uuid=TABLE_UUID)
+        assert held.value.generation_changed is True
+        assert reconciled == []
+        assert s._live_info.table_uuid == TABLE_UUID
+
     @patch("millpond.hoglake.metrics")
     def test_a_stale_handle_refuses_rather_than_publishing_across_incarnations(self, mock_metrics):
         # `_ensure_table` caches its resolved handle for the pod's life,
