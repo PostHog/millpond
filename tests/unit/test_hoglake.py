@@ -3373,6 +3373,28 @@ class TestRefusedCommitsDropThePayload:
             s.write(_rows(2), kafka_offsets=self.OFFSETS)
         assert s._prepared is not None
 
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_first_send_auth_denial_is_definitive_and_drops_the_payload(self, status):
+        s, client, catalog, ns, table = _sink()
+        catalog.commit_prepared.side_effect = HoglakeError("forbidden", status_code=status)
+        with pytest.raises(HoglakeError):
+            s.write(_rows(2), kafka_offsets=self.OFFSETS)
+        assert s._prepared is None
+        assert s.last_write_was_definitive_refusal() is True
+
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_auth_denial_after_ambiguous_send_preserves_prepared_request(self, status):
+        s, client, catalog, ns, table = _sink()
+        catalog.commit_prepared.side_effect = httpx.ReadTimeout("no response")
+        with pytest.raises(httpx.ReadTimeout):
+            s.write(_rows(2), kafka_offsets=self.OFFSETS)
+        assert s._prepared is not None
+        catalog.commit_prepared.side_effect = HoglakeError("forbidden", status_code=status)
+        with pytest.raises(HoglakeError):
+            s.write(_rows(2), kafka_offsets=self.OFFSETS)
+        assert s._prepared is not None
+        assert s.last_write_was_definitive_refusal() is False
+
     @patch("millpond.hoglake.metrics")
     def test_files_written_counts_only_what_the_commit_registered(self, mock_metrics):
         # The counter is the compaction-debt feed rate. A refused commit

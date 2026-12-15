@@ -655,6 +655,10 @@ def _retry_delay(sink, attempt: int, base: float) -> float:
 _PERMANENT_WRITE_ATTR = "_millpond_write_permanent"
 
 
+class _AmbiguousCommitReconciled(Exception):
+    """A later refusal lost its prepared request; a receipt proved it committed."""
+
+
 def _is_permanent_write_failure(exc: BaseException | None) -> bool:
     return exc is not None and getattr(exc, _PERMANENT_WRITE_ATTR, False) is True
 
@@ -835,6 +839,7 @@ def _write_with_retry(
     write_kwargs=None,
     now=time.monotonic,
     on_attempt_failure=None,
+    on_attempt_start=None,
 ):
     """Write to the sink with exponential backoff on transient failures.
 
@@ -844,7 +849,8 @@ def _write_with_retry(
     `on_attempt_failure`, when supplied, observes each failed sink.write
     attempt before retry classification; recovery uses it to remember an
     earlier uncertain submission across retries so a later refusal cannot
-    abort it.
+    abort it. `on_attempt_start` runs immediately before each send, so a
+    replacement ledger attempt is created only when a retry actually runs.
 
     `write_kwargs` is the per-call escape hatch for backends that need to
     know WHICH batch this is, not just what is in it (the icebox sink
@@ -880,6 +886,8 @@ def _write_with_retry(
     classify_retryable = getattr(sink, "is_retryable", None)
     started = now()
     for attempt in range(max_attempts):
+        if on_attempt_start is not None:
+            on_attempt_start()
         try:
             return sink.write(consolidated, **write_kwargs)
         except Exception as exc:
@@ -1170,19 +1178,32 @@ def _flush(
     if recovery is not None:
         write_kwargs["expected_table_uuid"] = recovery.scope.generation
         write_kwargs["require_all_rows"] = True
-        if attempt is not None:
 
-            def mark_submitted(_attempt=attempt):
+        def bind_attempt_submission(_attempt):
+            def mark_submitted():
                 recovery.mark_submitted(_attempt)
 
             write_kwargs["on_commit_submit"] = mark_submitted
+
+        if attempt is not None:
+            bind_attempt_submission(attempt)
     uncertain_submission = bool(attempt is not None and attempt.state == recovery_mod.STATE_UNCERTAIN)
     definitive_refusal_seen = False
 
+    def start_write_attempt():
+        nonlocal attempt
+        if recovery is None or attempt is not None:
+            return
+        attempt = recovery.begin_flush(
+            ranges,
+            commit_key=commit_key,
+            planned_copies=planned_copies,
+            exact=True,
+        )
+        bind_attempt_submission(attempt)
+
     def note_write_failure(_exc):
         nonlocal attempt, uncertain_submission, definitive_refusal_seen
-        if uncertain_submission:
-            return
         if isinstance(_exc, sink_mod.FlushHeld):
             # A held flush is defined to be refused before publication;
             # a wrapper may still expose the wrapped sink's previous
@@ -1191,23 +1212,43 @@ def _flush(
             return
         pre_submit = getattr(sink, "last_write_was_pre_submit", lambda: True)()
         definitive = getattr(sink, "last_write_was_definitive_refusal", lambda: False)()
+        if uncertain_submission:
+            if not definitive:
+                return
+            # An earlier send was ambiguous and this refusal discarded the
+            # cached request. Rebuilding would publish the range a second
+            # time if the earlier send landed, so resolve it by receipt.
+            outcome = recovery.reconcile_attempt(attempt)
+            if outcome == "committed":
+                if not recovery_mod.commit_key_matches_plan(
+                    recovery.scope,
+                    attempt.ranges,
+                    attempt.planned_copies,
+                    attempt.commit_key,
+                ):
+                    raise recovery_mod.UnsupportedRecoveryTransformError(
+                        f"pending flush {attempt.flush_id} has a commit key that is not bound to its "
+                        "recovery publication plan; refusing to credit a reused receipt"
+                    )
+                raise _AmbiguousCommitReconciled()
+            if outcome == "not_committed":
+                recovery.abort_flush(attempt, verified_not_committed=True)
+                attempt = None
+                uncertain_submission = False
+                return
+            log.warning(
+                "Ambiguous flush %s lost its prepared request and has no commit receipt; "
+                "refusing to rebuild or resend until reconciliation proves the outcome",
+                attempt.flush_id,
+            )
+            raise _exc
         if definitive:
             # The server answered and refused this commit, so no receipt
-            # can exist. Resolve that attempt durably before the retry
-            # and give the next send a fresh ledger attempt ID.
+            # can exist. Persist the refusal now; a replacement attempt is
+            # opened only if the retry loop actually starts another send.
             try:
                 recovery.abort_flush(attempt, verified_not_committed=True)
-                attempt = recovery.begin_flush(
-                    ranges,
-                    commit_key=commit_key,
-                    planned_copies=planned_copies,
-                    exact=True,
-                )
-
-                def mark_submitted_fresh(_attempt=attempt):
-                    recovery.mark_submitted(_attempt)
-
-                write_kwargs["on_commit_submit"] = mark_submitted_fresh
+                attempt = None
             except Exception:
                 log.warning(
                     "Could not resolve refused recovery attempt %s before retrying",
@@ -1219,14 +1260,19 @@ def _flush(
         if not pre_submit:
             uncertain_submission = True
 
+    reconciled_commit = False
     try:
         records_written = _write_with_retry(
             sink,
             consolidated,
             destination=cfg.destination,
             write_kwargs=write_kwargs,
-            on_attempt_failure=note_write_failure if recovery is not None and attempt is not None else None,
+            on_attempt_failure=note_write_failure if recovery is not None else None,
+            on_attempt_start=start_write_attempt if recovery is not None else None,
         )
+    except _AmbiguousCommitReconciled:
+        records_written = 0
+        reconciled_commit = True
     except Exception as exc:
         if recovery is not None and attempt is not None:
             pre_submit = getattr(sink, "last_write_was_pre_submit", lambda: True)()
@@ -1260,7 +1306,7 @@ def _flush(
 
     if recovery is not None:
         replayed = getattr(sink, "last_write_was_replay", lambda: False)()
-        if replayed or records_written == pending_records:
+        if replayed or reconciled_commit or records_written == pending_records:
             published = planned_copies
         else:
             recovery.mark_unproven(attempt)

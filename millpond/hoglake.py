@@ -3636,7 +3636,13 @@ class HoglakeSink:
                 # the rebuild recovery, once. See `_object_prefix_refused`.
                 self._last_write_definitively_refused = True
                 raise self._object_prefix_refused(e) from e
-            if _is_answered_refusal(e):
+            auth_denied = isinstance(e, HoglakeError) and e.status_code in (401, 403)
+            if _is_answered_refusal(e) or (auth_denied and not replayed):
+                # A first-send auth denial is definitive: the server refused
+                # the request before any handler ran, so no receipt can exist.
+                # After an earlier ambiguous send, the denial may hide a commit
+                # that landed, so preserve uncertainty and the prepared payload
+                # for receipt reconciliation instead of classifying it as final.
                 self._last_write_definitively_refused = True
                 self._discard_prepared(f"the server refused the commit with a {e.status_code}", reason="commit_refused")
             raise

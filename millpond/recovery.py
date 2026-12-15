@@ -935,28 +935,6 @@ class RecoveryLedger:
                     raise UnsupportedRecoveryTransformError(
                         f"flush range {normalized!r} was previously blocked as unproven"
                     )
-                if self._committed_overlap(conn, token.scope.key, normalized):
-                    raise OverlappingCommittedRangeError(
-                        "flush ranges overlap committed intervals; subtract committed ranges before writing"
-                    )
-                unproven = self._unproven_overlap(conn, token.scope.key, normalized)
-                if unproven is not None:
-                    raise UnsupportedRecoveryTransformError(
-                        f"flush range {normalized!r} overlaps unproven range {unproven!r}; "
-                        "refusing to replay uncertain copies until the outcome is verified"
-                    )
-                uncertain = self._uncertain_overlap(conn, token.scope.key, normalized)
-                if uncertain is not None:
-                    raise UnsupportedRecoveryTransformError(
-                        f"flush range {normalized!r} overlaps uncertain range {uncertain!r}; "
-                        "refusing changed flush boundaries until the submission is reconciled"
-                    )
-                preparing = self._preparing_overlap(conn, token.scope.key, normalized)
-                if preparing is not None:
-                    raise UnsupportedRecoveryTransformError(
-                        f"flush range {normalized!r} overlaps preparing range {preparing!r}; "
-                        "retry the existing flush or wait for its preparation to finish"
-                    )
                 # An aborted attempt can be retried under the current owner.
                 # A fresh flush ID keeps late callbacks from the aborted
                 # attempt from resolving the replacement attempt, and removing
@@ -2964,6 +2942,23 @@ class RecoveryController:
         self._bind(scope)
         return scope
 
+    def reconcile_attempt(self, attempt: FlushAttempt) -> str:
+        """Ask the destination for one outstanding attempt's durable outcome."""
+        if self.token is None or self.scope is None:
+            raise RuntimeError("recovery controller is not bound to a destination scope")
+        reconcile = getattr(self.sink, "reconcile_commit", None)
+        if reconcile is None:
+            return "unknown"
+        try:
+            return reconcile(self.scope, attempt)
+        except Exception:  # noqa: BLE001 - unknown is the safe classification
+            log.warning(
+                "Commit reconciliation failed for flush %s; treating outcome as unknown",
+                attempt.flush_id,
+                exc_info=True,
+            )
+            return "unknown"
+
     def reconcile_pending(self, *, wait_s: float | None = None) -> None:
         if self.token is None or self.scope is None:
             return
@@ -2980,19 +2975,7 @@ class RecoveryController:
                     # exist for this attempt. It is safe to retry.
                     self.ledger.mark_aborted(self.token, attempt)
                     continue
-                reconcile = getattr(self.sink, "reconcile_commit", None)
-                if reconcile is None:
-                    outcome = "unknown"
-                else:
-                    try:
-                        outcome = reconcile(self.scope, attempt)
-                    except Exception:  # noqa: BLE001 - unknown is the safe classification
-                        log.warning(
-                            "Commit reconciliation failed for flush %s; treating outcome as unknown",
-                            attempt.flush_id,
-                            exc_info=True,
-                        )
-                        outcome = "unknown"
+                outcome = self.reconcile_attempt(attempt)
                 if outcome == "committed":
                     if not attempt.exact:
                         raise UnsupportedRecoveryTransformError(
