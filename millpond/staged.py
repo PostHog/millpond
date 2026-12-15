@@ -1893,7 +1893,7 @@ class StagedSink:
             replayed = reconcile_prepared_now()
             if replayed is not None:
                 return replayed
-        if staged_key_supported and kafka_offsets and not defer_prepared_reconcile:
+        if staged_key_supported and kafka_offsets and not defer_prepared_reconcile and not defer_staged_receipt:
             if live_generation is None:
                 live_generation = live_generation_fn()
             if pinned_generation is not None and live_generation != pinned_generation:
@@ -1910,7 +1910,7 @@ class StagedSink:
                         if "commit-receipt read permission" not in str(exc):
                             raise
                         confirmed = False
-                    if confirmed and not defer_staged_receipt:
+                    if confirmed:
                         self._accept_generation(live_generation)
                         self._last_write_replayed = True
                         return 0
