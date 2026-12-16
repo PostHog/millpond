@@ -1204,6 +1204,19 @@ def _is_answered_refusal(exc: BaseException) -> bool:
     return isinstance(exc, HoglakeError) and exc.status_code in (409, 410, 422)
 
 
+def _is_confirmed_pre_send_failure(exc: BaseException) -> bool:
+    """Whether a commit failure proves the request never reached HogLake.
+
+    Connection-establishment failures and client-side failures before
+    sending cannot have registered the idempotency key. Read/write timeouts,
+    protocol resets and malformed responses are not here: once a request
+    may have reached the server, only its receipt can say whether it landed.
+    """
+    if isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout | httpx.PoolTimeout):
+        return True
+    return isinstance(exc, HoglakeError) and exc.status_code is None and not isinstance(exc, MalformedResponseError)
+
+
 # How many orphan uris one warning line will carry. The fanout is one
 # file per observed partition tuple, so a `team_id`-partitioned flush can
 # orphan hundreds at once and the whole list would be the log line. The
@@ -2163,6 +2176,11 @@ class HoglakeSink:
         self._prepared_offsets: tuple | None = None
         self._prepared_evidence_digest: str | None = None
         self._prepared_reused_key: str | None = None
+        # False until a send of the retained payload may have reached the
+        # server. A confirmed pre-send failure leaves it False so changed
+        # staged evidence may rebuild under the same key; any uncertain
+        # outcome latches it True for this payload's lifetime.
+        self._prepared_maybe_submitted: bool = False
         # How many times this payload has been sent. >1 on success means
         # the commit was RESOLVED BY REPLAY: the server either answered
         # from its receipt or applied it now, and either way the rows
@@ -2233,6 +2251,16 @@ class HoglakeSink:
     def staged_generation(self) -> str | None:
         """Return the resolved destination table UUID, if any."""
         return self._table_uuid
+
+    def prepared_may_have_been_submitted(self) -> bool:
+        """Whether a send of the retained prepared payload may have reached HogLake.
+
+        False when no payload is retained or every attempt failed before a
+        connection was established. A caller may then discard and rebuild it
+        under the same idempotency key when receipt evidence changes. Once an
+        attempt may have reached the server, only its receipt can resolve it.
+        """
+        return self._prepared is not None and self._prepared_maybe_submitted
 
     def prepare_staged_generation(self, batch_schema: pa.Schema) -> str:
         """Ensure the destination exists for the published schema and return its UUID."""
@@ -2387,12 +2415,18 @@ class HoglakeSink:
                         evidence_digest=current_digest,
                     )
                 if commit_key is not None and evidence_digest != self._prepared_evidence_digest:
-                    raise HoglakeSinkError(
-                        "prepared staged payload was built from different receipt evidence than this retry; "
-                        "refusing to replay it",
-                        staged_evidence_changed=True,
+                    if self._prepared_maybe_submitted:
+                        raise HoglakeSinkError(
+                            "prepared staged payload was built from different receipt evidence than this retry; "
+                            "refusing to replay it",
+                            staged_evidence_changed=True,
+                        )
+                    self._discard_prepared(
+                        "the prepared staged payload was never submitted and the receipt evidence changed",
+                        reason="superseded",
                     )
-                return self._commit_prepared(expected_table_uuid=expected_table_uuid)
+                else:
+                    return self._commit_prepared(expected_table_uuid=expected_table_uuid)
         # Anything still held at this point belongs to a flush that never
         # resolved and never will — a different offset range, or an
         # anonymous batch, which has no identity to replay under. Its
@@ -2450,6 +2484,7 @@ class HoglakeSink:
         # payload and must not be in `records_written_total`.
         self._prepared_offsets = identity
         self._prepared_evidence_digest = evidence_digest
+        self._prepared_maybe_submitted = False
         self._prepared_sends = 0
         return self._commit_prepared(expected_table_uuid=expected_table_uuid)
 
@@ -3560,6 +3595,8 @@ class HoglakeSink:
             # where there is no cache left to invalidate.
             self._catalog.commit_prepared(payload, table=self._table)
         except HoglakeError as e:
+            if not _is_confirmed_pre_send_failure(e):
+                self._prepared_maybe_submitted = True
             # FIRST, before any branch, and unconditionally for the whole
             # HoglakeError family: drop our cached shape.
             #
@@ -3618,6 +3655,11 @@ class HoglakeSink:
             if _is_answered_refusal(e):
                 self._discard_prepared(f"the server refused the commit with a {e.status_code}", reason="commit_refused")
             raise
+        except Exception as e:
+            if not _is_confirmed_pre_send_failure(e):
+                self._prepared_maybe_submitted = True
+            raise
+        self._prepared_maybe_submitted = True
         if replayed and self._prepared_evidence_digest is not None:
             pinned_uuid = expected_table_uuid
             if pinned_uuid is None:
@@ -3981,13 +4023,13 @@ class HoglakeSink:
         already there.
 
         What this must never do is accept on the strength of a receipt
-        that belongs somewhere else, and nothing here has to check that
-        because `_flush_key` already has: `table_uuid` is one of the
-        components hashed into the key, so a receipt found under THIS key
-        was written by a commit to THIS incarnation. The key is the
-        whole of that argument, and it has to be, because NOTHING
-        re-checks the live incarnation at replay time — not this method,
-        and not the server.
+        that belongs somewhere else, and for an ordinary write nothing
+        here has to check that because `_flush_key` already has:
+        `table_uuid` is one of the components hashed into the key, so a
+        receipt found under THIS key was written by a commit to THIS
+        incarnation. For an ordinary write the key is the whole of that
+        argument, and it has to be, because NOTHING re-checks the live
+        incarnation at replay time — not this method, and not the server.
 
         THE SERVER ANSWERS FROM THE RECEIPT BEFORE IT RESOLVES ANY
         TABLE. `CommitService.doCommit` looks the receipt up first
@@ -4005,6 +4047,14 @@ class HoglakeSink:
         flush twice — and the flush's own offsets have already advanced
         past it, so there would be nothing to tell the two apart later.
         Accepting is the only answer that does not invent a write.
+
+        Staged writes add a separate check on top of that key: once the
+        stored snapshot evidence has been verified against this retry's
+        digest, this method re-reads the live destination table UUID and
+        refuses to acknowledge the receipt if the pinned incarnation is
+        gone or has been replaced. That check runs only after evidence
+        verification and before offsets advance; the key still decides
+        which receipt may answer the request.
 
         Rows returned: ZERO. This process published nothing — some
         earlier one did — and `records_written_total` counts rows this
@@ -4117,6 +4167,7 @@ class HoglakeSink:
         self._prepared_offsets = None
         self._prepared_evidence_digest = None
         self._prepared_reused_key = None
+        self._prepared_maybe_submitted = False
         self._prepared_sends = 0
         self._prepared_variant = None
         self._prepared_skipped = None
