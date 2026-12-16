@@ -8238,6 +8238,60 @@ class TestRequiredColumns:
         assert _orphans(mock_metrics) == [("already_published", 1)]
         mock_metrics.hoglake_commit_replays_total.labels.assert_called_once_with(outcome="already_published")
 
+    @pytest.mark.parametrize(
+        "receipt",
+        [
+            {"snapshot_id": 7, "schema_version": 1},
+            {"operation_id": "other", "snapshot_id": 7, "schema_version": 1},
+            {"operation_id": "staged-key", "snapshot_id": True, "schema_version": 1},
+        ],
+    )
+    @patch("millpond.hoglake.metrics")
+    def test_reused_key_malformed_receipt_holds_without_reading_snapshot(self, mock_metrics, receipt):
+        s, client, catalog, ns, table = self._evidence_sink()
+        batch = self._evidence_batch()
+        offsets = (("events", 0, 0, 0),)
+        key = "staged-key"
+        digest = hoglake._staged_evidence_digest(batch)
+        catalog.commit_prepared.side_effect = [
+            ValidationError(
+                "validation",
+                status_code=422,
+                detail="idempotency_key reused with a different request",
+            )
+        ]
+        client._request.side_effect = None
+        client._request.return_value = receipt
+        catalog.snapshots.return_value = [MagicMock(snapshot_id=7, message=f"staged_evidence={digest}")]
+
+        with pytest.raises(hoglake.HoglakeSinkError, match="malformed commit receipt") as held:
+            s.write(batch, kafka_offsets=offsets, commit_key=key)
+
+        assert held.value.staged_evidence_changed is True
+        assert s._prepared is not None
+        assert catalog.snapshots.call_count == 0
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+
+    @patch("millpond.hoglake.metrics")
+    def test_lost_response_missing_receipt_keeps_holding_without_second_post(self, mock_metrics):
+        s, client, catalog, ns, table = self._evidence_sink()
+        first, second = self._clock_batches()
+        offsets = (("events", 0, 0, 0),)
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("lost")]
+
+        with pytest.raises(httpx.ReadTimeout):
+            s.write(first, kafka_offsets=offsets, commit_key="staged-key")
+        client._request.side_effect = NotFoundError("no receipt", status_code=404)
+
+        with pytest.raises(hoglake.HoglakeSinkError, match="different receipt evidence") as held:
+            s.write(second, kafka_offsets=offsets, commit_key="staged-key")
+
+        assert held.value.staged_evidence_changed is True
+        assert s._prepared is not None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+
     @patch("millpond.hoglake.metrics")
     def test_lost_reused_key_response_holds_when_pinned_generation_changed(self, mock_metrics):
         s, client, catalog, ns, table = self._evidence_sink()
