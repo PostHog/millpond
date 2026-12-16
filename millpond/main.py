@@ -1700,6 +1700,17 @@ def _flush(
                 "recovery attempt commit key does not bind the planned ordered copy identities and offset ranges"
             )
 
+    def submission_evidence_digest():
+        if not staged_recovery:
+            return None
+        for name in ("last_evidence_digest", "prepared_evidence_digest"):
+            getter = getattr(sink, name, None)
+            if callable(getter):
+                digest = getter()
+                if isinstance(digest, str) and digest:
+                    return digest
+        return None
+
     if recovery is not None and commit_verify is not None:
         commit_verify([TopicPartition(topic, partition, 0) for topic, partition in sorted(offsets)])
     t0 = time.monotonic()
@@ -1713,7 +1724,13 @@ def _flush(
 
         def bind_attempt_submission(_attempt):
             def mark_submitted():
-                recovery.mark_submitted(_attempt)
+                nonlocal attempt
+                updated = recovery.mark_submitted(
+                    _attempt,
+                    staged_evidence_digest=submission_evidence_digest(),
+                )
+                if updated is not None:
+                    attempt = updated
 
             write_kwargs["on_commit_submit"] = mark_submitted
 
@@ -1895,7 +1912,10 @@ def _flush(
             # under the durable commit key without issuing a new catalog call,
             # so the sink callback may not have run. Record the submission
             # barrier before crediting it.
-            recovery.mark_submitted(attempt)
+            attempt = recovery.mark_submitted(
+                attempt,
+                staged_evidence_digest=submission_evidence_digest(),
+            )
         try:
             recovery.commit_flush(attempt, published_copies=published)
         except Exception as exc:

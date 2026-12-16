@@ -3009,28 +3009,25 @@ class HoglakeSink:
                         f"prepared payload targets table_uuid {prepared_for}, but this flush pins "
                         f"generation {expected_table_uuid}; refusing to replay it"
                     )
-            if commit_key is not None and self._prepared.get("idempotency_key") != commit_key:
-                self._discard_prepared("superseded by a different staged commit key", reason="superseded")
-            else:
-                if self._prepared_reused_key is not None and self._prepared_reused_key == self._prepared.get(
-                    "idempotency_key"
-                ):
-                    current_digest = evidence_digest if evidence_digest is not None else self._prepared_evidence_digest
-                    return self._accept_already_published(
-                        self._prepared,
-                        self._prepared["appends"][0]["files"],
-                        evidence_digest=current_digest,
-                    )
-                if commit_key is not None and evidence_digest != self._prepared_evidence_digest:
-                    raise HoglakeSinkError(
-                        "prepared staged payload was built from different receipt evidence than this retry; "
-                        "refusing to replay it",
-                        staged_evidence_changed=True,
-                    )
-                return self._commit_prepared(
-                    on_commit_submit=on_commit_submit,
-                    expected_table_uuid=expected_table_uuid,
+            if self._prepared_reused_key is not None and self._prepared_reused_key == self._prepared.get(
+                "idempotency_key"
+            ):
+                current_digest = evidence_digest if evidence_digest is not None else self._prepared_evidence_digest
+                return self._accept_already_published(
+                    self._prepared,
+                    self._prepared["appends"][0]["files"],
+                    evidence_digest=current_digest,
                 )
+            if commit_key is not None and evidence_digest != self._prepared_evidence_digest:
+                raise HoglakeSinkError(
+                    "prepared staged payload was built from different receipt evidence than this retry; "
+                    "refusing to replay it",
+                    staged_evidence_changed=True,
+                )
+            return self._commit_prepared(
+                on_commit_submit=on_commit_submit,
+                expected_table_uuid=expected_table_uuid,
+            )
         # Anything still held at this point belongs to a flush that never
         # resolved and never will — a different offset range, or an
         # anonymous batch, which has no identity to replay under. Its
@@ -3478,6 +3475,67 @@ class HoglakeSink:
                     key,
                 )
                 return "unknown"
+            after_uuid = self._live_destination_table_uuid()
+            if after_uuid is None:
+                log.warning(
+                    "Live destination table is missing after validating commit receipt for idempotency key %s; "
+                    "refusing to credit it",
+                    key,
+                )
+                return "unknown"
+            if after_uuid != live_uuid:
+                log.warning(
+                    "Live destination table changed from %s to %s while validating commit receipt for "
+                    "idempotency key %s; refusing to credit it",
+                    live_uuid,
+                    after_uuid,
+                    key,
+                )
+                self.reset_caches()
+                return "unknown"
+            staged_plan = getattr(attempt, "staged_plan", ())
+            if isinstance(staged_plan, (tuple, list)) and staged_plan:
+                staged_digest = getattr(attempt, "staged_evidence_digest", None)
+                if not isinstance(staged_digest, str) or not staged_digest:
+                    log.warning(
+                        "Staged commit receipt for idempotency key %s has no persisted evidence digest; "
+                        "refusing to credit it",
+                        key,
+                    )
+                    return "unknown"
+                evidence_status, stored, _manifest = self._published_evidence_details(key, receipt=receipt)
+                if evidence_status != "ok" or stored is None:
+                    log.warning(
+                        "Stored staged publication evidence for idempotency key %s is unavailable; "
+                        "refusing to credit the commit receipt",
+                        key,
+                    )
+                    return "unknown"
+                if stored != staged_digest:
+                    log.warning(
+                        "Stored staged publication evidence for idempotency key %s does not match the "
+                        "submitted evidence digest; refusing to credit the commit receipt",
+                        key,
+                    )
+                    return "unknown"
+                after_evidence_uuid = self._live_destination_table_uuid()
+                if after_evidence_uuid is None:
+                    log.warning(
+                        "Live destination table is missing after validating staged publication evidence for "
+                        "idempotency key %s; refusing to credit it",
+                        key,
+                    )
+                    return "unknown"
+                if after_evidence_uuid != live_uuid:
+                    log.warning(
+                        "Live destination table changed from %s to %s while validating staged publication "
+                        "evidence for idempotency key %s; refusing to credit it",
+                        live_uuid,
+                        after_evidence_uuid,
+                        key,
+                    )
+                    self.reset_caches()
+                    return "unknown"
             return "committed"
         except NotFoundError:
             log.warning(
@@ -4817,17 +4875,23 @@ class HoglakeSink:
             retryable=False,
         )
 
-    def _published_evidence_details(self, key: str) -> tuple[str, str | None, str | None]:
+    def _published_evidence_details(
+        self,
+        key: str,
+        *,
+        receipt: Mapping[str, object] | None = None,
+    ) -> tuple[str, str | None, str | None]:
         """Read the staged evidence digest and manifest from the receipt's snapshot."""
-        path = f"/catalogs/{quote(self._cfg.hoglake_catalog, safe='')}/commit/receipts/{quote(key, safe='')}"
-        try:
-            receipt = self._client._request("GET", path)
-        except HoglakeError as exc:
-            if exc.status_code == 403:
-                return "forbidden", None, None
-            return "unavailable", None, None
-        except Exception:
-            return "unavailable", None, None
+        if receipt is None:
+            path = f"/catalogs/{quote(self._cfg.hoglake_catalog, safe='')}/commit/receipts/{quote(key, safe='')}"
+            try:
+                receipt = self._client._request("GET", path)
+            except HoglakeError as exc:
+                if exc.status_code == 403:
+                    return "forbidden", None, None
+                return "unavailable", None, None
+            except Exception:
+                return "unavailable", None, None
         if not isinstance(receipt, Mapping):
             return "ok", None, None
         snapshot_id = receipt.get("snapshot_id")

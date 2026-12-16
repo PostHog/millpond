@@ -1558,6 +1558,7 @@ class StagedSink:
         )
         self._generation: str | None = None
         self._last_write_copy_ids: tuple[str, ...] = ()
+        self._last_evidence_digest: str | None = None
         self._inner_write_attempted = False
         self._last_write_replayed = False
 
@@ -1604,6 +1605,17 @@ class StagedSink:
         if not self._inner_write_attempted:
             return self._last_write_replayed
         return getattr(self._sink, "last_write_was_replay", lambda: False)()
+
+    def last_evidence_digest(self) -> str | None:
+        """Evidence digest verified by the last staged write, if any."""
+        if isinstance(self._last_evidence_digest, str) and self._last_evidence_digest:
+            return self._last_evidence_digest
+        getter = getattr(self._sink, "prepared_evidence_digest", None)
+        if callable(getter):
+            digest = getter()
+            if isinstance(digest, str) and digest:
+                return digest
+        return None
 
     def _accept_generation(self, generation: object, *, expected: str | None = None) -> str:
         if not valid_receipt_id(generation):
@@ -1770,6 +1782,7 @@ class StagedSink:
 
     def write(self, batch: pa.Table | StagedConversion, **write_kwargs) -> int:
         self._last_write_copy_ids = ()
+        self._last_evidence_digest = None
         self._inner_write_attempted = False
         self._last_write_replayed = False
         if isinstance(batch, StagedConversion):
@@ -2085,6 +2098,7 @@ class StagedSink:
             ) from None
         evidence_entries = plan_evidence_entries(plan)
         evidence_digest = staged_evidence_digest(evidence_entries)
+        self._last_evidence_digest = evidence_digest
         if plan.blocked_reason:
             missing_only = all(reason == REASON_MISSING_RECEIPT for reason in plan.blocked_reason.values())
             if missing_only:

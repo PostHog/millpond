@@ -2372,7 +2372,7 @@ class TestCommitReconciliation:
             already_handled_copies=[(duplicate.projection, kept.projection)],
             exact=True,
         )
-        ledger.mark_submitted(token, attempt)
+        ledger.mark_submitted(token, attempt, staged_evidence_digest="staged-evidence")
         ledger.close()
 
         class _StagedFakeSink(_FakeSink):
@@ -2984,11 +2984,10 @@ class TestHoglakeCommitReconciliation:
         }
         with patch("millpond.hoglake._namespace_handle", return_value=sink._probe_ns):
             assert sink.reconcile_commit(scope, attempt) == "committed"
-            sink._probe_client._request.assert_called_once_with(
-                "GET",
-                "/catalogs/cat/namespaces/ns/tables/events",
-                params={"totals": "false"},
-            )
+            assert sink._probe_client._request.call_count == 2
+            for probe_call in sink._probe_client._request.call_args_list:
+                assert probe_call.args == ("GET", "/catalogs/cat/namespaces/ns/tables/events")
+                assert probe_call.kwargs == {"params": {"totals": "false"}}
             assert sink._client._request.call_args.args[0] == "GET"
             assert sink._client._request.call_args.args[1] == (
                 "/catalogs/cat/commit/receipts/11111111-1111-5111-8111-111111111111"
@@ -2996,6 +2995,89 @@ class TestHoglakeCommitReconciliation:
             sink._client._request.side_effect = NotFoundError("missing")
             assert sink.reconcile_commit(scope, attempt) == "unknown"
         sink._table.info.assert_not_called()
+
+    def test_reconcile_commit_rechecks_generation_after_receipt(self):
+        sink = self._sink()
+        sink.reset_caches = MagicMock()
+        scope = DestinationScope("hoglake:cat:ns:events", "uuid-1", "uuid-1", "events")
+        attempt = MagicMock(commit_key="11111111-1111-5111-8111-111111111111")
+        sink._client._request.return_value = {
+            "operation_id": attempt.commit_key,
+            "snapshot_id": 7,
+            "schema_version": 1,
+        }
+        sink._probe_client._request.side_effect = [
+            {"table_uuid": "uuid-1"},
+            {"table_uuid": "uuid-2"},
+        ]
+        with patch("millpond.hoglake._namespace_handle", return_value=sink._probe_ns):
+            assert sink.reconcile_commit(scope, attempt) == "unknown"
+        sink.reset_caches.assert_called_once()
+        sink._table.info.assert_not_called()
+
+    def test_reconcile_commit_verifies_persisted_staged_evidence_digest(self):
+        from types import SimpleNamespace
+
+        sink = self._sink()
+        scope = DestinationScope("hoglake:cat:ns:events", "uuid-1", "uuid-1", "events")
+        attempt = SimpleNamespace(
+            commit_key="11111111-1111-5111-8111-111111111111",
+            staged_plan=(object(),),
+            staged_evidence_digest="digest-a",
+        )
+        sink._client._request.return_value = {
+            "operation_id": attempt.commit_key,
+            "snapshot_id": 7,
+            "schema_version": 1,
+        }
+        snapshot = MagicMock(snapshot_id=7, message="staged_evidence=digest-b")
+        sink._catalog.snapshots.return_value = [snapshot]
+        with patch("millpond.hoglake._namespace_handle", return_value=sink._probe_ns):
+            assert sink.reconcile_commit(scope, attempt) == "unknown"
+            snapshot.message = "staged_evidence=digest-a"
+            assert sink.reconcile_commit(scope, attempt) == "committed"
+        sink._table.info.assert_not_called()
+
+    def test_staged_evidence_digest_persists_and_blocks_restart_on_mismatch(self, tmp_path):
+        scope = DestinationScope("hoglake:cat:ns:events", "uuid-1", "uuid-1", "events", stream_identity="stream-1")
+        state = tmp_path / "state.db"
+        ledger = RecoveryLedger(state)
+        token = ledger.acquire(scope, "w1")
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        staged = StagedPlanCopy("events", 0, 10, 7, "s1", "c1")
+        attempt = ledger.begin_flush(
+            token,
+            [("events", 0, 10, 10)],
+            commit_key="11111111-1111-5111-8111-111111111111",
+            planned_copies=[staged.projection],
+            staged_plan=[staged],
+            exact=True,
+        )
+        ledger.mark_submitted(token, attempt, staged_evidence_digest="digest-a")
+        assert ledger.pending_flushes(scope)[0].staged_evidence_digest == "digest-a"
+        ledger.close()
+
+        sink = self._sink()
+        sink._handle_needs_refresh = False
+        sink._stream_identity = "stream-1"
+        sink._client._request.return_value = {
+            "operation_id": attempt.commit_key,
+            "snapshot_id": 7,
+            "schema_version": 1,
+        }
+        sink._catalog.snapshots.return_value = [MagicMock(snapshot_id=7, message="staged_evidence=digest-b")]
+        with (
+            patch("millpond.hoglake._namespace_handle", return_value=sink._probe_ns),
+            pytest.raises(ReconciliationPending),
+        ):
+            RecoveryController.open(state, sink, "w2", reconcile_wait_s=0)
+        restarted = RecoveryLedger(state)
+        pending = restarted.pending_flushes(scope)
+        assert len(pending) == 1
+        assert pending[0].staged_evidence_digest == "digest-a"
+        assert restarted.checkpoint_offsets(scope) == {("events", 0): 10}
+        assert not restarted.is_committed(scope, "events", 0, 10)
+        restarted.close()
 
     def test_reconcile_commit_refuses_missing_or_recreated_destination(self):
         from pyhoglake import NotFoundError

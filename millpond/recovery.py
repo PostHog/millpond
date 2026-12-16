@@ -310,6 +310,7 @@ class FlushAttempt:
     exact: bool = False
     already_handled_copies: tuple[tuple[PublishedCopy, PublishedCopy], ...] = ()
     staged_plan: tuple[StagedPlanCopy, ...] = ()
+    staged_evidence_digest: str | None = None
 
     @property
     def key_plan(self) -> tuple[PublishedCopy | StagedPlanCopy, ...]:
@@ -780,6 +781,7 @@ class RecoveryLedger:
                     already_handled_copies_json TEXT NOT NULL DEFAULT '[]',
                     exact INTEGER NOT NULL DEFAULT 0,
                     commit_key TEXT,
+                    staged_evidence_digest TEXT,
                     state TEXT NOT NULL,
                     created_at REAL NOT NULL,
                     resolved_at REAL
@@ -884,6 +886,8 @@ class RecoveryLedger:
             self._conn.execute("ALTER TABLE flushes ADD COLUMN already_handled_copies_json TEXT NOT NULL DEFAULT '[]'")
         if "staged_plan_json" not in columns:
             self._conn.execute("ALTER TABLE flushes ADD COLUMN staged_plan_json TEXT NOT NULL DEFAULT '[]'")
+        if "staged_evidence_digest" not in columns:
+            self._conn.execute("ALTER TABLE flushes ADD COLUMN staged_evidence_digest TEXT")
         # Rows written before preparation and uncertain submission were
         # separate states are uncertain: a commit request may have been sent.
         self._conn.execute("UPDATE flushes SET state = 'uncertain' WHERE state = 'pending'")
@@ -947,7 +951,8 @@ class RecoveryLedger:
         rows = self._conn.execute(
             """
             SELECT flush_id, ranges_json, commit_key, state, generation,
-                   planned_copies_json, exact, already_handled_copies_json, staged_plan_json
+                   planned_copies_json, exact, already_handled_copies_json, staged_plan_json,
+                   staged_evidence_digest
             FROM flushes
             WHERE scope_key = ? AND state IN (?, ?)
             ORDER BY created_at, flush_id
@@ -957,7 +962,18 @@ class RecoveryLedger:
         return [self._attempt_from_row(scope, row) for row in rows]
 
     def _attempt_from_row(self, scope: DestinationScope, row: tuple[Any, ...]) -> FlushAttempt:
-        flush_id, ranges_json, commit_key, state, generation, planned_json, exact, handled_json, staged_json = row
+        (
+            flush_id,
+            ranges_json,
+            commit_key,
+            state,
+            generation,
+            planned_json,
+            exact,
+            handled_json,
+            staged_json,
+            staged_evidence_digest,
+        ) = row
         ranges = tuple(OffsetRange.from_wire(r) for r in json.loads(ranges_json))
         planned = tuple(PublishedCopy.from_wire(c) for c in json.loads(planned_json or "[]"))
         handled = tuple(
@@ -976,6 +992,7 @@ class RecoveryLedger:
             exact=bool(exact),
             already_handled_copies=handled,
             staged_plan=staged_plan,
+            staged_evidence_digest=staged_evidence_digest,
         )
 
     def _committed_overlap(
@@ -1178,7 +1195,8 @@ class RecoveryLedger:
             existing = conn.execute(
                 """
                 SELECT flush_id, ranges_json, commit_key, state, generation,
-                       planned_copies_json, exact, already_handled_copies_json, staged_plan_json
+                       planned_copies_json, exact, already_handled_copies_json, staged_plan_json,
+                       staged_evidence_digest
                 FROM flushes
                 WHERE scope_key = ? AND flush_key = ?
                 ORDER BY CASE WHEN state = 'aborted' THEN 1 ELSE 0 END,
@@ -1722,7 +1740,13 @@ class RecoveryLedger:
                     now=now,
                 )
 
-    def mark_submitted(self, token: OwnershipToken, attempt: FlushAttempt) -> None:
+    def mark_submitted(
+        self,
+        token: OwnershipToken,
+        attempt: FlushAttempt,
+        *,
+        staged_evidence_digest: str | None = None,
+    ) -> None:
         """Record that the catalog commit call is about to be issued.
 
         This durable transition separates a hard stop during preparation
@@ -1733,11 +1757,15 @@ class RecoveryLedger:
         durable exact submitted copy set, so a receipt can only credit the
         payload copies frozen before submission.
         """
+        if staged_evidence_digest is not None and (
+            not isinstance(staged_evidence_digest, str) or not staged_evidence_digest
+        ):
+            raise UnsupportedRecoveryTransformError("staged evidence digest must be a non-empty string")
         with self._tx() as conn:
             self._require_owner(conn, token)
             row = conn.execute(
                 "SELECT state, exact, ranges_json, planned_copies_json, staged_plan_json, "
-                "already_handled_copies_json, commit_key FROM flushes "
+                "already_handled_copies_json, commit_key, staged_evidence_digest FROM flushes "
                 "WHERE flush_id = ? AND scope_key = ?",
                 (attempt.flush_id, token.scope.key),
             ).fetchone()
@@ -1754,6 +1782,7 @@ class RecoveryLedger:
                 ]
             )
             stored_key = row[6]
+            stored_digest = row[7]
             _validate_staged_plan_projection(staged_plan, planned)
             _validate_already_handled_plan(handled, planned, ranges, staged_plan=staged_plan)
             _require_attempt_matches_stored(
@@ -1770,6 +1799,12 @@ class RecoveryLedger:
                     f"flush attempt {attempt.flush_id} was not recorded as an exact row-preserving flush; "
                     "refusing to submit"
                 )
+            if staged_plan and staged_evidence_digest is not None and stored_digest is not None:
+                if staged_evidence_digest != stored_digest:
+                    raise UnsupportedRecoveryTransformError(
+                        f"flush attempt {attempt.flush_id} staged evidence digest does not match its "
+                        "recorded submission evidence; refusing to submit"
+                    )
             if state == STATE_UNCERTAIN:
                 return
             if state != STATE_PREPARING:
@@ -1827,8 +1862,9 @@ class RecoveryLedger:
                         f"{overlap!r}; refusing to submit overlapping attempts"
                     )
             conn.execute(
-                "UPDATE flushes SET state = ? WHERE flush_id = ?",
-                (STATE_UNCERTAIN, attempt.flush_id),
+                "UPDATE flushes SET state = ?, staged_evidence_digest = COALESCE(?, staged_evidence_digest) "
+                "WHERE flush_id = ?",
+                (STATE_UNCERTAIN, staged_evidence_digest, attempt.flush_id),
             )
 
     def mark_unproven(self, token: OwnershipToken, attempt: FlushAttempt) -> None:
@@ -3462,6 +3498,12 @@ class RecoveryController:
         """Ask the destination for one outstanding attempt's durable outcome."""
         if self.token is None or self.scope is None:
             raise RuntimeError("recovery controller is not bound to a destination scope")
+        if attempt.staged_plan and not attempt.staged_evidence_digest:
+            log.warning(
+                "Pending staged flush %s has no persisted evidence digest; refusing to acknowledge its receipt",
+                attempt.flush_id,
+            )
+            return "unknown"
         reconcile = getattr(self.sink, "reconcile_commit", None)
         if reconcile is None:
             return "unknown"
@@ -3563,7 +3605,12 @@ class RecoveryController:
             raise RuntimeError("recovery controller is not bound to a destination scope")
         self.ledger.mark_committed(self.token, attempt, published_copies=published_copies)
 
-    def mark_submitted(self, attempt: FlushAttempt) -> None:
+    def mark_submitted(
+        self,
+        attempt: FlushAttempt,
+        *,
+        staged_evidence_digest: str | None = None,
+    ) -> FlushAttempt:
         if self.token is None or self.scope is None:
             raise RuntimeError("recovery controller is not bound to a destination scope")
         if attempt.staged_plan and not commit_key_matches_sink(
@@ -3577,7 +3624,21 @@ class RecoveryController:
                 f"staged flush attempt {attempt.flush_id} commit key does not bind its exact submitted copy set; "
                 "refusing to submit"
             )
-        self.ledger.mark_submitted(self.token, attempt)
+        if attempt.staged_plan and staged_evidence_digest is None:
+            staged_evidence_digest = self._staged_evidence_digest_from_sink()
+        self.ledger.mark_submitted(self.token, attempt, staged_evidence_digest=staged_evidence_digest)
+        if staged_evidence_digest is None or attempt.staged_evidence_digest == staged_evidence_digest:
+            return attempt
+        return replace(attempt, staged_evidence_digest=staged_evidence_digest)
+
+    def _staged_evidence_digest_from_sink(self) -> str | None:
+        for name in ("last_evidence_digest", "prepared_evidence_digest"):
+            getter = getattr(self.sink, name, None)
+            if callable(getter):
+                digest = getter()
+                if isinstance(digest, str) and digest:
+                    return digest
+        return None
 
     def abort_flush(self, attempt: FlushAttempt, *, verified_not_committed: bool = False) -> None:
         if self.token is None:
