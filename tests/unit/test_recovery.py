@@ -1229,6 +1229,40 @@ class TestCheckpointRecovery:
         assert len(coverage_reads) <= 6
         ledger.close()
 
+    def test_checkpoint_validates_multi_copy_offset_with_batched_outcomes(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        copies = [f"c{i}" for i in range(50)]
+        ledger.record_delivery(token, "events", 0, 10, copies)
+        planned = [_copy("events", 0, 10, copy_id) for copy_id in copies]
+        ranges = [("events", 0, 10, 10)]
+        key = derive_commit_key(token.scope, ranges, planned_copies=planned)
+        attempt = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=planned, exact=True)
+        ledger.mark_submitted(token, attempt)
+        ledger.mark_committed(token, attempt, published_copies=planned)
+        assert ledger.advance_checkpoint(token, "events", 0) == 11
+        ledger.close()
+
+    def test_record_deliveries_upserts_checkpoint_once_per_partition(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        statements: list[str] = []
+        ledger._conn.set_trace_callback(statements.append)
+        try:
+            ledger.record_deliveries(token, [("events", 0, offset) for offset in range(1000)])
+            ledger.record_deliveries(token, [("events", 0, 1000), ("events", 1, 5)])
+        finally:
+            ledger._conn.set_trace_callback(None)
+        upserts = [" ".join(statement.split()) for statement in statements]
+        assert sum("INSERT INTO checkpoints" in statement for statement in upserts) == 3
+        checkpoint0 = ledger.checkpoint(_scope(), "events", 0)
+        checkpoint1 = ledger.checkpoint(_scope(), "events", 1)
+        assert checkpoint0 is not None
+        assert (checkpoint0.start_offset, checkpoint0.next_position, checkpoint0.committed_offset) == (0, 1001, 0)
+        assert checkpoint1 is not None
+        assert (checkpoint1.start_offset, checkpoint1.next_position, checkpoint1.committed_offset) == (5, 6, 5)
+        ledger.close()
+
     def test_batched_deliveries_and_bounded_prune(self, tmp_path):
         ledger = RecoveryLedger(tmp_path / "state.db")
         token = ledger.acquire(_scope(), "w1")
@@ -2475,16 +2509,17 @@ class TestCommitReconciliation:
     def test_legacy_pending_commit_key_reconciles(self, tmp_path):
         scope = _scope()
         ledger = RecoveryLedger(tmp_path / "state.db")
-        sink = _FakeSink(scope, outcomes=["committed"])
-        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
-        ctrl.ensure_bound(sink)
-        ctrl.record_delivery("events", 0, 10)
+        token = ledger.acquire(scope, "w1")
+        ledger.record_delivery(token, "events", 0, 10)
         copy = _copy("events", 0, 10)
         ranges = [("events", 0, 10, 10)]
         legacy_key = _derive_legacy_commit_key(scope, ranges, planned_copies=[copy])
-        attempt = ctrl.begin_flush(ranges, commit_key=legacy_key, planned_copies=[copy], exact=True)
-        ctrl.mark_submitted(attempt)
-        ctrl.close()
+        attempt = ledger.begin_flush(token, ranges, commit_key=legacy_key, planned_copies=[copy], exact=True)
+        # Simulate an attempt submitted by an older writer that used the
+        # legacy key encoding before mark_submitted required canonical keys.
+        with ledger._tx() as conn:
+            conn.execute("UPDATE flushes SET state = 'uncertain' WHERE flush_id = ?", (attempt.flush_id,))
+        ledger.close()
 
         sink2 = _FakeSink(scope, outcomes=["committed"])
         ctrl2 = RecoveryController.open(tmp_path / "state.db", sink2, "w2", reconcile_wait_s=0)
@@ -2492,6 +2527,22 @@ class TestCommitReconciliation:
         assert ctrl2.ledger.pending_flushes(scope) == []
         assert ctrl2.checkpoint("events", 0).committed_offset == 11
         ctrl2.close()
+
+    def test_mark_submitted_rejects_legacy_commit_key_for_new_submission(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeSink(scope)
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        ctrl.ensure_bound(sink)
+        ctrl.record_delivery("events", 0, 10)
+        copy = _copy("events", 0, 10)
+        ranges = [("events", 0, 10, 10)]
+        legacy_key = _derive_legacy_commit_key(scope, ranges, planned_copies=[copy])
+        attempt = ctrl.begin_flush(ranges, commit_key=legacy_key, planned_copies=[copy], exact=True)
+        with pytest.raises(UnsupportedRecoveryTransformError, match="canonical"):
+            ctrl.mark_submitted(attempt)
+        assert ctrl.ledger.pending_flushes(scope)[0].state == "preparing"
+        ctrl.close()
 
     def test_uncommitted_pending_aborts_and_retry_writes_once(self, tmp_path):
         scope = _scope()

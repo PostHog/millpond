@@ -71,7 +71,7 @@ import math
 import sqlite3
 import time
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -1822,11 +1822,13 @@ class RecoveryLedger:
                         f"staged flush attempt {attempt.flush_id} is missing its plan-bound commit key; "
                         "refusing to submit"
                     )
-            elif not commit_key_matches_plan(token.scope, ranges, planned, stored_key):
-                raise UnsupportedRecoveryTransformError(
-                    f"flush attempt {attempt.flush_id} commit key does not bind its exact submitted copy set; "
-                    "refusing to submit"
-                )
+            else:
+                canonical_key = derive_commit_key(token.scope, ranges, planned_copies=planned)
+                if stored_key != canonical_key:
+                    raise UnsupportedRecoveryTransformError(
+                        f"flush attempt {attempt.flush_id} commit key does not bind its exact submitted copy set "
+                        "under the canonical encoding; refusing to submit"
+                    )
             planned_by_id = {(c.topic, c.partition, c.offset, c.copy_id): c for c in planned}
             unmatched = set(planned_by_id)
             now = self._now()
@@ -2032,6 +2034,7 @@ class RecoveryLedger:
         now: float,
         *,
         submitted_ranges: list[tuple[str, OffsetRange]] | None = None,
+        ensure_checkpoint: bool = True,
     ) -> None:
         if offset < 0:
             raise ValueError("offset must be non-negative")
@@ -2083,7 +2086,8 @@ class RecoveryLedger:
                 """,
                 (token.scope.key, topic, partition, offset, json.dumps(list(copy_tuple))),
             )
-        self._ensure_checkpoint_row(conn, token.scope.key, topic, partition, offset, now)
+        if ensure_checkpoint:
+            self._ensure_checkpoint_row(conn, token.scope.key, topic, partition, offset, now)
 
     def record_delivery(
         self,
@@ -2108,6 +2112,7 @@ class RecoveryLedger:
         with self._tx() as conn:
             self._require_owner(conn, token)
             submitted_ranges = self._uncertain_flush_ranges(conn, token.scope.key)
+            checkpoint_spans: dict[tuple[str, int], tuple[int, int]] = {}
             for item in deliveries:
                 if len(item) == 3:
                     topic, partition, offset = item
@@ -2116,16 +2121,28 @@ class RecoveryLedger:
                     topic, partition, offset, copies = item
                 else:
                     raise ValueError(f"invalid delivery record {item!r}")
+                topic_value = str(topic)
+                partition_value = int(partition)
+                offset_value = int(offset)
                 self._record_delivery_row(
                     conn,
                     token,
-                    str(topic),
-                    int(partition),
-                    int(offset),
+                    topic_value,
+                    partition_value,
+                    offset_value,
                     copies,
                     now,
                     submitted_ranges=submitted_ranges,
+                    ensure_checkpoint=False,
                 )
+                key = (topic_value, partition_value)
+                if key not in checkpoint_spans:
+                    checkpoint_spans[key] = (offset_value, offset_value)
+                else:
+                    first, last = checkpoint_spans[key]
+                    checkpoint_spans[key] = (first, max(last, offset_value))
+            for (topic_value, partition_value), (first, last) in checkpoint_spans.items():
+                self._ensure_checkpoint_span(conn, token.scope.key, topic_value, partition_value, first, last, now)
 
     def _record_sparse_range_row(
         self,
@@ -2829,9 +2846,9 @@ class RecoveryLedger:
         now: float,
         plan_cache: dict[str, set[tuple[str, int, int, str]] | None],
         *,
-        outcome_rows: Sequence[tuple[Any, ...]] | None = None,
+        outcome_by_copy: Mapping[str, tuple[Any, ...]] | None = None,
     ) -> bool:
-        if outcome_rows is None:
+        if outcome_by_copy is None:
             rows = conn.execute(
                 """
                 SELECT copy_id, outcome, deletion_revision, reason, expires_at, flush_id
@@ -2841,15 +2858,16 @@ class RecoveryLedger:
                 """,
                 (scope_key, topic, partition, offset, copy_id),
             ).fetchall()
+            exact = None
+            offset_scoped = None
+            for row in rows:
+                if row[0] == copy_id:
+                    exact = row
+                else:
+                    offset_scoped = row
         else:
-            rows = [row for row in outcome_rows if row[0] in (copy_id, "")]
-        exact = None
-        offset_scoped = None
-        for row in rows:
-            if row[0] == copy_id:
-                exact = row
-            else:
-                offset_scoped = row
+            exact = outcome_by_copy.get(copy_id)
+            offset_scoped = outcome_by_copy.get("")
         for row in (exact, offset_scoped):
             if row is None:
                 continue
@@ -3145,7 +3163,7 @@ class RecoveryLedger:
         sparse_index = 0
         candidate = committed
         delivery_batch: dict[int, tuple[str, str]] = {}
-        outcome_batch: dict[int, list[tuple[Any, ...]]] = {}
+        outcome_batch: dict[int, dict[str, tuple[Any, ...]]] = {}
         while True:
             if next_position is not None and candidate >= int(next_position):
                 break
@@ -3189,7 +3207,7 @@ class RecoveryLedger:
                         (token.scope.key, topic, partition, *batch_offsets),
                     ).fetchall()
                     for outcome_row in outcome_rows:
-                        outcome_batch.setdefault(int(outcome_row[0]), []).append(outcome_row[1:])
+                        outcome_batch.setdefault(int(outcome_row[0]), {})[str(outcome_row[1])] = outcome_row[1:]
             delivery = delivery_batch.get(candidate)
             if delivery is None:
                 break
@@ -3212,7 +3230,7 @@ class RecoveryLedger:
                     copy_id,
                     now,
                     plan_cache,
-                    outcome_rows=outcome_batch.get(candidate, ()),
+                    outcome_by_copy=outcome_batch.get(candidate, {}),
                 )
                 for copy_id in copies
             ):
