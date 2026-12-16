@@ -1217,6 +1217,21 @@ def _is_confirmed_pre_send_failure(exc: BaseException) -> bool:
     return isinstance(exc, HoglakeError) and exc.status_code is None and not isinstance(exc, MalformedResponseError)
 
 
+def _is_unpublished_commit_attempt(exc: BaseException) -> bool:
+    """Whether a commit failure proves no publication landed.
+
+    Pre-send failures never reached HogLake. On the prepared commit
+    endpoint, a 503 `commit_queue_timeout` is the server's admission
+    backpressure: the per-catalog commit lock wait expired before the
+    transaction could read a receipt or publish, and the transaction
+    rolled back. `commit_outcome_unknown` and other 5xx responses remain
+    uncertain.
+    """
+    if _is_confirmed_pre_send_failure(exc):
+        return True
+    return isinstance(exc, HoglakeError) and exc.status_code == 503 and exc.message == "commit_queue_timeout"
+
+
 # How many orphan uris one warning line will carry. The fanout is one
 # file per observed partition tuple, so a `team_id`-partitioned flush can
 # orphan hundreds at once and the whole list would be the log line. The
@@ -2252,16 +2267,6 @@ class HoglakeSink:
         """Return the resolved destination table UUID, if any."""
         return self._table_uuid
 
-    def prepared_may_have_been_submitted(self) -> bool:
-        """Whether a send of the retained prepared payload may have reached HogLake.
-
-        False when no payload is retained or every attempt failed before a
-        connection was established. A caller may then discard and rebuild it
-        under the same idempotency key when receipt evidence changes. Once an
-        attempt may have reached the server, only its receipt can resolve it.
-        """
-        return self._prepared is not None and self._prepared_maybe_submitted
-
     def prepare_staged_generation(self, batch_schema: pa.Schema) -> str:
         """Ensure the destination exists for the published schema and return its UUID."""
         table = self._ensure_table(_drop_unwritable_schema(batch_schema))
@@ -2416,6 +2421,13 @@ class HoglakeSink:
                     )
                 if commit_key is not None and evidence_digest != self._prepared_evidence_digest:
                     if self._prepared_maybe_submitted:
+                        acknowledged = self._acknowledge_matching_staged_receipt(
+                            commit_key,
+                            evidence_digest,
+                            expected_table_uuid=expected_table_uuid,
+                        )
+                        if acknowledged is not None:
+                            return acknowledged
                         raise HoglakeSinkError(
                             "prepared staged payload was built from different receipt evidence than this retry; "
                             "refusing to replay it",
@@ -3595,7 +3607,7 @@ class HoglakeSink:
             # where there is no cache left to invalidate.
             self._catalog.commit_prepared(payload, table=self._table)
         except HoglakeError as e:
-            if not _is_confirmed_pre_send_failure(e):
+            if not _is_unpublished_commit_attempt(e):
                 self._prepared_maybe_submitted = True
             # FIRST, before any branch, and unconditionally for the whole
             # HoglakeError family: drop our cached shape.
@@ -3656,7 +3668,7 @@ class HoglakeSink:
                 self._discard_prepared(f"the server refused the commit with a {e.status_code}", reason="commit_refused")
             raise
         except Exception as e:
-            if not _is_confirmed_pre_send_failure(e):
+            if not _is_unpublished_commit_attempt(e):
                 self._prepared_maybe_submitted = True
             raise
         self._prepared_maybe_submitted = True
@@ -4118,6 +4130,10 @@ class HoglakeSink:
                         "while verifying staged publication evidence; refusing to advance offsets",
                         generation_changed=True,
                     )
+        return self._record_already_published(payload, files)
+
+    def _record_already_published(self, payload: dict, files: list) -> int:
+        """Book the orphaned uploads and outcome of a lost reused-key request."""
         log.warning(
             "Kafka offsets for this flush were already published to %s.%s under a different "
             "registration (idempotency key %s); this process publishes nothing and orphans %d "
@@ -4145,6 +4161,54 @@ class HoglakeSink:
         self._book_skipped()
         self._clear_prepared()
         return 0
+
+    def _acknowledge_matching_staged_receipt(
+        self,
+        key: str,
+        evidence_digest: str | None,
+        *,
+        expected_table_uuid: str | None = None,
+    ) -> int | None:
+        """Acknowledge an existing staged receipt whose evidence matches this retry.
+
+        Used when a prepared registration may have reached HogLake and its
+        response was lost before the reused-key refusal was observed. Only
+        a stored snapshot evidence digest matching the current digest and a
+        live destination table UUID matching the pinned generation may
+        advance offsets.
+        """
+        if self._prepared is None or evidence_digest is None:
+            return None
+        status, stored = self._published_evidence_status(key)
+        if status != "ok" or stored is None or stored != evidence_digest:
+            return None
+        pinned_uuid = expected_table_uuid
+        if pinned_uuid is None:
+            pinned_uuid = (self._prepared.get("appends") or [{}])[0].get("expected_table_uuid")
+        if isinstance(pinned_uuid, str) and pinned_uuid:
+            live_uuid = self._live_destination_table_uuid()
+            if live_uuid is None:
+                raise HoglakeSinkError(
+                    "live destination table is missing; refusing to acknowledge staged replay for "
+                    f"idempotency key {key}",
+                    generation_changed=True,
+                )
+            if live_uuid != pinned_uuid:
+                log.warning(
+                    "Live destination table changed from %s to %s while acknowledging staged replay for "
+                    "idempotency key %s; refusing to advance offsets",
+                    pinned_uuid,
+                    live_uuid,
+                    key,
+                )
+                self.reset_caches()
+                raise HoglakeSinkError(
+                    f"destination table generation changed from {pinned_uuid} to {live_uuid} "
+                    "while acknowledging staged replay; refusing to advance offsets",
+                    generation_changed=True,
+                )
+        self._prepared_reused_key = key
+        return self._record_already_published(self._prepared, self._prepared["appends"][0]["files"])
 
     def _discard_prepared(self, why: str, *, reason: str) -> None:
         """Drop a prepared payload that will never be published, and
