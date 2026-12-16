@@ -10614,10 +10614,12 @@ class TestStagedEvidenceReview:
         catalog.snapshots.return_value = [SimpleNamespace(snapshot_id=7, message=message)]
 
         assert inner.reconcile_staged_receipt_with_evidence(key, batch, expected_table_uuid=TABLE_UUID) is True
+        assert inner.last_verified_evidence_digest() == digest
         assert client._request.call_count == 1
         assert (
             inner.reconcile_staged_receipt_with_partial_evidence(key, entries, expected_table_uuid=TABLE_UUID) is True
         )
+        assert inner.last_verified_evidence_digest() == digest
         assert client._request.call_count == 2
 
         offsets = (("events", 0, 0, 0),)

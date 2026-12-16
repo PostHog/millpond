@@ -498,8 +498,7 @@ class TestCreate:
         consumer_config = mock_consumer_cls.call_args[0][0]
         assert consumer_config["auto.offset.reset"] == "error"
         assert consumer_config["enable.partition.eof"] is True
-        assigned = mock_consumer_cls.return_value.assign.call_args[0][0]
-        assert all(tp.offset == 0 for tp in assigned)
+        mock_consumer_cls.return_value.assign.assert_not_called()
         mock_recover.assert_not_called()
 
     @patch("millpond.consumer.Consumer")

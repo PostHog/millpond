@@ -1608,6 +1608,11 @@ class StagedSink:
 
     def last_evidence_digest(self) -> str | None:
         """Evidence digest verified by the last staged write, if any."""
+        getter = getattr(self._sink, "last_verified_evidence_digest", None)
+        if callable(getter):
+            digest = getter()
+            if isinstance(digest, str) and digest:
+                return digest
         if isinstance(self._last_evidence_digest, str) and self._last_evidence_digest:
             return self._last_evidence_digest
         getter = getattr(self._sink, "prepared_evidence_digest", None)
@@ -1616,6 +1621,18 @@ class StagedSink:
             if isinstance(digest, str) and digest:
                 return digest
         return None
+
+    def last_write_failure_confirmed_pre_send(self) -> bool:
+        if not self._inner_write_attempted:
+            return False
+        getter = getattr(self._sink, "last_write_failure_confirmed_pre_send", None)
+        return bool(getter()) if callable(getter) else False
+
+    def prepared_may_have_been_submitted(self) -> bool:
+        if not self._inner_write_attempted:
+            return False
+        getter = getattr(self._sink, "prepared_may_have_been_submitted", None)
+        return bool(getter()) if callable(getter) else True
 
     def _accept_generation(self, generation: object, *, expected: str | None = None) -> str:
         if not valid_receipt_id(generation):
@@ -1785,6 +1802,9 @@ class StagedSink:
         self._last_evidence_digest = None
         self._inner_write_attempted = False
         self._last_write_replayed = False
+        reset_verified = getattr(self._sink, "reset_last_verified_evidence_digest", None)
+        if callable(reset_verified):
+            reset_verified()
         if isinstance(batch, StagedConversion):
             counts = batch.rejection_counts()
             if counts:

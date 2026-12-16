@@ -1960,6 +1960,35 @@ class TestStagedSink:
         assert sink.last_write_was_pre_submit() is True
         assert sink.last_write_was_definitive_refusal() is False
         assert sink.last_write_was_replay() is False
+        assert sink.last_write_failure_confirmed_pre_send() is False
+        assert sink.prepared_may_have_been_submitted() is False
+
+    def test_staged_sink_prefers_inner_verified_snapshot_digest(self):
+        class _Inner(_FakeSink):
+            def last_verified_evidence_digest(self):
+                return "verified-full-digest"
+
+            def prepared_evidence_digest(self):
+                return "prepared-digest"
+
+        sink = StagedSink(_Inner(), receipt_lookup=lambda keys: ())
+        sink._last_evidence_digest = "surviving-subset-digest"
+        assert sink.last_evidence_digest() == "verified-full-digest"
+
+    def test_staged_sink_delegates_confirmed_pre_send_outcome_after_inner_attempt(self):
+        class _Inner(_FakeSink):
+            def last_write_failure_confirmed_pre_send(self):
+                return True
+
+            def prepared_may_have_been_submitted(self):
+                return False
+
+        sink = StagedSink(_Inner(), receipt_lookup=lambda keys: ())
+        assert sink.last_write_failure_confirmed_pre_send() is False
+        assert sink.prepared_may_have_been_submitted() is False
+        sink._inner_write_attempted = True
+        assert sink.last_write_failure_confirmed_pre_send() is True
+        assert sink.prepared_may_have_been_submitted() is False
 
     def test_preparation_only_sink_must_support_pinned_publication(self):
         prepared = []

@@ -171,6 +171,18 @@ def compute_assignment(partition_count: int, replica_count: int, ordinal: int) -
     return [p for p in range(partition_count) if p % replica_count == ordinal]
 
 
+def configured_partitions(cfg: Config) -> list[int]:
+    """Discover the topic and return the partitions this pod owns."""
+    partition_count = discover_partition_count(cfg)
+    my_partitions = compute_assignment(partition_count, cfg.replica_count, cfg.ordinal)
+    if not my_partitions:
+        raise RuntimeError(
+            f"No partitions assigned to ordinal {cfg.ordinal} "
+            f"(partition_count={partition_count}, replica_count={cfg.replica_count})"
+        )
+    return my_partitions
+
+
 _RECOVERY_TIMEOUT_S = 10.0
 
 
@@ -421,15 +433,7 @@ def _seed_startup_gauges(
 
 def create(cfg: Config) -> Consumer:
     """Create and configure the Kafka consumer with static partition assignment."""
-    partition_count = discover_partition_count(cfg)
-    my_partitions = compute_assignment(partition_count, cfg.replica_count, cfg.ordinal)
-
-    if not my_partitions:
-        raise RuntimeError(
-            f"No partitions assigned to ordinal {cfg.ordinal} "
-            f"(partition_count={partition_count}, replica_count={cfg.replica_count})"
-        )
-
+    my_partitions = configured_partitions(cfg)
     log.info("Assigned partitions: %s", my_partitions)
 
     # The recovery ledger resolves every assigned partition to a validated
@@ -466,10 +470,16 @@ def create(cfg: Config) -> Consumer:
     # millpond_consumer_lag. In recovery mode the ledger seed validates the
     # intended seek first (durable progress may already cover a Kafka offset
     # that retention has moved past), so do not preempt it here.
-    if getattr(cfg, "recovery_state_path", None):
-        log.info("Recovery ledger enabled; deferring offset validation to ledger seed")
-    else:
-        _recover_stale_committed_offsets(consumer, cfg, my_partitions)
+    recovery_mode = bool(getattr(cfg, "recovery_state_path", None))
+    if recovery_mode:
+        log.info("Recovery ledger enabled; deferring offset validation and assignment to ledger seed")
+        # Do not assign a placeholder offset before seeding. Assignment starts
+        # librdkafka's fetcher immediately; on a retained topic whose broker
+        # low watermark is past zero, offset 0 queues an auto-offset-reset
+        # error under auto.offset.reset=error before the seed can assign the
+        # validated positions. The seed owns the first assignment instead.
+        return consumer
+    _recover_stale_committed_offsets(consumer, cfg, my_partitions)
 
     # OFFSET_STORED: resume from committed offset in __consumer_offsets.
     # Falls back to auto.offset.reset (cfg.auto_offset_reset) if no offset
@@ -477,12 +487,6 @@ def create(cfg: Config) -> Consumer:
     # replay the entire retention window before catching up.
     # Critical for replica count changes — new pods must resume from offsets
     # committed by whichever pod previously owned each partition.
-    #
-    # In recovery mode the ledger seed replaces this assignment with the
-    # validated offsets before the first fetch. OFFSET_STORED here would
-    # trigger librdkafka's stored-offset resolution (and its error event
-    # under auto.offset.reset=error) and leave seek() in an erroneous state;
-    # a placeholder offset keeps the assignment queryable until seed runs.
-    initial_offset = 0 if getattr(cfg, "recovery_state_path", None) else OFFSET_STORED
+    initial_offset = OFFSET_STORED
     consumer.assign([TopicPartition(cfg.topic, p, initial_offset) for p in my_partitions])
     return consumer

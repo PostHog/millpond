@@ -7,10 +7,12 @@ import time
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pyarrow as pa
 import pytest
 from confluent_kafka import TopicPartition
 
+from millpond import staged
 from millpond.main import (
     _commit_sparse_progress,
     _flush,
@@ -122,6 +124,105 @@ class _FakeSink:
         return self.write_rows
 
 
+class _FakeStagedRecoverySink(staged.StagedSink):
+    def __init__(self, scope: DestinationScope, actions, *, attempts: int = 1, reconcile_outcomes=None) -> None:
+        self.scope = scope
+        self.actions = list(actions)
+        self.attempts = attempts
+        self.reconcile_outcomes = list(reconcile_outcomes or ["unknown"])
+        self.write_calls = []
+        self.reconcile_calls = []
+        self._sink = None
+        self._last_write_copy_ids = ()
+        self._last_write_replayed = False
+        self._last_write_pre_submit = True
+        self._last_write_definitive_refusal = False
+        self._last_write_confirmed_pre_send = False
+        self._maybe_submitted = False
+        self._evidence_digest = None
+
+    def destination_scope(self):
+        return self.scope
+
+    def resolve_recovery_scope(self, batch_schema=None):
+        return self.scope
+
+    def recovery_bootstrap_key(self):
+        return "fake-staged-bootstrap"
+
+    def reconcile_commit(self, scope, attempt):
+        self.reconcile_calls.append(attempt)
+        return self.reconcile_outcomes.pop(0) if self.reconcile_outcomes else "unknown"
+
+    def is_retryable(self, exc):
+        return True
+
+    def write_flush_deadline(self):
+        return None
+
+    def commit_key(self, scope, kafka_offsets, planned_copies=None):
+        return "staged-key"
+
+    def commit_key_matches(self, scope, kafka_offsets, planned_copies, commit_key):
+        return commit_key == "staged-key"
+
+    def row_exactness_problem(self, batch):
+        return None
+
+    def write_retry_budget(self):
+        return self.attempts, 0.0
+
+    def last_write_was_replay(self):
+        return self._last_write_replayed
+
+    def last_write_was_pre_submit(self):
+        return self._last_write_pre_submit
+
+    def last_write_was_definitive_refusal(self):
+        return self._last_write_definitive_refusal
+
+    def last_write_failure_confirmed_pre_send(self):
+        return self._last_write_confirmed_pre_send
+
+    def prepared_may_have_been_submitted(self):
+        return self._maybe_submitted
+
+    def last_evidence_digest(self):
+        return self._evidence_digest
+
+    def reset_caches(self):
+        pass
+
+    def close(self):
+        pass
+
+    def write(self, batch, **kwargs):
+        self.write_calls.append(dict(kwargs))
+        kind, digest = self.actions.pop(0)
+        self._last_write_copy_ids = ()
+        self._last_write_replayed = False
+        self._last_write_pre_submit = True
+        self._last_write_definitive_refusal = False
+        self._last_write_confirmed_pre_send = False
+        self._evidence_digest = digest
+        if kind == "replay":
+            self._last_write_replayed = True
+            return 0
+        on_submit = kwargs.get("on_commit_submit")
+        if on_submit is not None:
+            on_submit()
+        self._last_write_pre_submit = False
+        if kind == "pre_send":
+            self._last_write_confirmed_pre_send = True
+            raise httpx.ConnectError("refused")
+        if kind == "ambiguous":
+            self._maybe_submitted = True
+            raise httpx.ReadTimeout("lost")
+        self._maybe_submitted = True
+        self._last_write_copy_ids = tuple(batch.column("copy_id").to_pylist())
+        return batch.num_rows
+
+
 class _FakeKafka:
     def __init__(self, assigned, committed, *, seek_error=None):
         self._assigned = assigned
@@ -186,6 +287,29 @@ def _scope(stream: str = "events", table_id: str = "table-1", generation: str = 
 
 def _copy(topic: str, partition: int, offset: int, copy_id: str | None = None) -> PublishedCopy:
     return PublishedCopy(topic, partition, offset, copy_id or f"{topic}:{partition}:{offset}")
+
+
+def _staged_recovery_table(copy_id: str = "c1", source_id: str = "s1", team_id: int = 7) -> pa.Table:
+    return pa.table(
+        {
+            "team_id": pa.array([team_id], type=pa.int64()),
+            "source_id": [source_id],
+            "copy_id": [copy_id],
+            "event": ["pageview"],
+        }
+    )
+
+
+def _capture_flush_rows_before_checkpoint_advance(ctrl, ledger):
+    captured = []
+    advance = ctrl.advance_checkpoints
+
+    def capture(partitions):
+        captured.append(ledger._conn.execute("SELECT state, staged_evidence_digest FROM flushes").fetchall())
+        return advance(partitions)
+
+    ctrl.advance_checkpoints = capture
+    return captured
 
 
 def _mark_committed(
@@ -2848,6 +2972,55 @@ class TestSeedRecoveryCheckpoints:
         assert kafka.commits == []
         ctrl.close()
 
+    def test_seed_assigns_unassigned_consumer_at_retained_low_watermark(self, tmp_path):
+        ctrl = RecoveryController.open(
+            tmp_path / "state.db",
+            _FakeSink(_scope()),
+            "w1",
+            reconcile_wait_s=0,
+        )
+        cfg = MagicMock()
+        cfg.topic = "events"
+        cfg.replica_count = 1
+        cfg.ordinal = 0
+        cfg.auto_offset_reset = "earliest"
+        admin = MagicMock()
+
+        class _UnassignedKafka:
+            def __init__(self):
+                self.assigned = []
+                self.commits = []
+                self.seeks = []
+
+            def assignment(self):
+                return list(self.assigned)
+
+            def committed(self, tps, timeout=None):
+                return [TopicPartition(tp.topic, tp.partition, -1001) for tp in tps]
+
+            def commit(self, offsets, asynchronous=False):
+                self.commits.append(offsets)
+
+            def assign(self, tps):
+                self.assigned = list(tps)
+
+            def seek(self, tp):
+                self.seeks.append(tp)
+
+        kafka = _UnassignedKafka()
+        with (
+            patch("millpond.main.consumer.discover_partition_count", return_value=1) as discover,
+            patch("millpond.main.consumer.query_watermarks", return_value={0: (50, 100)}) as query,
+        ):
+            positions = _seed_recovery_checkpoints(ctrl, kafka, cfg, admin)
+        assert positions == {("events", 0): 50}
+        assert [(tp.topic, tp.partition, tp.offset) for tp in kafka.assigned] == [("events", 0, 50)]
+        assert kafka.commits == []
+        assert kafka.seeks == []
+        discover.assert_called_once_with(cfg)
+        query.assert_called_once()
+        ctrl.close()
+
     def test_refuses_missing_broker_watermark(self, tmp_path):
         ctrl = self._controller_with_checkpoint(tmp_path, 11)
         assigned = [TopicPartition("events", 0)]
@@ -3088,6 +3261,33 @@ class TestHoglakeCommitReconciliation:
             snapshot.message = "staged_evidence=digest-a"
             assert sink.reconcile_commit(scope, attempt) == "committed"
         sink._table.info.assert_not_called()
+
+    def test_mark_submitted_persists_digest_for_existing_digestless_uncertain_attempt(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(scope, "w1")
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        staged_copy = StagedPlanCopy("events", 0, 10, 7, "s1", "c1")
+        attempt = ledger.begin_flush(
+            token,
+            [("events", 0, 10, 10)],
+            commit_key="11111111-1111-5111-8111-111111111111",
+            planned_copies=[staged_copy.projection],
+            staged_plan=[staged_copy],
+            exact=True,
+        )
+        ledger.mark_submitted(token, attempt)
+        pending = ledger.pending_flushes(scope)
+        assert len(pending) == 1
+        assert pending[0].state == "uncertain"
+        assert pending[0].staged_evidence_digest is None
+
+        ledger.mark_submitted(token, attempt, staged_evidence_digest="digest-a")
+        pending = ledger.pending_flushes(scope)
+        assert len(pending) == 1
+        assert pending[0].state == "uncertain"
+        assert pending[0].staged_evidence_digest == "digest-a"
+        ledger.close()
 
     def test_staged_evidence_digest_persists_and_blocks_restart_on_mismatch(self, tmp_path):
         scope = DestinationScope("hoglake:cat:ns:events", "uuid-1", "uuid-1", "events", stream_identity="stream-1")
@@ -3675,6 +3875,236 @@ class TestMainFlushRecoveryPath:
         # The same range can be retried after the pre-submit failure.
         retry = ctrl.begin_flush([("events", 0, 10, 10)], planned_copies=[_copy("events", 0, 10)], exact=True)
         assert retry.state == "preparing"
+        ctrl.close()
+
+    def test_staged_pre_send_failure_aborts_and_retries_with_changed_digest(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeStagedRecoverySink(
+            scope,
+            [("pre_send", "digest-a"), ("success", "digest-b")],
+            attempts=2,
+        )
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        kafka = MagicMock()
+        captured = _capture_flush_rows_before_checkpoint_advance(ctrl, ledger)
+        with patch("millpond.main.time"), patch("millpond.main.server"), patch("millpond.main.metrics"):
+            _flush(
+                sink,
+                self._cfg(),
+                kafka,
+                _staged_recovery_table(),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10, "c1")],
+            )
+        assert len(sink.write_calls) == 2
+        assert ctrl.checkpoint("events", 0).committed_offset == 11
+        assert captured == [[("committed", "digest-b")]]
+        ctrl.close()
+
+    def test_staged_pre_send_failure_leaves_no_pending_for_restart_retry(self, tmp_path):
+        scope = _scope()
+        path = tmp_path / "state.db"
+        ledger = RecoveryLedger(path)
+        sink = _FakeStagedRecoverySink(scope, [("pre_send", "digest-a")], attempts=1)
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+            pytest.raises(httpx.ConnectError),
+        ):
+            _flush(
+                sink,
+                self._cfg(),
+                MagicMock(),
+                _staged_recovery_table(),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10, "c1")],
+            )
+        assert ledger.pending_flushes(scope) == []
+        ctrl.close()
+
+        restarted_sink = _FakeStagedRecoverySink(scope, [("success", "digest-b")], attempts=1)
+        restarted = RecoveryController.open(path, restarted_sink, "w2", reconcile_wait_s=0)
+        assert restarted_sink.reconcile_calls == []
+        captured = _capture_flush_rows_before_checkpoint_advance(restarted, restarted.ledger)
+        with patch("millpond.main.time"), patch("millpond.main.server"), patch("millpond.main.metrics"):
+            _flush(
+                restarted_sink,
+                self._cfg(),
+                MagicMock(),
+                _staged_recovery_table(),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=restarted,
+                pending_deliveries=[("events", 0, 10, "c1")],
+            )
+        assert restarted.checkpoint("events", 0).committed_offset == 11
+        assert captured == [[("committed", "digest-b")]]
+        restarted.close()
+
+    def test_staged_ambiguous_send_then_pre_send_failure_keeps_uncertainty_across_restart(self, tmp_path):
+        scope = _scope()
+        path = tmp_path / "state.db"
+        ledger = RecoveryLedger(path)
+        sink = _FakeStagedRecoverySink(
+            scope,
+            [("ambiguous", "digest-a"), ("pre_send", "digest-b")],
+            attempts=2,
+        )
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+            pytest.raises(httpx.ConnectError),
+        ):
+            _flush(
+                sink,
+                self._cfg(),
+                MagicMock(),
+                _staged_recovery_table(),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10, "c1")],
+            )
+        assert len(sink.write_calls) == 2
+        pending = ledger.pending_flushes(scope)
+        assert len(pending) == 1
+        assert pending[0].state == "uncertain"
+        assert pending[0].staged_evidence_digest == "digest-a"
+        ctrl.close()
+
+        restarted_sink = _FakeStagedRecoverySink(scope, [], reconcile_outcomes=["unknown"])
+        with pytest.raises(ReconciliationPending):
+            RecoveryController.open(path, restarted_sink, "w2", reconcile_wait_s=0)
+        assert len(restarted_sink.reconcile_calls) == 1
+        reopened = RecoveryLedger(path)
+        pending = reopened.pending_flushes(scope)
+        assert len(pending) == 1
+        assert pending[0].state == "uncertain"
+        assert pending[0].staged_evidence_digest == "digest-a"
+        reopened.close()
+
+    def test_staged_replay_records_verified_digest_for_new_attempt(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeStagedRecoverySink(scope, [("replay", "verified-full-digest")], attempts=1)
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        captured = _capture_flush_rows_before_checkpoint_advance(ctrl, ledger)
+        with patch("millpond.main.time"), patch("millpond.main.server"), patch("millpond.main.metrics"):
+            _flush(
+                sink,
+                self._cfg(),
+                MagicMock(),
+                _staged_recovery_table(),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10, "c1")],
+            )
+        assert ctrl.checkpoint("events", 0).committed_offset == 11
+        assert captured == [[("committed", "verified-full-digest")]]
+        ctrl.close()
+
+    def test_staged_replay_without_verified_digest_never_records_digestless_uncertain(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeStagedRecoverySink(scope, [("replay", None)], attempts=1)
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+            pytest.raises(UnsupportedRecoveryTransformError, match="no verified evidence digest"),
+        ):
+            _flush(
+                sink,
+                self._cfg(),
+                MagicMock(),
+                _staged_recovery_table(),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10, "c1")],
+            )
+        pending = ledger.pending_flushes(scope)
+        assert len(pending) == 1
+        assert pending[0].state == "preparing"
+        assert pending[0].staged_evidence_digest is None
+        assert (
+            ledger._conn.execute(
+                "SELECT count(*) FROM flushes WHERE state = 'uncertain' AND staged_evidence_digest IS NULL"
+            ).fetchone()[0]
+            == 0
+        )
+        ctrl.close()
+
+    def test_staged_replay_preserves_existing_uncertain_attempt_digest(self, tmp_path):
+        scope = _scope()
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        sink = _FakeStagedRecoverySink(
+            scope,
+            [("ambiguous", "digest-a"), ("replay", "subset-digest-b")],
+            attempts=1,
+        )
+        ctrl = RecoveryController(ledger, sink, "w1", reconcile_wait_s=0)
+        with (
+            patch("millpond.main.time"),
+            patch("millpond.main.server"),
+            patch("millpond.main.metrics"),
+            pytest.raises(httpx.ReadTimeout),
+        ):
+            _flush(
+                sink,
+                self._cfg(),
+                MagicMock(),
+                _staged_recovery_table(),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10, "c1")],
+            )
+        pending = ledger.pending_flushes(scope)
+        assert len(pending) == 1 and pending[0].staged_evidence_digest == "digest-a"
+        captured = _capture_flush_rows_before_checkpoint_advance(ctrl, ledger)
+
+        with patch("millpond.main.time"), patch("millpond.main.server"), patch("millpond.main.metrics"):
+            _flush(
+                sink,
+                self._cfg(),
+                MagicMock(),
+                _staged_recovery_table(),
+                10,
+                1,
+                {("events", 0): (10, 10)},
+                1.0,
+                recovery=ctrl,
+                pending_deliveries=[("events", 0, 10, "c1")],
+            )
+        assert len(sink.write_calls) == 2
+        assert ctrl.checkpoint("events", 0).committed_offset == 11
+        assert captured == [[("committed", "digest-a")]]
         ctrl.close()
 
     def test_flush_aborts_hold_after_prior_submitted_write_despite_stale_flag(self, tmp_path):

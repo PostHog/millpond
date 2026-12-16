@@ -1700,17 +1700,6 @@ def _flush(
                 "recovery attempt commit key does not bind the planned ordered copy identities and offset ranges"
             )
 
-    def submission_evidence_digest():
-        if not staged_recovery:
-            return None
-        for name in ("last_evidence_digest", "prepared_evidence_digest"):
-            getter = getattr(sink, name, None)
-            if callable(getter):
-                digest = getter()
-                if isinstance(digest, str) and digest:
-                    return digest
-        return None
-
     if recovery is not None and commit_verify is not None:
         commit_verify([TopicPartition(topic, partition, 0) for topic, partition in sorted(offsets)])
     t0 = time.monotonic()
@@ -1725,10 +1714,7 @@ def _flush(
         def bind_attempt_submission(_attempt):
             def mark_submitted():
                 nonlocal attempt
-                updated = recovery.mark_submitted(
-                    _attempt,
-                    staged_evidence_digest=submission_evidence_digest(),
-                )
+                updated = recovery.mark_submitted(_attempt)
                 if updated is not None:
                     attempt = updated
 
@@ -1763,6 +1749,26 @@ def _flush(
             return
         pre_submit = getattr(sink, "last_write_was_pre_submit", lambda: True)()
         definitive = getattr(sink, "last_write_was_definitive_refusal", lambda: False)()
+        confirmed_pre_send = bool(getattr(sink, "last_write_failure_confirmed_pre_send", lambda: False)())
+        maybe_submitted = getattr(sink, "prepared_may_have_been_submitted", None)
+        if (
+            attempt is not None
+            and not uncertain_submission
+            and confirmed_pre_send
+            and callable(maybe_submitted)
+            and maybe_submitted() is False
+        ):
+            try:
+                recovery.abort_flush(attempt, verified_not_committed=True)
+                attempt = None
+            except Exception:
+                log.warning(
+                    "Could not resolve confirmed pre-send recovery attempt %s before retrying",
+                    attempt.flush_id,
+                    exc_info=True,
+                )
+                uncertain_submission = True
+            return
         if uncertain_submission:
             if not definitive:
                 return
@@ -1912,10 +1918,7 @@ def _flush(
             # under the durable commit key without issuing a new catalog call,
             # so the sink callback may not have run. Record the submission
             # barrier before crediting it.
-            attempt = recovery.mark_submitted(
-                attempt,
-                staged_evidence_digest=submission_evidence_digest(),
-            )
+            attempt = recovery.mark_submitted(attempt)
         try:
             recovery.commit_flush(attempt, published_copies=published)
         except Exception as exc:
@@ -2160,10 +2163,17 @@ def _seed_recovery_checkpoints(recovery, kafka, cfg=None, admin=None) -> dict[tu
     if recovery is None:
         return {}
     assigned = kafka.assignment()
-    if not assigned:
-        return {}
     if cfg is None:
+        if not assigned:
+            return {}
         raise RuntimeError("recovery seed requires config to validate fetch positions")
+    if not assigned:
+        # Recovery-mode consumer creation defers the first assignment until
+        # the seed validates every position. Derive the configured partitions
+        # here so no fetch can start below a retained topic's low watermark.
+        assigned = [TopicPartition(cfg.topic, p) for p in consumer.configured_partitions(cfg)]
+        if not assigned:
+            return {}
     if admin is None:
         admin = consumer.make_admin_client(cfg)
     assigned_topics = sorted({tp.topic for tp in assigned})
@@ -2417,7 +2427,7 @@ def main():
             if recovery is not None:
                 _verify_recovery_stream_identity(recovery, lag_admin, [tp.topic for tp in tp_offsets])
 
-        log.info("Kafka consumer created, partitions assigned")
+        log.info("Kafka consumer created")
         if recovery is not None:
             expected_offsets = _seed_recovery_checkpoints(recovery, kafka, cfg, lag_admin)
             consume_bootstrap = getattr(recovery, "consume_bootstrap_sparse", None)

@@ -1799,16 +1799,21 @@ class RecoveryLedger:
                     f"flush attempt {attempt.flush_id} was not recorded as an exact row-preserving flush; "
                     "refusing to submit"
                 )
+            if state == STATE_UNCERTAIN:
+                if staged_plan and staged_evidence_digest is not None and stored_digest is None:
+                    conn.execute(
+                        "UPDATE flushes SET staged_evidence_digest = ? WHERE flush_id = ?",
+                        (staged_evidence_digest, attempt.flush_id),
+                    )
+                return
+            if state != STATE_PREPARING:
+                raise ValueError(f"flush attempt {attempt.flush_id} is already {state}")
             if staged_plan and staged_evidence_digest is not None and stored_digest is not None:
                 if staged_evidence_digest != stored_digest:
                     raise UnsupportedRecoveryTransformError(
                         f"flush attempt {attempt.flush_id} staged evidence digest does not match its "
                         "recorded submission evidence; refusing to submit"
                     )
-            if state == STATE_UNCERTAIN:
-                return
-            if state != STATE_PREPARING:
-                raise ValueError(f"flush attempt {attempt.flush_id} is already {state}")
             self._require_planned_copies_finalizable(conn, token.scope.key, planned, ranges)
             plan_identities = [(c.topic, c.partition, c.offset, c.copy_id) for c in planned]
             if len(plan_identities) != len(set(plan_identities)):
@@ -3644,13 +3649,22 @@ class RecoveryController:
             )
         if attempt.staged_plan and staged_evidence_digest is None:
             staged_evidence_digest = self._staged_evidence_digest_from_sink()
+        if attempt.staged_plan and staged_evidence_digest is None and not attempt.staged_evidence_digest:
+            raise UnsupportedRecoveryTransformError(
+                f"staged flush attempt {attempt.flush_id} has no verified evidence digest; "
+                "refusing to record a submission without it"
+            )
         self.ledger.mark_submitted(self.token, attempt, staged_evidence_digest=staged_evidence_digest)
-        if staged_evidence_digest is None or attempt.staged_evidence_digest == staged_evidence_digest:
+        if staged_evidence_digest is None:
+            return attempt
+        if attempt.state == STATE_UNCERTAIN and attempt.staged_evidence_digest is not None:
+            return attempt
+        if attempt.staged_evidence_digest == staged_evidence_digest:
             return attempt
         return replace(attempt, staged_evidence_digest=staged_evidence_digest)
 
     def _staged_evidence_digest_from_sink(self) -> str | None:
-        for name in ("last_evidence_digest", "prepared_evidence_digest"):
+        for name in ("last_evidence_digest", "last_verified_evidence_digest", "prepared_evidence_digest"):
             getter = getattr(self.sink, name, None)
             if callable(getter):
                 digest = getter()

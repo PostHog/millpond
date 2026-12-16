@@ -2314,6 +2314,8 @@ class HoglakeSink:
         # staged evidence may rebuild under the same key; any uncertain
         # outcome latches it True for this payload's lifetime.
         self._prepared_maybe_submitted: bool = False
+        self._last_verified_evidence_digest: str | None = None
+        self._last_write_confirmed_pre_send: bool = False
         # How many times this payload has been sent. >1 on success means
         # the commit was RESOLVED BY REPLAY: the server either answered
         # from its receipt or applied it now, and either way the rows
@@ -2478,7 +2480,7 @@ class HoglakeSink:
             )
             self.reset_caches()
             return False
-        status = self._prepared_receipt_status(commit_key)
+        status, snapshot_id = self._prepared_receipt(commit_key)
         if status == "confirmed":
             confirmed_uuid = self._live_destination_table_uuid()
             if confirmed_uuid is None:
@@ -2495,6 +2497,28 @@ class HoglakeSink:
                 )
                 self.reset_caches()
                 return False
+            if snapshot_id is not None:
+                evidence_status, stored, _manifest = self._published_evidence_details(
+                    commit_key,
+                    snapshot_id=snapshot_id,
+                )
+                if evidence_status == "ok" and isinstance(stored, str) and stored:
+                    after_uuid = self._live_destination_table_uuid()
+                    if after_uuid is None:
+                        raise HoglakeSinkError(
+                            "live destination table is missing; refusing to confirm staged commit receipt",
+                            retryable=True,
+                        )
+                    if after_uuid != live_uuid:
+                        log.warning(
+                            "Live destination table changed from %s to %s while reading staged commit "
+                            "evidence; refusing to confirm it",
+                            live_uuid,
+                            after_uuid,
+                        )
+                        self.reset_caches()
+                        return False
+                    self._last_verified_evidence_digest = stored
             return True
         if status == "absent":
             return False
@@ -2616,6 +2640,7 @@ class HoglakeSink:
             )
             self.reset_caches()
             return False
+        self._last_verified_evidence_digest = stored
         return True
 
     def reconcile_staged_receipt_with_partial_evidence(
@@ -2709,6 +2734,7 @@ class HoglakeSink:
             )
             self.reset_caches()
             return False
+        self._last_verified_evidence_digest = digest
         return True
 
     def _prepared_receipt(self, key: str) -> tuple[str, int | None]:
@@ -2773,6 +2799,17 @@ class HoglakeSink:
         attempt may have reached the server, only its receipt can resolve it.
         """
         return self._prepared is not None and self._prepared_maybe_submitted
+
+    def last_verified_evidence_digest(self) -> str | None:
+        """Full snapshot evidence digest verified by the last replay, if any."""
+        return self._last_verified_evidence_digest
+
+    def reset_last_verified_evidence_digest(self) -> None:
+        self._last_verified_evidence_digest = None
+
+    def last_write_failure_confirmed_pre_send(self) -> bool:
+        """Whether the last failed commit is known not to have reached the server."""
+        return self._last_write_confirmed_pre_send
 
     def prepared_evidence_matches(
         self,
@@ -2936,6 +2973,7 @@ class HoglakeSink:
                 )
                 self.reset_caches()
                 return None
+            self._last_verified_evidence_digest = stored
         if self._prepared_reused_key == key:
             return self._record_already_published(
                 self._prepared,
@@ -2986,6 +3024,8 @@ class HoglakeSink:
         self._last_write_replayed = False
         self._last_write_pre_submit = True
         self._last_write_definitively_refused = False
+        self._last_write_confirmed_pre_send = False
+        self._last_verified_evidence_digest = None
         if expected_table_uuid is not None and (not isinstance(expected_table_uuid, str) or not expected_table_uuid):
             raise HoglakeSinkError("expected_table_uuid must be a non-empty string")
         check_reserved_collision(batch.schema, RESERVED_COLUMNS, "Hoglake")
@@ -3607,6 +3647,7 @@ class HoglakeSink:
                     )
                     self.reset_caches()
                     return "unknown"
+                self._last_verified_evidence_digest = stored
             return "committed"
         except NotFoundError:
             log.warning(
@@ -4613,7 +4654,9 @@ class HoglakeSink:
             # where there is no cache left to invalidate.
             self._catalog.commit_prepared(payload, table=self._table)
         except HoglakeError as e:
-            if not _is_unpublished_commit_attempt(e):
+            if _is_unpublished_commit_attempt(e):
+                self._last_write_confirmed_pre_send = True
+            else:
                 self._prepared_maybe_submitted = True
             # FIRST, before any branch, and unconditionally for the whole
             # HoglakeError family: drop our cached shape.
@@ -4683,7 +4726,9 @@ class HoglakeSink:
                 self._discard_prepared(f"the server refused the commit with a {e.status_code}", reason="commit_refused")
             raise
         except Exception as e:
-            if not _is_unpublished_commit_attempt(e):
+            if _is_unpublished_commit_attempt(e):
+                self._last_write_confirmed_pre_send = True
+            else:
                 self._prepared_maybe_submitted = True
             raise
         self._prepared_maybe_submitted = True
@@ -5031,6 +5076,7 @@ class HoglakeSink:
                     "refusing to acknowledge the existing receipt",
                     staged_evidence_changed=True,
                 )
+            self._last_verified_evidence_digest = stored
             return True
         if status == "forbidden":
             raise HoglakeSinkError(
@@ -5093,6 +5139,7 @@ class HoglakeSink:
                     "while acknowledging staged replay; refusing to advance offsets",
                     generation_changed=True,
                 )
+        self._last_verified_evidence_digest = stored
         self._prepared_reused_key = key
         return self._record_already_published(self._prepared, self._prepared["appends"][0]["files"])
 

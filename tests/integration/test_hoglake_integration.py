@@ -4877,6 +4877,8 @@ class TestStagedSink:
         sink = staged.StagedSink(inner, receipt_lookup=both)
         try:
             assert sink.write(conversion.table, kafka_offsets=offsets, trigger="size") == 2
+            full_digest = sink.last_evidence_digest()
+            assert isinstance(full_digest, str) and full_digest
         finally:
             inner.close()
         assert _record_count(client, cfg) == 2
@@ -4896,6 +4898,7 @@ class TestStagedSink:
         finally:
             fresh_inner.close()
         assert fresh_sink.last_write_was_replay() is True
+        assert fresh_sink.last_evidence_digest() == full_digest
         assert _record_count(client, cfg) == 2
         assert len(_snapshots(client, cfg)) == 1
 
@@ -6193,6 +6196,79 @@ class TestStagedRecoveryLive:
         finally:
             fresh_ctrl.close()
             fresh_inner.close()
+
+    def test_staged_recovery_presend_failure_retries_with_corrected_evidence(
+        self, hog_stack, client, tmp_path, monkeypatch
+    ):
+        from millpond.recovery import RecoveryController
+
+        cfg = _fresh(sort_by=None)
+        topic = cfg.topic
+        clock_a = datetime(2026, 3, 1, tzinfo=UTC)
+        clock_b = datetime(2026, 3, 2, tzinfo=UTC)
+        current = {"clock": clock_a}
+
+        def lookup(keys):
+            return [
+                staged.Receipt(int(key.team_id), key.target_generation, key.source_id, key.copy_id, current["clock"], 1)
+                for key in keys
+            ]
+
+        inner = HoglakeSink(cfg)
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        table = self._conversion(("copy-a",), events=("pageview",))
+        ctrl = RecoveryController.open(
+            tmp_path / "recovery.db",
+            sink,
+            "w1",
+            reconcile_wait_s=0,
+            stream_identity="stream-incarnation-a",
+        )
+        kafka = MagicMock()
+        http = inner._client._http
+        real = http.request
+        state = {"failed": False, "server_posts": 0}
+
+        def request(method, url, **kwargs):
+            if not state["failed"] and method == "POST" and "/commit" in str(url):
+                state["failed"] = True
+                current["clock"] = clock_b
+                raise httpx.ConnectError("connect failed before server saw request")
+            response = real(method, url, **kwargs)
+            if method == "POST" and "/commit" in str(url):
+                state["server_posts"] += 1
+            return response
+
+        http.request = request
+        monkeypatch.setattr(inner, "write_retry_budget", lambda: (2, 0.0))
+        monkeypatch.setattr(main_module.time, "sleep", lambda _seconds: None)
+        try:
+            _flush(
+                sink,
+                cfg,
+                kafka,
+                table,
+                table.nbytes,
+                len(table),
+                {(topic, 0): (0, 0)},
+                1.0,
+                "size",
+                recovery=ctrl,
+                pending_deliveries=[(topic, 0, 0, "copy-a")],
+            )
+            assert state == {"failed": True, "server_posts": 1}
+            assert ctrl.checkpoint(topic, 0).committed_offset == 1
+            assert ctrl.is_committed(topic, 0, 0)
+            committed = kafka.commit.call_args.kwargs["offsets"]
+            assert [(tp.topic, tp.partition, tp.offset) for tp in committed] == [(topic, 0, 1)]
+            assert _record_count(client, cfg) == 1
+            assert len(_snapshots(client, cfg)) == 1
+            rows = _read_all(client, cfg)
+            assert rows.column("event").to_pylist() == ["pageview"]
+            assert rows.column("inserted_at").to_pylist() == [clock_b]
+        finally:
+            ctrl.close()
+            inner.close()
 
     def test_staged_recovery_rejects_ordinary_publication_receipt(self, hog_stack, client, tmp_path):
         from millpond.recovery import RecoveryController
