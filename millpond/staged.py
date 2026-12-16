@@ -1945,6 +1945,7 @@ class StagedSink:
         prepared_evidence_matches_fn = sink_hook("prepared_evidence_matches")
         prepared_commit_key_fn = sink_hook("prepared_commit_key")
         prepared_reused_key_fn = sink_hook("prepared_reused_key")
+        prepared_maybe_submitted_fn = sink_hook("prepared_may_have_been_submitted")
         reused_prepared_key = prepared_reused_key_fn() if callable(prepared_reused_key_fn) else None
         prepared_reused = (
             bool(kafka_offsets)
@@ -1960,6 +1961,7 @@ class StagedSink:
             and not prepared_reused
             and (not callable(prepared_commit_key_fn) or staged_key is None or prepared_commit_key_fn() == staged_key)
         )
+        prepared_pre_send_only = callable(prepared_maybe_submitted_fn) and prepared_maybe_submitted_fn() is False
         staged_receipt_evidence_fn = sink_hook("reconcile_staged_receipt_with_evidence")
         partial_receipt_evidence_fn = sink_hook("reconcile_staged_receipt_with_partial_evidence")
         defer_staged_receipt = bool(kafka_offsets) and callable(staged_receipt_evidence_fn)
@@ -2083,13 +2085,19 @@ class StagedSink:
                 row_keys=row_keys,
             )
         except TimeoutError as exc:
-            if defer_prepared_reconcile:
+            if defer_prepared_reconcile or prepared_reused:
                 replayed = reconcile_prepared_now()
                 if replayed is not None:
                     return replayed
                 check_live_generation_after_reconcile()
             if defer_staged_receipt and staged_key is not None and kafka_offsets:
-                if staged_receipt_fn(staged_key, expected_table_uuid=generation):
+                try:
+                    confirmed = staged_receipt_fn(staged_key, expected_table_uuid=generation)
+                except Exception as exc:
+                    if "commit-receipt read permission" not in str(exc):
+                        raise
+                    raise StagingEvidenceHeld(str(exc)) from None
+                if confirmed:
                     self._accept_generation(generation)
                     self._last_write_replayed = True
                     return 0
@@ -2103,6 +2111,26 @@ class StagedSink:
             missing_only = all(reason == REASON_MISSING_RECEIPT for reason in plan.blocked_reason.values())
             if missing_only:
                 if prepared_reused:
+                    if evidence_entries:
+                        if not callable(partial_receipt_evidence_fn) or staged_key is None or not kafka_offsets:
+                            raise StagingEvidenceHeld(
+                                "holding flush: available receipt evidence cannot be verified against the "
+                                "published snapshot"
+                            )
+                        try:
+                            verified = partial_receipt_evidence_fn(
+                                staged_key,
+                                evidence_entries,
+                                expected_table_uuid=generation,
+                            )
+                        except Exception as exc:
+                            if getattr(exc, "staged_evidence_changed", False):
+                                raise StagingEvidenceHeld(str(exc)) from None
+                            raise
+                        if not verified:
+                            raise StagingEvidenceHeld(
+                                "holding flush: available receipt evidence does not match the published snapshot"
+                            )
                     replayed = reconcile_prepared_now()
                     if replayed is not None:
                         return replayed
@@ -2177,11 +2205,19 @@ class StagedSink:
                 else {}
             )
             if not prepared_evidence_matches_fn(published, **matches_kwargs):
-                raise StagingEvidenceHeld("holding flush: receipt evidence conflicts with the prepared staged payload")
-            replayed = reconcile_prepared_now()
-            if replayed is not None:
-                return replayed
-            check_live_generation_after_reconcile()
+                if not prepared_pre_send_only:
+                    raise StagingEvidenceHeld(
+                        "holding flush: receipt evidence conflicts with the prepared staged payload"
+                    )
+                replayed = reconcile_prepared_now(staged_evidence_digest=evidence_digest)
+                if replayed is not None:
+                    return replayed
+                check_live_generation_after_reconcile()
+            else:
+                replayed = reconcile_prepared_now()
+                if replayed is not None:
+                    return replayed
+                check_live_generation_after_reconcile()
         elif defer_staged_receipt and staged_key is not None and kafka_offsets:
             check_live_generation_after_reconcile()
             evidence_kwargs = (
