@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
@@ -1178,6 +1179,54 @@ class TestCheckpointRecovery:
         )
         clock.value = 111.0
         assert ledger.advance_checkpoint(token, "events", 0) == 10
+        ledger.close()
+
+    def test_exclusion_expiry_during_checkpoint_lock_blocks_advancement(self, tmp_path):
+        clock = _Clock(100.0)
+        ledger = RecoveryLedger(tmp_path / "state.db", now=clock)
+        token = ledger.acquire(_scope(), "w1")
+        selection = SealedSelection("rev-1", team_id=7, copy_ids=frozenset({"c1"}), cutoff_us=50, expires_at=110.0)
+        ledger.record_delivery(token, "events", 0, 10, ["c1"])
+        ledger.record_verified_exclusion(
+            token, "events", 0, 10, "c1", selection, team_id=7, source_clock_us=50, source_clock_present=True
+        )
+        original_tx = ledger._tx
+
+        @contextmanager
+        def advancing_tx():
+            with original_tx() as conn:
+                clock.value = 111.0
+                yield conn
+
+        ledger._tx = advancing_tx
+        assert ledger.advance_checkpoint(token, "events", 0) == 10
+        ledger.close()
+
+    def test_checkpoint_batches_coverage_reads_and_stops_at_first_unproven(self, tmp_path):
+        ledger = RecoveryLedger(tmp_path / "state.db")
+        token = ledger.acquire(_scope(), "w1")
+        ledger.record_deliveries(token, [("events", 0, offset) for offset in range(600)])
+        planned = [_copy("events", 0, offset) for offset in range(550)]
+        ranges = [("events", 0, 0, 549)]
+        key = derive_commit_key(token.scope, ranges, planned_copies=planned)
+        attempt = ledger.begin_flush(token, ranges, commit_key=key, planned_copies=planned, exact=True)
+        ledger.mark_submitted(token, attempt)
+        ledger.mark_committed(token, attempt, published_copies=planned)
+
+        statements: list[str] = []
+        ledger._conn.set_trace_callback(statements.append)
+        try:
+            assert ledger.advance_checkpoint(token, "events", 0) == 550
+        finally:
+            ledger._conn.set_trace_callback(None)
+        normalized = [" ".join(statement.split()) for statement in statements]
+        coverage_reads = [
+            statement
+            for statement in normalized
+            if "SELECT offset_value, kind, copies_json FROM deliveries" in statement
+            or "SELECT offset_value, copy_id, outcome" in statement
+        ]
+        assert len(coverage_reads) <= 6
         ledger.close()
 
     def test_batched_deliveries_and_bounded_prune(self, tmp_path):

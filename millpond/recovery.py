@@ -81,6 +81,7 @@ log = logging.getLogger(__name__)
 
 _COMMIT_NAMESPACE = uuid.UUID("7b0f6f3e-4c4a-5a25-9d2f-1a8f3c6b9e21")
 _SQLITE_INT64_MAX = (1 << 63) - 1
+_CHECKPOINT_BATCH_SIZE = 512
 _VALID_OUTCOMES = frozenset({"committed", "already_handled", "outside_selection", "excluded", "rejected"})
 STATE_PREPARING = "preparing"
 STATE_UNCERTAIN = "uncertain"
@@ -2791,16 +2792,21 @@ class RecoveryLedger:
         copy_id: str,
         now: float,
         plan_cache: dict[str, set[tuple[str, int, int, str]] | None],
+        *,
+        outcome_rows: Sequence[tuple[Any, ...]] | None = None,
     ) -> bool:
-        rows = conn.execute(
-            """
-            SELECT copy_id, outcome, deletion_revision, reason, expires_at, flush_id
-            FROM outcomes
-            WHERE scope_key = ? AND topic = ? AND partition_id = ?
-              AND offset_value = ? AND copy_id IN (?, '')
-            """,
-            (scope_key, topic, partition, offset, copy_id),
-        ).fetchall()
+        if outcome_rows is None:
+            rows = conn.execute(
+                """
+                SELECT copy_id, outcome, deletion_revision, reason, expires_at, flush_id
+                FROM outcomes
+                WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                  AND offset_value = ? AND copy_id IN (?, '')
+                """,
+                (scope_key, topic, partition, offset, copy_id),
+            ).fetchall()
+        else:
+            rows = [row for row in outcome_rows if row[0] in (copy_id, "")]
         exact = None
         offset_scoped = None
         for row in rows:
@@ -3102,6 +3108,8 @@ class RecoveryLedger:
         ]
         sparse_index = 0
         candidate = committed
+        delivery_batch: dict[int, tuple[str, str]] = {}
+        outcome_batch: dict[int, list[tuple[Any, ...]]] = {}
         while True:
             if next_position is not None and candidate >= int(next_position):
                 break
@@ -3119,13 +3127,34 @@ class RecoveryLedger:
                         break
                     candidate = end + 1
                     continue
-            delivery = conn.execute(
-                """
-                SELECT kind, copies_json FROM deliveries
-                WHERE scope_key = ? AND topic = ? AND partition_id = ? AND offset_value = ?
-                """,
-                (token.scope.key, topic, partition, candidate),
-            ).fetchone()
+            if candidate not in delivery_batch:
+                rows = conn.execute(
+                    """
+                    SELECT offset_value, kind, copies_json FROM deliveries
+                    WHERE scope_key = ? AND topic = ? AND partition_id = ? AND offset_value >= ?
+                    ORDER BY offset_value
+                    LIMIT ?
+                    """,
+                    (token.scope.key, topic, partition, candidate, _CHECKPOINT_BATCH_SIZE),
+                ).fetchall()
+                delivery_batch = {int(row[0]): (row[1], row[2]) for row in rows}
+                outcome_batch = {}
+                if delivery_batch:
+                    batch_offsets = sorted(delivery_batch)
+                    placeholders = ", ".join("?" for _ in batch_offsets)
+                    outcome_rows = conn.execute(
+                        f"""
+                        SELECT offset_value, copy_id, outcome, deletion_revision, reason, expires_at, flush_id
+                        FROM outcomes
+                        WHERE scope_key = ? AND topic = ? AND partition_id = ?
+                          AND offset_value IN ({placeholders})
+                        ORDER BY offset_value, copy_id
+                        """,
+                        (token.scope.key, topic, partition, *batch_offsets),
+                    ).fetchall()
+                    for outcome_row in outcome_rows:
+                        outcome_batch.setdefault(int(outcome_row[0]), []).append(outcome_row[1:])
+            delivery = delivery_batch.get(candidate)
             if delivery is None:
                 break
             kind, copies_json = delivery
@@ -3147,6 +3176,7 @@ class RecoveryLedger:
                     copy_id,
                     now,
                     plan_cache,
+                    outcome_rows=outcome_batch.get(candidate, ()),
                 )
                 for copy_id in copies
             ):
@@ -3181,9 +3211,9 @@ class RecoveryLedger:
         pairs = list(dict.fromkeys((str(topic), int(partition)) for topic, partition in partitions))
         if not pairs:
             return {}
-        now = self._now()
         result: dict[tuple[str, int], int | None] = {}
         with self._tx() as conn:
+            now = self._now()
             self._require_owner(conn, token)
             pending_ranges = self._pending_ranges(conn, token.scope.key)
             plan_cache: dict[str, set[tuple[str, int, int, str]] | None] = {}
