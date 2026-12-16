@@ -8052,6 +8052,83 @@ class TestRequiredColumns:
         assert catalog.commit_prepared.call_count == 2
 
     @patch("millpond.hoglake.metrics")
+    def test_confirmed_pre_send_failure_rebuilds_prepared_payload_for_corrected_evidence(self, mock_metrics):
+        columns = [
+            *_EVENTS_COLUMNS,
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        s, client, catalog, ns, table = _sink(columns=columns)
+        s.require_columns(self._TYPES)
+        first = self._evidence_batch().set_column(
+            self._evidence_batch().schema.get_field_index("inserted_at"),
+            pa.field("inserted_at", pa.timestamp("us", tz="UTC"), nullable=True),
+            pa.array([None], type=pa.timestamp("us", tz="UTC")),
+        )
+        second = self._evidence_batch().set_column(
+            self._evidence_batch().schema.get_field_index("inserted_at"),
+            pa.field("inserted_at", pa.timestamp("us", tz="UTC"), nullable=True),
+            pa.array([datetime(2026, 1, 2, tzinfo=UTC)], type=pa.timestamp("us", tz="UTC")),
+        )
+        offsets = (("events", 0, 0, 0),)
+        catalog.commit_prepared.side_effect = [httpx.ConnectError("refused"), MagicMock()]
+
+        with pytest.raises(httpx.ConnectError):
+            s.write(first, kafka_offsets=offsets, commit_key="staged-key")
+        assert s._prepared is not None
+        assert s.prepared_may_have_been_submitted() is False
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+        s.reset_caches()
+
+        assert s.write(second, kafka_offsets=offsets, commit_key="staged-key") == 1
+        assert s._prepared is None
+        assert table.prepare_append_tables.call_count == 2
+        assert catalog.commit_prepared.call_count == 2
+        assert [call.args[0]["idempotency_key"] for call in catalog.commit_prepared.call_args_list] == [
+            "staged-key",
+            "staged-key",
+        ]
+
+    @patch("millpond.hoglake.metrics")
+    def test_uncertain_send_after_pre_send_failure_still_holds_changed_evidence(self, mock_metrics):
+        columns = [
+            *_EVENTS_COLUMNS,
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        s, client, catalog, ns, table = _sink(columns=columns)
+        s.require_columns(self._TYPES)
+        first = self._evidence_batch().set_column(
+            self._evidence_batch().schema.get_field_index("inserted_at"),
+            pa.field("inserted_at", pa.timestamp("us", tz="UTC"), nullable=True),
+            pa.array([None], type=pa.timestamp("us", tz="UTC")),
+        )
+        second = self._evidence_batch().set_column(
+            self._evidence_batch().schema.get_field_index("inserted_at"),
+            pa.field("inserted_at", pa.timestamp("us", tz="UTC"), nullable=True),
+            pa.array([datetime(2026, 1, 2, tzinfo=UTC)], type=pa.timestamp("us", tz="UTC")),
+        )
+        offsets = (("events", 0, 0, 0),)
+        catalog.commit_prepared.side_effect = [httpx.ConnectError("refused"), httpx.ReadTimeout("lost")]
+
+        with pytest.raises(httpx.ConnectError):
+            s.write(first, kafka_offsets=offsets, commit_key="staged-key")
+        assert s.prepared_may_have_been_submitted() is False
+        s.reset_caches()
+        with pytest.raises(httpx.ReadTimeout):
+            s.write(first, kafka_offsets=offsets, commit_key="staged-key")
+        assert s.prepared_may_have_been_submitted() is True
+        s.reset_caches()
+
+        with pytest.raises(hoglake.HoglakeSinkError) as held:
+            s.write(second, kafka_offsets=offsets, commit_key="staged-key")
+        assert held.value.staged_evidence_changed is True
+        assert s._prepared is not None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 2
+
+    @patch("millpond.hoglake.metrics")
     def test_ordinary_inserted_at_replay_does_not_use_staged_evidence_guard(self, mock_metrics):
         columns = [*_EVENTS_COLUMNS, _col("inserted_at", "timestamptz", 6, 6)]
         s, client, catalog, ns, table = _sink(columns=columns)
