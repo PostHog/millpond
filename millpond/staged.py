@@ -236,10 +236,26 @@ def _normalize_inserted_at(value: object) -> tuple[bool, datetime | None]:
     if not isinstance(value, datetime):
         return False, None
     try:
+        # A datetime subclass such as pandas.Timestamp can carry sub-microsecond
+        # precision that the Arrow timestamp[us] column would silently drop.
+        if getattr(value, "nanosecond", 0) != 0:
+            return False, None
         if value.tzinfo is None or value.utcoffset() is None:
             return False, None
-        return True, value.astimezone(UTC)
-    except (OverflowError, ValueError):
+        utc = value.astimezone(UTC)
+        if getattr(utc, "nanosecond", 0) != 0:
+            return False, None
+        return True, datetime(
+            utc.year,
+            utc.month,
+            utc.day,
+            utc.hour,
+            utc.minute,
+            utc.second,
+            utc.microsecond,
+            tzinfo=UTC,
+        )
+    except (OverflowError, ValueError, TypeError):
         return False, None
 
 
@@ -1349,7 +1365,11 @@ def plan_evidence_digest(plan: _ReceiptJoinPlan) -> str:
     return staged_evidence_digest(plan_evidence_entries(plan))
 
 
-MAX_STAGED_EVIDENCE_MANIFEST_BYTES = 8192
+# Snapshot commit messages are stored as unbounded text by the catalog, so a
+# larger manifest needs no schema change; 4 MiB holds roughly 44,000 copies,
+# covering normal flushes while staying far below request/transaction limits.
+# Publications over the cap omit the manifest and hold partial replay.
+MAX_STAGED_EVIDENCE_MANIFEST_BYTES = 4 * 1024 * 1024
 
 
 def staged_evidence_key_digest(key_fields: Sequence[object]) -> str:
@@ -1365,10 +1385,11 @@ def staged_evidence_key_digest(key_fields: Sequence[object]) -> str:
 def staged_evidence_manifest(
     entries: Iterable[tuple[Sequence[object], int | None, datetime | None]],
 ) -> str | None:
-    """Compact key-hashed evidence manifest for small staged publications.
+    """Compact key-hashed evidence manifest for supported staged publications.
 
     Rows are serialized as they are read and building stops at the byte cap, so
-    large publications do not allocate or sort a manifest they cannot store.
+    publications above the supported size do not allocate or sort a manifest
+    they cannot store.
     """
     encoded_rows: list[str] = []
     size = 2  # the enclosing JSON array brackets
@@ -2000,7 +2021,6 @@ class StagedSink:
                 f"holding flush of {batch.num_rows} row(s): receipt lookup timed out ({exc})"
             ) from None
         evidence_entries = plan_evidence_entries(plan)
-        evidence_digest = staged_evidence_digest(evidence_entries)
         if plan.blocked_reason:
             missing_only = all(reason == REASON_MISSING_RECEIPT for reason in plan.blocked_reason.values())
             if missing_only:
@@ -2091,6 +2111,7 @@ class StagedSink:
                 f"holding flush of {batch.num_rows} row(s): {len(plan.blocked_reason)} row(s) "
                 f"lack publishable receipt evidence ({summary})"
             )
+        evidence_digest = staged_evidence_digest(evidence_entries)
         joined = _materialize_receipt_join(batch, plan)
         if joined.ready is None:
             return 0
@@ -2116,13 +2137,13 @@ class StagedSink:
                 else {}
             )
             if not prepared_evidence_matches_fn(published, **matches_kwargs):
+                replayed = reconcile_prepared_now(staged_evidence_digest=evidence_digest)
+                if replayed is not None:
+                    return replayed
                 if not prepared_pre_send_only:
                     raise StagingEvidenceHeld(
                         "holding flush: receipt evidence conflicts with the prepared staged payload"
                     )
-                replayed = reconcile_prepared_now(staged_evidence_digest=evidence_digest)
-                if replayed is not None:
-                    return replayed
                 check_live_generation_after_reconcile()
             else:
                 replayed = reconcile_prepared_now()

@@ -2848,7 +2848,12 @@ class HoglakeSink:
                 )
                 self.reset_caches()
                 return None
-        if self._prepared_reused_key == key:
+        if self._prepared_reused_key == key or (
+            comparison_digest is not None
+            and self._prepared_evidence_digest is not None
+            and comparison_digest != self._prepared_evidence_digest
+        ):
+            self._prepared_reused_key = key
             return self._record_already_published(
                 self._prepared,
                 self._prepared["appends"][0]["files"],
@@ -4535,20 +4540,12 @@ class HoglakeSink:
         evidence read does not fetch the receipt a second time.
         """
         if snapshot_id is None:
-            path = f"/catalogs/{quote(self._cfg.hoglake_catalog, safe='')}/commit/receipts/{quote(key, safe='')}"
-            try:
-                receipt = self._client._request("GET", path)
-            except HoglakeError as exc:
-                if exc.status_code == 403:
-                    return "forbidden", None, None
+            receipt_status, receipt_snapshot_id = self._prepared_receipt(key)
+            if receipt_status == "forbidden":
+                return "forbidden", None, None
+            if receipt_status != "confirmed" or receipt_snapshot_id is None:
                 return "unavailable", None, None
-            except Exception:
-                return "unavailable", None, None
-            if not isinstance(receipt, Mapping):
-                return "ok", None, None
-            snapshot_id = receipt.get("snapshot_id")
-            if type(snapshot_id) is not int or snapshot_id < 0:
-                return "ok", None, None
+            snapshot_id = receipt_snapshot_id
         try:
             snapshots = self._catalog.snapshots(before=snapshot_id + 1, limit=1)
             snapshot = next(iter(snapshots), None)
@@ -4583,37 +4580,116 @@ class HoglakeSink:
         status, digest, _manifest = self._published_evidence_details(key)
         return status, digest
 
-    def _publication_evidence_matches(
+    def _verify_staged_receipt_evidence(
         self,
         key: str,
-        digest: str,
-    ) -> bool:
-        status, stored = self._published_evidence_status(key)
-        if status == "ok":
-            if stored is None:
-                raise HoglakeSinkError(
-                    "stored staged publication evidence is unavailable; refusing to acknowledge the existing receipt",
-                    staged_evidence_changed=True,
-                )
-            if stored != digest:
-                raise HoglakeSinkError(
-                    "stored staged publication evidence does not match this retry; "
-                    "refusing to acknowledge the existing receipt",
-                    staged_evidence_changed=True,
-                )
-            return True
-        if status == "forbidden":
+        digest: str | None,
+        *,
+        expected_table_uuid: str | None = None,
+        payload: dict | None = None,
+        missing_receipt_ok: bool = False,
+    ) -> str:
+        """Verify a staged receipt's evidence digest and live destination generation.
+
+        Returns ``"matched"`` when a validated receipt confirms the digest and
+        the pinned destination generation is still live, or ``"missing_receipt"``
+        when no receipt exists and the caller can keep holding. Raises
+        ``HoglakeSinkError`` for malformed, forbidden, unavailable, or
+        mismatched evidence so callers do not collapse those failures into a
+        generic hold.
+        """
+        receipt_status, snapshot_id = self._prepared_receipt(key)
+        if receipt_status == "absent":
+            if missing_receipt_ok:
+                return "missing_receipt"
+            raise HoglakeSinkError(
+                f"staged publication receipt is missing for idempotency key {key}; "
+                "refusing to acknowledge the existing receipt",
+                staged_evidence_changed=True,
+            )
+        if receipt_status == "malformed":
+            raise HoglakeSinkError(
+                f"malformed commit receipt for idempotency key {key}; refusing to acknowledge the existing receipt",
+                staged_evidence_changed=True,
+            )
+        if receipt_status == "forbidden":
             raise HoglakeSinkError(
                 "staged recovery requires commit-receipt and snapshot evidence read permission: the destination "
                 "credential was refused the receipt or snapshot route. Append-only table tokens do not grant "
                 "those reads; use a credential permitted to read commit receipts for staged recovery.",
                 staged_evidence_changed=True,
             )
-        raise HoglakeSinkError(
-            f"could not verify stored staged publication evidence for idempotency key {key}; "
-            "retaining prepared state and refusing to acknowledge the existing receipt",
-            staged_evidence_changed=True,
-        )
+        if receipt_status != "confirmed" or snapshot_id is None:
+            raise HoglakeSinkError(
+                f"could not verify stored staged publication evidence for idempotency key {key}; "
+                "retaining prepared state and refusing to acknowledge the existing receipt",
+                staged_evidence_changed=True,
+            )
+        if digest is None:
+            raise HoglakeSinkError(
+                "staged publication evidence digest is unavailable; refusing to acknowledge the existing receipt",
+                staged_evidence_changed=True,
+            )
+        evidence_status, stored, _manifest = self._published_evidence_details(key, snapshot_id=snapshot_id)
+        if evidence_status == "forbidden":
+            raise HoglakeSinkError(
+                "staged recovery requires commit-receipt and snapshot evidence read permission: the destination "
+                "credential was refused the receipt or snapshot route. Append-only table tokens do not grant "
+                "those reads; use a credential permitted to read commit receipts for staged recovery.",
+                staged_evidence_changed=True,
+            )
+        if evidence_status != "ok":
+            raise HoglakeSinkError(
+                f"could not verify stored staged publication evidence for idempotency key {key}; "
+                "retaining prepared state and refusing to acknowledge the existing receipt",
+                staged_evidence_changed=True,
+            )
+        if stored is None:
+            raise HoglakeSinkError(
+                "stored staged publication evidence is unavailable; refusing to acknowledge the existing receipt",
+                staged_evidence_changed=True,
+            )
+        if stored != digest:
+            raise HoglakeSinkError(
+                "stored staged publication evidence does not match this retry; "
+                "refusing to acknowledge the existing receipt",
+                staged_evidence_changed=True,
+            )
+        pinned_uuid = expected_table_uuid
+        if pinned_uuid is None and payload is not None:
+            pinned_uuid = (payload.get("appends") or [{}])[0].get("expected_table_uuid")
+        if pinned_uuid is None and self._prepared is not None:
+            pinned_uuid = (self._prepared.get("appends") or [{}])[0].get("expected_table_uuid")
+        if isinstance(pinned_uuid, str) and pinned_uuid:
+            live_uuid = self._live_destination_table_uuid()
+            if live_uuid is None:
+                raise HoglakeSinkError(
+                    "live destination table is missing; refusing to acknowledge staged replay for "
+                    f"idempotency key {key}",
+                    generation_changed=True,
+                )
+            if live_uuid != pinned_uuid:
+                log.warning(
+                    "Live destination table changed from %s to %s while verifying staged publication evidence for "
+                    "idempotency key %s; refusing to advance offsets",
+                    pinned_uuid,
+                    live_uuid,
+                    key,
+                )
+                self.reset_caches()
+                raise HoglakeSinkError(
+                    f"destination table generation changed from {pinned_uuid} to {live_uuid} "
+                    "while verifying staged publication evidence; refusing to advance offsets",
+                    generation_changed=True,
+                )
+        return "matched"
+
+    def _publication_evidence_matches(
+        self,
+        key: str,
+        digest: str,
+    ) -> bool:
+        return self._verify_staged_receipt_evidence(key, digest) == "matched"
 
     def _acknowledge_matching_staged_receipt(
         self,
@@ -4632,37 +4708,15 @@ class HoglakeSink:
         """
         if self._prepared is None or evidence_digest is None:
             return None
-        status, snapshot_id = self._prepared_receipt(key)
-        if status != "confirmed" or snapshot_id is None:
+        outcome = self._verify_staged_receipt_evidence(
+            key,
+            evidence_digest,
+            expected_table_uuid=expected_table_uuid,
+            payload=self._prepared,
+            missing_receipt_ok=True,
+        )
+        if outcome != "matched":
             return None
-        evidence_status, stored, _manifest = self._published_evidence_details(key, snapshot_id=snapshot_id)
-        if evidence_status != "ok" or stored is None or stored != evidence_digest:
-            return None
-        pinned_uuid = expected_table_uuid
-        if pinned_uuid is None:
-            pinned_uuid = (self._prepared.get("appends") or [{}])[0].get("expected_table_uuid")
-        if isinstance(pinned_uuid, str) and pinned_uuid:
-            live_uuid = self._live_destination_table_uuid()
-            if live_uuid is None:
-                raise HoglakeSinkError(
-                    "live destination table is missing; refusing to acknowledge staged replay for "
-                    f"idempotency key {key}",
-                    generation_changed=True,
-                )
-            if live_uuid != pinned_uuid:
-                log.warning(
-                    "Live destination table changed from %s to %s while acknowledging staged replay for "
-                    "idempotency key %s; refusing to advance offsets",
-                    pinned_uuid,
-                    live_uuid,
-                    key,
-                )
-                self.reset_caches()
-                raise HoglakeSinkError(
-                    f"destination table generation changed from {pinned_uuid} to {live_uuid} "
-                    "while acknowledging staged replay; refusing to advance offsets",
-                    generation_changed=True,
-                )
         self._prepared_reused_key = key
         return self._record_already_published(self._prepared, self._prepared["appends"][0]["files"])
 
@@ -4834,32 +4888,12 @@ class HoglakeSink:
         self._prepared_reused_key = payload["idempotency_key"]
         if self._prepared_evidence_digest is not None:
             comparison_digest = evidence_digest if evidence_digest is not None else self._prepared_evidence_digest
-            self._publication_evidence_matches(
+            self._verify_staged_receipt_evidence(
                 payload["idempotency_key"],
                 comparison_digest,
+                payload=payload,
+                missing_receipt_ok=False,
             )
-            pinned_uuid = (payload.get("appends") or [{}])[0].get("expected_table_uuid")
-            if isinstance(pinned_uuid, str) and pinned_uuid:
-                live_after_evidence = self._live_destination_table_uuid()
-                if live_after_evidence is None:
-                    raise HoglakeSinkError(
-                        "live destination table is missing after verifying staged publication evidence for "
-                        f"table_uuid {pinned_uuid}; refusing to advance offsets",
-                        generation_changed=True,
-                    )
-                if live_after_evidence != pinned_uuid:
-                    log.warning(
-                        "Live destination table changed from %s to %s while verifying staged publication evidence; "
-                        "refusing to advance offsets",
-                        pinned_uuid,
-                        live_after_evidence,
-                    )
-                    self.reset_caches()
-                    raise HoglakeSinkError(
-                        f"destination table generation changed from {pinned_uuid} to {live_after_evidence} "
-                        "while verifying staged publication evidence; refusing to advance offsets",
-                        generation_changed=True,
-                    )
         return self._record_already_published(payload, files)
 
     def _discard_prepared(self, why: str, *, reason: str) -> None:

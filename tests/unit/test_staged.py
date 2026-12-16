@@ -878,6 +878,36 @@ class TestReceiptJoin:
         assert result.ready is not None
         assert result.ready.column(INSERTED_AT_COLUMN).to_pylist() == [CLOCK_A]
 
+    def test_receipt_rejects_sub_microsecond_clocks_and_accepts_exact_microseconds(self):
+        class NanosecondTimestamp(datetime):
+            """A timezone-aware datetime subclass with pandas.Timestamp precision."""
+
+            def __new__(cls, *args, nanosecond=0, **kwargs):
+                value = super().__new__(cls, *args, **kwargs)
+                value.nanosecond = nanosecond
+                return value
+
+        conversion = staged.convert([_message(source_id="s1", copy_id="c1")])
+        assert conversion.table is not None
+        sub_microsecond = NanosecondTimestamp(2026, 3, 1, 12, 0, 0, 123456, tzinfo=UTC, nanosecond=789)
+        exact = NanosecondTimestamp(2026, 3, 1, 12, 0, 0, 123456, tzinfo=UTC, nanosecond=0)
+
+        rejected = join_receipts(
+            conversion.table,
+            [Receipt(7, "events-v1", "s1", "c1", sub_microsecond, 1)],
+            target_generation="events-v1",
+        )
+        accepted = join_receipts(
+            conversion.table,
+            [Receipt(7, "events-v1", "s1", "c1", exact, 1)],
+            target_generation="events-v1",
+        )
+
+        assert rejected.ready is None
+        assert rejected.reasons == (staged.REASON_INVALID_INSERTED_AT,)
+        assert accepted.ready is not None
+        assert accepted.ready.column(INSERTED_AT_COLUMN).to_pylist() == [CLOCK_A]
+
     def test_receipt_requires_explicit_presence_marker(self):
         with pytest.raises(TypeError):
             Receipt(7, "events-v1", "s1", "c1", CLOCK_A)
@@ -1501,6 +1531,27 @@ class TestStagedSink:
 
         assert inner.writes == []
 
+    def test_staged_sink_defers_evidence_digest_while_blocked(self, monkeypatch):
+        inner = _FakeSink()
+        receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)
+        sink = StagedSink(inner, receipt_lookup=lambda keys: [receipt])
+        conversion = staged.convert(
+            [
+                _message(source_id="s1", copy_id="c1"),
+                _message(source_id="s2", copy_id="c2"),
+            ]
+        )
+        assert conversion.table is not None
+
+        def fail(entries):
+            raise AssertionError("blocked flush hashed available evidence")
+
+        monkeypatch.setattr(staged, "staged_evidence_digest", fail)
+        with pytest.raises(StagingEvidenceHeld, match="missing_receipt=1"):
+            sink.write(conversion.table)
+
+        assert inner.writes == []
+
     def test_staged_sink_holds_mixed_conversion_before_inner_sink(self):
         inner = _FakeSink()
         receipt = _receipt(source_id="s1", copy_id="c1", inserted_at=CLOCK_A)
@@ -2090,7 +2141,9 @@ class TestStagedEvidenceDigest:
         ]
         assert staged.plan_evidence_digest(self._plan(table, explicit_null)) != digest
 
-    def test_manifest_stops_reading_entries_at_size_limit(self):
+    def test_manifest_stops_reading_entries_at_size_limit(self, monkeypatch):
+        monkeypatch.setattr(staged, "MAX_STAGED_EVIDENCE_MANIFEST_BYTES", 4096)
+
         def entries():
             for index in range(1000):
                 if index >= 200:
@@ -2113,6 +2166,19 @@ class TestStagedEvidenceDigest:
             ],
             small,
         )
+
+    def test_manifest_retains_thousand_copy_flush(self):
+        entries = tuple(
+            (("7", "events-v1", f"s{index}", f"c{index}"), 1, CLOCK_A if index % 2 else None) for index in range(1000)
+        )
+
+        manifest = staged.staged_evidence_manifest(entries)
+
+        assert manifest is not None
+        assert len(manifest.encode("utf-8")) <= staged.MAX_STAGED_EVIDENCE_MANIFEST_BYTES
+        assert staged.staged_evidence_entries_match_manifest(entries[::7], manifest)
+        changed = tuple((key, version, CLOCK_B if clock == CLOCK_A else clock) for key, version, clock in entries[:3])
+        assert not staged.staged_evidence_entries_match_manifest(changed, manifest)
 
     def test_staged_sink_passes_canonical_digest_for_reordered_rows(self):
         class _EvidenceSink(_FakeSink):
