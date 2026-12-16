@@ -838,6 +838,36 @@ class TestReceiptJoin:
         assert result.ready is not None
         assert result.ready.column(INSERTED_AT_COLUMN).to_pylist() == [CLOCK_A]
 
+    def test_receipt_rejects_sub_microsecond_clocks_and_accepts_exact_microseconds(self):
+        class NanosecondTimestamp(datetime):
+            """A timezone-aware datetime subclass with pandas.Timestamp precision."""
+
+            def __new__(cls, *args, nanosecond=0, **kwargs):
+                value = super().__new__(cls, *args, **kwargs)
+                value.nanosecond = nanosecond
+                return value
+
+        conversion = staged.convert([_message(source_id="s1", copy_id="c1")])
+        assert conversion.table is not None
+        sub_microsecond = NanosecondTimestamp(2026, 3, 1, 12, 0, 0, 123456, tzinfo=UTC, nanosecond=789)
+        exact = NanosecondTimestamp(2026, 3, 1, 12, 0, 0, 123456, tzinfo=UTC, nanosecond=0)
+
+        rejected = join_receipts(
+            conversion.table,
+            [Receipt(7, "events-v1", "s1", "c1", sub_microsecond, 1)],
+            target_generation="events-v1",
+        )
+        accepted = join_receipts(
+            conversion.table,
+            [Receipt(7, "events-v1", "s1", "c1", exact, 1)],
+            target_generation="events-v1",
+        )
+
+        assert rejected.ready is None
+        assert rejected.reasons == (staged.REASON_INVALID_INSERTED_AT,)
+        assert accepted.ready is not None
+        assert accepted.ready.column(INSERTED_AT_COLUMN).to_pylist() == [CLOCK_A]
+
     def test_receipt_requires_explicit_presence_marker(self):
         with pytest.raises(TypeError):
             Receipt(7, "events-v1", "s1", "c1", CLOCK_A)

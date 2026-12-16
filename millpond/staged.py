@@ -234,10 +234,26 @@ def _normalize_inserted_at(value: object) -> tuple[bool, datetime | None]:
     if not isinstance(value, datetime):
         return False, None
     try:
+        # A datetime subclass such as pandas.Timestamp can carry sub-microsecond
+        # precision that the Arrow timestamp[us] column would silently drop.
+        if getattr(value, "nanosecond", 0) != 0:
+            return False, None
         if value.tzinfo is None or value.utcoffset() is None:
             return False, None
-        return True, value.astimezone(UTC)
-    except (OverflowError, ValueError):
+        utc = value.astimezone(UTC)
+        if getattr(utc, "nanosecond", 0) != 0:
+            return False, None
+        return True, datetime(
+            utc.year,
+            utc.month,
+            utc.day,
+            utc.hour,
+            utc.minute,
+            utc.second,
+            utc.microsecond,
+            tzinfo=UTC,
+        )
+    except (OverflowError, ValueError, TypeError):
         return False, None
 
 
