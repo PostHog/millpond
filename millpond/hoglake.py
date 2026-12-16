@@ -1260,6 +1260,21 @@ def _is_confirmed_pre_send_failure(exc: BaseException) -> bool:
     return isinstance(exc, HoglakeError) and exc.status_code is None and not isinstance(exc, MalformedResponseError)
 
 
+def _is_unpublished_commit_attempt(exc: BaseException) -> bool:
+    """Whether a commit failure proves no publication landed.
+
+    Pre-send failures never reached HogLake. On the prepared commit
+    endpoint, a 503 `commit_queue_timeout` is the server's admission
+    backpressure: the per-catalog commit lock wait expired before the
+    transaction could read a receipt or publish, and the transaction
+    rolled back. `commit_outcome_unknown` and other 5xx responses remain
+    uncertain.
+    """
+    if _is_confirmed_pre_send_failure(exc):
+        return True
+    return isinstance(exc, HoglakeError) and exc.status_code == 503 and exc.message == "commit_queue_timeout"
+
+
 # How many orphan uris one warning line will carry. The fanout is one
 # file per observed partition tuple, so a `team_id`-partitioned flush can
 # orphan hundreds at once and the whole list would be the log line. The
@@ -2542,7 +2557,7 @@ class HoglakeSink:
             )
             self.reset_caches()
             return False
-        status = self._prepared_receipt_status(commit_key)
+        status, snapshot_id = self._prepared_receipt(commit_key)
         if status == "forbidden":
             # A first publication may proceed without receipt reads. If a
             # receipt already exists, the reused-key refusal requires a
@@ -2576,7 +2591,7 @@ class HoglakeSink:
             )
             self.reset_caches()
             return False
-        evidence_status, stored, _manifest = self._published_evidence_details(commit_key)
+        evidence_status, stored, _manifest = self._published_evidence_details(commit_key, snapshot_id=snapshot_id)
         if evidence_status == "forbidden":
             raise HoglakeSinkError(
                 "staged recovery requires commit-receipt and snapshot evidence read permission: the destination "
@@ -2634,7 +2649,7 @@ class HoglakeSink:
             )
             self.reset_caches()
             return False
-        status = self._prepared_receipt_status(commit_key)
+        status, snapshot_id = self._prepared_receipt(commit_key)
         if status == "forbidden":
             return False
         if status == "absent":
@@ -2665,7 +2680,7 @@ class HoglakeSink:
             )
             self.reset_caches()
             return False
-        evidence_status, digest, manifest = self._published_evidence_details(commit_key)
+        evidence_status, digest, manifest = self._published_evidence_details(commit_key, snapshot_id=snapshot_id)
         if evidence_status == "forbidden":
             return False
         if evidence_status != "ok" or digest is None:
@@ -2696,34 +2711,39 @@ class HoglakeSink:
             return False
         return True
 
-    def _prepared_receipt_status(self, key: str) -> str:
-        """Read-only receipt state: confirmed, absent, malformed, forbidden or unknown.
+    def _prepared_receipt(self, key: str) -> tuple[str, int | None]:
+        """Read-only receipt state plus its validated snapshot id.
 
-        A valid complete receipt confirms an earlier publication. A 404 is
-        confirmed absence and allows the caller's evidence gate to decide
-        whether a resend is allowed. A 403 means the credential cannot read
-        receipt routes; staged recovery requires a credential that can read
-        receipts and snapshots, while a retained prepared payload may still be
-        resent byte-identically. Any other error or a malformed 200 is unknown
-        and must fail closed without clearing prepared state.
+        A valid complete receipt confirms an earlier publication and yields
+        the snapshot id used for its evidence read. A 404 is confirmed
+        absence and allows the caller's evidence gate to decide whether a
+        resend is allowed. A 403 means the credential cannot read receipt
+        routes; staged recovery requires a credential that can read receipts
+        and snapshots, while a retained prepared payload may still be resent
+        byte-identically. Any other error or a malformed 200 is unknown and
+        must fail closed without clearing prepared state.
         """
         path = f"/catalogs/{quote(self._cfg.hoglake_catalog, safe='')}/commit/receipts/{quote(key, safe='')}"
         try:
             receipt = self._client._request("GET", path)
         except NotFoundError:
-            return "absent"
+            return "absent", None
         except HoglakeError as exc:
             if exc.status_code == 403:
-                return "forbidden"
+                return "forbidden", None
             if exc.status_code == 400:
                 raise
-            return "unknown"
+            return "unknown", None
         except Exception:
-            return "unknown"
+            return "unknown", None
         if validate_commit_receipt(receipt, expected_operation_id=key):
-            return "confirmed"
+            snapshot_id = receipt.get("snapshot_id")
+            return "confirmed", snapshot_id if type(snapshot_id) is int else None
         log.warning("Malformed commit receipt for idempotency key %s; refusing to confirm", key)
-        return "malformed"
+        return "malformed", None
+
+    def _prepared_receipt_status(self, key: str) -> str:
+        return self._prepared_receipt(key)[0]
 
     def prepared_evidence_digest(self) -> str | None:
         """Evidence digest of a retained staged prepared payload, if any."""
@@ -2835,7 +2855,7 @@ class HoglakeSink:
             )
             self.reset_caches()
             return None
-        status = self._prepared_receipt_status(key)
+        status, snapshot_id = self._prepared_receipt(key)
         if status == "forbidden":
             # The prepared payload is retained, so the caller can resend it
             # byte-identically and let the server replay its own receipt
@@ -2874,7 +2894,7 @@ class HoglakeSink:
             staged_evidence_digest if staged_evidence_digest is not None else self._prepared_evidence_digest
         )
         if comparison_digest is not None:
-            evidence_status, stored, _manifest = self._published_evidence_details(key)
+            evidence_status, stored, _manifest = self._published_evidence_details(key, snapshot_id=snapshot_id)
             if evidence_status == "forbidden":
                 raise HoglakeSinkError(
                     "staged recovery requires commit-receipt and snapshot evidence read permission: the destination "
@@ -3053,6 +3073,13 @@ class HoglakeSink:
                 )
             if commit_key is not None and evidence_digest != self._prepared_evidence_digest:
                 if self._prepared_maybe_submitted:
+                    acknowledged = self._acknowledge_matching_staged_receipt(
+                        commit_key,
+                        evidence_digest,
+                        expected_table_uuid=expected_table_uuid,
+                    )
+                    if acknowledged is not None:
+                        return acknowledged
                     raise HoglakeSinkError(
                         "prepared staged payload was built from different receipt evidence than this retry; "
                         "refusing to replay it",
@@ -3543,7 +3570,11 @@ class HoglakeSink:
                         key,
                     )
                     return "unknown"
-                evidence_status, stored, _manifest = self._published_evidence_details(key, receipt=receipt)
+                snapshot_id = receipt.get("snapshot_id")
+                evidence_status, stored, _manifest = self._published_evidence_details(
+                    key,
+                    snapshot_id=snapshot_id if type(snapshot_id) is int else None,
+                )
                 if evidence_status != "ok" or stored is None:
                     log.warning(
                         "Stored staged publication evidence for idempotency key %s is unavailable; "
@@ -4582,7 +4613,7 @@ class HoglakeSink:
             # where there is no cache left to invalidate.
             self._catalog.commit_prepared(payload, table=self._table)
         except HoglakeError as e:
-            if not _is_confirmed_pre_send_failure(e):
+            if not _is_unpublished_commit_attempt(e):
                 self._prepared_maybe_submitted = True
             # FIRST, before any branch, and unconditionally for the whole
             # HoglakeError family: drop our cached shape.
@@ -4652,7 +4683,7 @@ class HoglakeSink:
                 self._discard_prepared(f"the server refused the commit with a {e.status_code}", reason="commit_refused")
             raise
         except Exception as e:
-            if not _is_confirmed_pre_send_failure(e):
+            if not _is_unpublished_commit_attempt(e):
                 self._prepared_maybe_submitted = True
             raise
         self._prepared_maybe_submitted = True
@@ -4926,10 +4957,14 @@ class HoglakeSink:
         self,
         key: str,
         *,
-        receipt: Mapping[str, object] | None = None,
+        snapshot_id: int | None = None,
     ) -> tuple[str, str | None, str | None]:
-        """Read the staged evidence digest and manifest from the receipt's snapshot."""
-        if receipt is None:
+        """Read the staged evidence digest and manifest from the receipt's snapshot.
+
+        Callers that already validated the receipt pass its snapshot id so the
+        evidence read does not fetch the receipt a second time.
+        """
+        if snapshot_id is None:
             path = f"/catalogs/{quote(self._cfg.hoglake_catalog, safe='')}/commit/receipts/{quote(key, safe='')}"
             try:
                 receipt = self._client._request("GET", path)
@@ -4939,11 +4974,11 @@ class HoglakeSink:
                 return "unavailable", None, None
             except Exception:
                 return "unavailable", None, None
-        if not isinstance(receipt, Mapping):
-            return "ok", None, None
-        snapshot_id = receipt.get("snapshot_id")
-        if type(snapshot_id) is not int or snapshot_id < 0:
-            return "ok", None, None
+            if not isinstance(receipt, Mapping):
+                return "ok", None, None
+            snapshot_id = receipt.get("snapshot_id")
+            if type(snapshot_id) is not int or snapshot_id < 0:
+                return "ok", None, None
         try:
             snapshots = self._catalog.snapshots(before=snapshot_id + 1, limit=1)
             snapshot = next(iter(snapshots), None)
@@ -5009,6 +5044,104 @@ class HoglakeSink:
             "retaining prepared state and refusing to acknowledge the existing receipt",
             staged_evidence_changed=True,
         )
+
+    def _acknowledge_matching_staged_receipt(
+        self,
+        key: str,
+        evidence_digest: str | None,
+        *,
+        expected_table_uuid: str | None = None,
+    ) -> int | None:
+        """Acknowledge an existing staged receipt whose evidence matches this retry.
+
+        Used when a prepared registration may have reached HogLake and its
+        response was lost before the reused-key refusal was observed. Only
+        a stored snapshot evidence digest matching the current digest and a
+        live destination table UUID matching the pinned generation may
+        advance offsets.
+        """
+        if self._prepared is None or evidence_digest is None:
+            return None
+        status, snapshot_id = self._prepared_receipt(key)
+        if status != "confirmed" or snapshot_id is None:
+            return None
+        evidence_status, stored, _manifest = self._published_evidence_details(key, snapshot_id=snapshot_id)
+        if evidence_status != "ok" or stored is None or stored != evidence_digest:
+            return None
+        pinned_uuid = expected_table_uuid
+        if pinned_uuid is None:
+            pinned_uuid = (self._prepared.get("appends") or [{}])[0].get("expected_table_uuid")
+        if isinstance(pinned_uuid, str) and pinned_uuid:
+            live_uuid = self._live_destination_table_uuid()
+            if live_uuid is None:
+                raise HoglakeSinkError(
+                    "live destination table is missing; refusing to acknowledge staged replay for "
+                    f"idempotency key {key}",
+                    generation_changed=True,
+                )
+            if live_uuid != pinned_uuid:
+                log.warning(
+                    "Live destination table changed from %s to %s while acknowledging staged replay for "
+                    "idempotency key %s; refusing to advance offsets",
+                    pinned_uuid,
+                    live_uuid,
+                    key,
+                )
+                self.reset_caches()
+                raise HoglakeSinkError(
+                    f"destination table generation changed from {pinned_uuid} to {live_uuid} "
+                    "while acknowledging staged replay; refusing to advance offsets",
+                    generation_changed=True,
+                )
+        self._prepared_reused_key = key
+        return self._record_already_published(self._prepared, self._prepared["appends"][0]["files"])
+
+    def acknowledge_staged_replay(
+        self,
+        commit_key: str,
+        *,
+        expected_table_uuid: str | None = None,
+    ) -> int | None:
+        """Clear a retained reused-key registration after its manifest verified."""
+        if self._prepared is None or self._prepared.get("idempotency_key") != commit_key:
+            return None
+        if self._prepared_reused_key != commit_key:
+            return None
+        prepared_for = (self._prepared.get("appends") or [{}])[0].get("expected_table_uuid")
+        if not isinstance(prepared_for, str) or not prepared_for:
+            raise HoglakeSinkError(
+                f"prepared payload for idempotency key {commit_key} has no table_uuid; "
+                "refusing to acknowledge staged replay",
+                generation_changed=True,
+            )
+        if expected_table_uuid is not None and prepared_for != expected_table_uuid:
+            raise HoglakeSinkError(
+                f"prepared payload targets table_uuid {prepared_for}, but this flush pins "
+                f"{expected_table_uuid}; refusing to acknowledge staged replay",
+                generation_changed=True,
+            )
+        live_uuid = self._live_destination_table_uuid()
+        if live_uuid is None:
+            raise HoglakeSinkError(
+                "live destination table is missing; refusing to acknowledge staged replay for "
+                f"idempotency key {commit_key}",
+                generation_changed=True,
+            )
+        if live_uuid != prepared_for:
+            log.warning(
+                "Live destination table changed from %s to %s while acknowledging staged replay for "
+                "idempotency key %s; refusing to advance offsets",
+                prepared_for,
+                live_uuid,
+                commit_key,
+            )
+            self.reset_caches()
+            raise HoglakeSinkError(
+                f"destination table generation changed from {prepared_for} to {live_uuid} "
+                "while acknowledging staged replay; refusing to advance offsets",
+                generation_changed=True,
+            )
+        return self._record_already_published(self._prepared, self._prepared["appends"][0]["files"])
 
     def _record_already_published(self, payload: dict, files: list) -> int:
         """Book the orphaned uploads and outcome of a lost reused-key request."""

@@ -2085,22 +2085,6 @@ class StagedSink:
                 row_keys=row_keys,
             )
         except TimeoutError as exc:
-            if defer_prepared_reconcile or prepared_reused:
-                replayed = reconcile_prepared_now()
-                if replayed is not None:
-                    return replayed
-                check_live_generation_after_reconcile()
-            if defer_staged_receipt and staged_key is not None and kafka_offsets:
-                try:
-                    confirmed = staged_receipt_fn(staged_key, expected_table_uuid=generation)
-                except Exception as exc:
-                    if "commit-receipt read permission" not in str(exc):
-                        raise
-                    raise StagingEvidenceHeld(str(exc)) from None
-                if confirmed:
-                    self._accept_generation(generation)
-                    self._last_write_replayed = True
-                    return 0
             raise StagingEvidenceHeld(
                 f"holding flush of {batch.num_rows} row(s): receipt lookup timed out ({exc})"
             ) from None
@@ -2131,6 +2115,23 @@ class StagedSink:
                             raise StagingEvidenceHeld(
                                 "holding flush: available receipt evidence does not match the published snapshot"
                             )
+                        acknowledge = sink_hook("acknowledge_staged_replay")
+                        if callable(acknowledge):
+                            try:
+                                replayed = acknowledge(
+                                    staged_key,
+                                    expected_table_uuid=generation,
+                                )
+                            except Exception as exc:
+                                if getattr(exc, "generation_changed", False):
+                                    raise StagingGenerationHeld(str(exc)) from None
+                                if getattr(exc, "staged_evidence_changed", False):
+                                    raise StagingEvidenceHeld(str(exc)) from None
+                                raise
+                            if replayed is not None:
+                                self._accept_generation(generation)
+                                self._last_write_replayed = True
+                                return replayed
                     replayed = reconcile_prepared_now()
                     if replayed is not None:
                         return replayed

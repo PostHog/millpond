@@ -8035,6 +8035,29 @@ class TestRequiredColumns:
             }
         )
 
+    def _evidence_sink(self):
+        columns = [
+            *_EVENTS_COLUMNS,
+            _col("inserted_at", "timestamptz", 6, 6),
+            _col("_source_inserted_at_version", "int16", 7, 7),
+        ]
+        s, client, catalog, ns, table = _sink(columns=columns)
+        s.require_columns(self._TYPES)
+        return s, client, catalog, ns, table
+
+    def _clock_batches(self):
+        first = self._evidence_batch().set_column(
+            self._evidence_batch().schema.get_field_index("inserted_at"),
+            pa.field("inserted_at", pa.timestamp("us", tz="UTC"), nullable=True),
+            pa.array([None], type=pa.timestamp("us", tz="UTC")),
+        )
+        second = self._evidence_batch().set_column(
+            self._evidence_batch().schema.get_field_index("inserted_at"),
+            pa.field("inserted_at", pa.timestamp("us", tz="UTC"), nullable=True),
+            pa.array([datetime(2026, 1, 2, tzinfo=UTC)], type=pa.timestamp("us", tz="UTC")),
+        )
+        return first, second
+
     @patch("millpond.hoglake.metrics")
     def test_required_column_add_failure_holds_instead_of_dropping(self, mock_metrics):
         s, client, catalog, ns, table = _sink()
@@ -8132,7 +8155,6 @@ class TestRequiredColumns:
         with pytest.raises(httpx.ConnectError):
             s.write(first, kafka_offsets=offsets, commit_key="staged-key")
         assert s._prepared is not None
-        assert s.prepared_may_have_been_submitted() is False
         assert table.prepare_append_tables.call_count == 1
         assert catalog.commit_prepared.call_count == 1
         s.reset_caches()
@@ -8170,11 +8192,9 @@ class TestRequiredColumns:
 
         with pytest.raises(httpx.ConnectError):
             s.write(first, kafka_offsets=offsets, commit_key="staged-key")
-        assert s.prepared_may_have_been_submitted() is False
         s.reset_caches()
         with pytest.raises(httpx.ReadTimeout):
             s.write(first, kafka_offsets=offsets, commit_key="staged-key")
-        assert s.prepared_may_have_been_submitted() is True
         s.reset_caches()
 
         with pytest.raises(hoglake.HoglakeSinkError) as held:
@@ -8183,6 +8203,119 @@ class TestRequiredColumns:
         assert s._prepared is not None
         assert table.prepare_append_tables.call_count == 1
         assert catalog.commit_prepared.call_count == 2
+
+    @patch("millpond.hoglake.metrics")
+    def test_commit_queue_timeout_rebuilds_prepared_payload_for_corrected_evidence(self, mock_metrics):
+        s, client, catalog, ns, table = self._evidence_sink()
+        first, second = self._clock_batches()
+        offsets = (("events", 0, 0, 0),)
+        catalog.commit_prepared.side_effect = [
+            HoglakeError("commit_queue_timeout", status_code=503),
+            MagicMock(),
+        ]
+
+        with pytest.raises(HoglakeError):
+            s.write(first, kafka_offsets=offsets, commit_key="staged-key")
+        assert s._prepared is not None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+        s.reset_caches()
+
+        assert s.write(second, kafka_offsets=offsets, commit_key="staged-key") == 1
+        assert s._prepared is None
+        assert table.prepare_append_tables.call_count == 2
+        assert catalog.commit_prepared.call_count == 2
+        assert [call.args[0]["idempotency_key"] for call in catalog.commit_prepared.call_args_list] == [
+            "staged-key",
+            "staged-key",
+        ]
+
+    @patch("millpond.hoglake.metrics")
+    def test_commit_queue_timeout_after_uncertain_send_still_holds_changed_evidence(self, mock_metrics):
+        s, client, catalog, ns, table = self._evidence_sink()
+        first, second = self._clock_batches()
+        offsets = (("events", 0, 0, 0),)
+        catalog.commit_prepared.side_effect = [
+            httpx.ReadTimeout("lost"),
+            HoglakeError("commit_queue_timeout", status_code=503),
+        ]
+
+        with pytest.raises(httpx.ReadTimeout):
+            s.write(first, kafka_offsets=offsets, commit_key="staged-key")
+        s.reset_caches()
+        with pytest.raises(HoglakeError):
+            s.write(first, kafka_offsets=offsets, commit_key="staged-key")
+        s.reset_caches()
+
+        with pytest.raises(hoglake.HoglakeSinkError) as held:
+            s.write(second, kafka_offsets=offsets, commit_key="staged-key")
+        assert held.value.staged_evidence_changed is True
+        assert s._prepared is not None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 2
+
+    @patch("millpond.hoglake.metrics")
+    def test_commit_outcome_unknown_holds_changed_evidence(self, mock_metrics):
+        s, client, catalog, ns, table = self._evidence_sink()
+        first, second = self._clock_batches()
+        offsets = (("events", 0, 0, 0),)
+        catalog.commit_prepared.side_effect = [HoglakeError("commit_outcome_unknown", status_code=503)]
+
+        with pytest.raises(HoglakeError):
+            s.write(first, kafka_offsets=offsets, commit_key="staged-key")
+        s.reset_caches()
+
+        with pytest.raises(hoglake.HoglakeSinkError) as held:
+            s.write(second, kafka_offsets=offsets, commit_key="staged-key")
+        assert held.value.staged_evidence_changed is True
+        assert s._prepared is not None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+
+    @patch("millpond.hoglake.metrics")
+    def test_lost_reused_key_response_acknowledges_matching_receipt_and_generation(self, mock_metrics):
+        s, client, catalog, ns, table = self._evidence_sink()
+        first, second = self._clock_batches()
+        offsets = (("events", 0, 0, 0),)
+        digest = hoglake._staged_evidence_digest(second)
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("lost")]
+
+        with pytest.raises(httpx.ReadTimeout):
+            s.write(first, kafka_offsets=offsets, commit_key="staged-key")
+        assert s._prepared is not None
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": "staged-key", "snapshot_id": 7, "schema_version": 1}
+        catalog.snapshots.return_value = [MagicMock(snapshot_id=7, message=f"staged_evidence={digest}")]
+
+        assert s.write(second, kafka_offsets=offsets, commit_key="staged-key") == 0
+        assert s._prepared is None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+        assert _orphans(mock_metrics) == [("already_published", 1)]
+        mock_metrics.hoglake_commit_replays_total.labels.assert_called_once_with(outcome="already_published")
+
+    @patch("millpond.hoglake.metrics")
+    def test_lost_reused_key_response_holds_when_pinned_generation_changed(self, mock_metrics):
+        s, client, catalog, ns, table = self._evidence_sink()
+        first, second = self._clock_batches()
+        offsets = (("events", 0, 0, 0),)
+        digest = hoglake._staged_evidence_digest(second)
+        replacement = "0e0b6c8e-0000-0000-0000-000000000099"
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("lost")]
+
+        with pytest.raises(httpx.ReadTimeout):
+            s.write(first, kafka_offsets=offsets, commit_key="staged-key")
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": "staged-key", "snapshot_id": 7, "schema_version": 1}
+        catalog.snapshots.return_value = [MagicMock(snapshot_id=7, message=f"staged_evidence={digest}")]
+        table.table_uuid = replacement
+
+        with pytest.raises(hoglake.HoglakeSinkError) as held:
+            s.write(second, kafka_offsets=offsets, commit_key="staged-key")
+        assert held.value.generation_changed is True
+        assert s._prepared is not None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
 
     @patch("millpond.hoglake.metrics")
     def test_ordinary_inserted_at_replay_does_not_use_staged_evidence_guard(self, mock_metrics):
@@ -10285,9 +10418,16 @@ class TestStagedEvidenceReview:
             return [staged.Receipt(7, TABLE_UUID, key.source_id, key.copy_id, clock, 1) for key in keys]
 
         sink = staged.StagedSink(inner, receipt_lookup=lookup)
-        client._request.side_effect = HoglakeError("forbidden", status_code=403, detail="forbidden")
+        probe_phase = {"timeout": True}
+
+        def request(method, path, **kwargs):
+            if probe_phase["timeout"]:
+                raise AssertionError("receipt probe must not run on lookup timeout")
+            raise HoglakeError("forbidden", status_code=403, detail="forbidden")
+
+        client._request.side_effect = request
         kafka = MagicMock()
-        with pytest.raises(staged.StagingEvidenceHeld, match="commit-receipt read permission"):
+        with pytest.raises(staged.StagingEvidenceHeld, match="receipt lookup timed out"):
             main._flush(
                 sink,
                 _cfg(),
@@ -10304,6 +10444,7 @@ class TestStagedEvidenceReview:
         assert catalog.commit_prepared.call_count == 0
 
         timed_out["value"] = False
+        probe_phase["timeout"] = False
         main._flush(
             sink,
             _cfg(),
@@ -10317,6 +10458,181 @@ class TestStagedEvidenceReview:
         kafka.commit.assert_called_once()
         assert table.prepare_append_tables.call_count == 1
         assert catalog.commit_prepared.call_count == 1
+
+    @patch("millpond.hoglake.metrics")
+    def test_reused_key_partial_lookup_matching_manifest_clears_losing_registration(self, mock_metrics):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        offsets = (("events_json", 0, 0, 1),)
+        key = inner.staged_commit_key(TABLE_UUID, offsets, (("7", "s1", "c1"), ("7", "s2", "c2")))
+        assert key is not None
+        losing_a = datetime(2026, 3, 1, tzinfo=UTC)
+        published_a = datetime(2026, 3, 3, tzinfo=UTC)
+        shared_b = datetime(2026, 3, 2, tzinfo=UTC)
+        published_entries = (
+            ((7, TABLE_UUID, "s1", "c1"), 1, published_a),
+            ((7, TABLE_UUID, "s2", "c2"), 1, shared_b),
+        )
+        manifest = staged.staged_evidence_manifest(published_entries)
+        digest = staged.staged_evidence_digest(published_entries)
+        assert manifest is not None
+        message = f"staged_evidence={digest}\nstaged_evidence_manifest={manifest}"
+        receipt_available = {"value": False}
+        partial = {"value": False}
+
+        def lookup(keys):
+            if partial["value"]:
+                return [
+                    staged.Receipt(7, TABLE_UUID, "s1", "c1", published_a, 1) for key in keys if key.source_id == "s1"
+                ]
+            return [
+                staged.Receipt(
+                    7,
+                    TABLE_UUID,
+                    key.source_id,
+                    key.copy_id,
+                    losing_a if key.source_id == "s1" else shared_b,
+                    1,
+                )
+                for key in keys
+            ]
+
+        def commit(*args, **kwargs):
+            receipt_available["value"] = True
+            raise ValidationError(
+                "validation",
+                status_code=422,
+                detail="idempotency_key reused with a different request",
+            )
+
+        def request(method, path, **kwargs):
+            if not receipt_available["value"]:
+                raise NotFoundError("no receipt", status_code=404)
+            return {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        catalog.commit_prepared.side_effect = commit
+        client._request.side_effect = request
+        catalog.snapshots.return_value = [SimpleNamespace(snapshot_id=7, message=message)]
+        with pytest.raises(staged.StagingEvidenceHeld, match="does not match"):
+            sink.write(conversion.table, kafka_offsets=offsets)
+        assert inner._prepared is not None
+        assert inner._prepared_reused_key == key
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+
+        partial["value"] = True
+        assert sink.write(conversion.table, kafka_offsets=offsets) == 0
+        assert sink.last_write_was_replay() is True
+        assert inner._prepared is None
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+        assert _orphans(mock_metrics) == [("already_published", 1)]
+        mock_metrics.hoglake_commit_replays_total.labels.assert_called_once_with(outcome="already_published")
+
+    @patch("millpond.main.time")
+    @patch("millpond.main.server")
+    @patch("millpond.main.metrics")
+    def test_changed_clock_hold_then_lookup_timeout_keeps_offsets(self, mock_main_metrics, mock_server, mock_time):
+        from millpond import main
+
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        conversion = self._conversion()
+        offsets = (("events_json", 0, 0, 1),)
+        clock_a = datetime(2026, 3, 1, tzinfo=UTC)
+        clock_b = datetime(2026, 3, 2, tzinfo=UTC)
+        original = staged.StagedSink(
+            inner,
+            receipt_lookup=lambda keys: [
+                staged.Receipt(7, TABLE_UUID, key.source_id, key.copy_id, clock_a, 1) for key in keys
+            ],
+        )
+        assert original.write(conversion.table, kafka_offsets=offsets) == 2
+        key = catalog.commit_prepared.call_args.args[0]["idempotency_key"]
+        message = catalog.commit_prepared.call_args.args[0]["message"]
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+        catalog.snapshots.return_value = [SimpleNamespace(snapshot_id=7, message=message)]
+        phase = {"value": "changed"}
+
+        def lookup(keys):
+            if phase["value"] == "timeout":
+                raise TimeoutError("postgres lookup timed out")
+            return [staged.Receipt(7, TABLE_UUID, key.source_id, key.copy_id, clock_b, 1) for key in keys]
+
+        sink = staged.StagedSink(inner, receipt_lookup=lookup)
+        kafka = MagicMock()
+        with pytest.raises(staged.StagingEvidenceHeld, match="does not match this receipt evidence"):
+            main._flush(
+                sink,
+                _cfg(),
+                kafka,
+                conversion.table,
+                100,
+                2,
+                {("events_json", 0): (0, 1)},
+                1.0,
+            )
+        kafka.commit.assert_not_called()
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+
+        phase["value"] = "timeout"
+        with pytest.raises(staged.StagingEvidenceHeld, match="receipt lookup timed out"):
+            main._flush(
+                sink,
+                _cfg(),
+                kafka,
+                conversion.table,
+                100,
+                2,
+                {("events_json", 0): (0, 1)},
+                1.0,
+            )
+        kafka.commit.assert_not_called()
+        assert table.prepare_append_tables.call_count == 1
+        assert catalog.commit_prepared.call_count == 1
+
+    def test_evidence_reads_reuse_validated_receipt_snapshot_id(self):
+        inner, client, catalog, ns, table = _sink(columns=self._columns())
+        key = "staged-key"
+        clock = datetime(2026, 3, 1, tzinfo=UTC)
+        batch = pa.table(
+            {
+                "uuid": ["a"],
+                "inserted_at": pa.array([clock], type=pa.timestamp("us", tz="UTC")),
+                "_source_inserted_at_version": pa.array([1], type=pa.int16()),
+            }
+        )
+        entries = (((7, TABLE_UUID, "s1", "c1"), 1, clock),)
+        digest = hoglake._staged_evidence_digest(batch)
+        manifest = staged.staged_evidence_manifest(entries)
+        assert manifest is not None
+        message = f"staged_evidence={digest}\nstaged_evidence_manifest={manifest}"
+        client._request.side_effect = None
+        client._request.return_value = {"operation_id": key, "snapshot_id": 7, "schema_version": 1}
+        catalog.snapshots.return_value = [SimpleNamespace(snapshot_id=7, message=message)]
+
+        assert inner.reconcile_staged_receipt_with_evidence(key, batch, expected_table_uuid=TABLE_UUID) is True
+        assert client._request.call_count == 1
+        assert (
+            inner.reconcile_staged_receipt_with_partial_evidence(key, entries, expected_table_uuid=TABLE_UUID) is True
+        )
+        assert client._request.call_count == 2
+
+        offsets = (("events", 0, 0, 0),)
+        catalog.commit_prepared.side_effect = [httpx.ReadTimeout("lost")]
+        with pytest.raises(httpx.ReadTimeout):
+            inner.write(
+                batch,
+                kafka_offsets=offsets,
+                commit_key=key,
+                staged_evidence_digest=digest,
+                staged_evidence_entries=entries,
+            )
+        before = client._request.call_count
+        assert inner.reconcile_prepared(offsets, commit_key=key, staged_evidence_digest=digest) == 1
+        assert client._request.call_count == before + 1
 
     @patch("millpond.hoglake.metrics")
     def test_pre_send_connection_failure_rebuilds_staged_payload_for_corrected_evidence(self, mock_metrics):
