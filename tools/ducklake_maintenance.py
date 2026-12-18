@@ -631,6 +631,99 @@ def _log_cleanup_throughput(
     )
 
 
+# Bounds on the live-path guard so it cannot hold the maintenance advisory
+# lock forever on a huge catalog. If it times out, cleanup does not run.
+_PROTECT_LIVE_PATHS_STATEMENT_TIMEOUT = "300s"
+_PROTECT_LIVE_PATHS_SAMPLE = 20
+
+
+def _queued_live_paths_cte() -> str:
+    """CTE prefix exposing `hit(rid)`: queue rows whose file a live row still references.
+
+    The queue stores a path, not a file identity, and deletion is by path. The
+    same path can be registered twice (ducklake_add_data_files has no
+    dedup-by-path): once in a row that was later ended, once in a row that is
+    live. Expiring the ended row queues the path, and cleanup would then delete
+    the object under the live row.
+
+    Paths are compared in absolute form. Queue paths are relative to the
+    catalog data_path; data and delete file paths are relative to their table
+    path (data_path + schema path + table path) or absolute when registered
+    with ducklake_add_data_files. A table can have several versions with
+    different paths; every version is considered, which can only protect more.
+    """
+    s = PG_CATALOG_SCHEMA
+    return (
+        f"WITH dp AS (SELECT value AS data_path FROM {s}.ducklake_metadata "
+        f"  WHERE key = 'data_path' AND scope IS NULL), "
+        f"tp AS (SELECT DISTINCT t.table_id, "
+        f"  CASE WHEN t.path_is_relative THEN "
+        f"    (CASE WHEN sc.path_is_relative THEN dp.data_path || sc.path ELSE sc.path END) || t.path "
+        f"  ELSE t.path END AS tpath "
+        f"  FROM {s}.ducklake_table t JOIN {s}.ducklake_schema sc USING (schema_id), dp), "
+        f"live AS ("
+        f"  SELECT CASE WHEN d.path_is_relative THEN tp.tpath || d.path ELSE d.path END AS abs "
+        f"  FROM {s}.ducklake_data_file d LEFT JOIN tp USING (table_id) WHERE d.end_snapshot IS NULL "
+        f"  UNION "
+        f"  SELECT CASE WHEN d.path_is_relative THEN tp.tpath || d.path ELSE d.path END "
+        f"  FROM {s}.ducklake_delete_file d LEFT JOIN tp USING (table_id) WHERE d.end_snapshot IS NULL), "
+        f"hit AS (SELECT q.ctid AS rid, q.path FROM {s}.ducklake_files_scheduled_for_deletion q, dp "
+        f"  WHERE (CASE WHEN q.path_is_relative THEN dp.data_path || q.path ELSE q.path END) "
+        f"    IN (SELECT abs FROM live)) "
+    )
+
+
+def _queued_live_paths_count_sql() -> str:
+    sample = f"SELECT path FROM hit ORDER BY path LIMIT {_PROTECT_LIVE_PATHS_SAMPLE}"
+    return (
+        _queued_live_paths_cte()
+        + f"SELECT (SELECT COUNT(*) FROM hit), (SELECT string_agg(path, ', ') FROM ({sample}) x)"
+    )
+
+
+def _queued_live_paths_delete_sql() -> str:
+    return (
+        _queued_live_paths_cte() + f"DELETE FROM {PG_CATALOG_SCHEMA}.ducklake_files_scheduled_for_deletion "
+        "WHERE ctid IN (SELECT rid FROM hit)"
+    )
+
+
+def protect_live_paths(conn: duckdb.DuckDBPyConnection, dry_run: bool) -> int:
+    """Remove from the deletion queue every path a live data or delete file still references.
+
+    Runs before every ducklake_cleanup_old_files call. A hit means something
+    upstream registered one path twice and ended one of the registrations; it
+    is logged at ERROR because without this guard the live file would have
+    been deleted. Returns the number of queue rows that matched.
+    """
+    count, sample = _pg_query_one(conn, _queued_live_paths_count_sql())
+    if not count:
+        return 0
+    log.error(
+        "protect-live-paths: %d queued path(s) are still referenced by a live file and will NOT be deleted "
+        "(dry_run=%s); first %d: %s",
+        count,
+        dry_run,
+        _PROTECT_LIVE_PATHS_SAMPLE,
+        sample,
+    )
+    if dry_run:
+        return count
+    _pg_execute(
+        conn,
+        # One call = one transaction; SET LOCAL bounds the statement.
+        f"SET LOCAL statement_timeout = '{_PROTECT_LIVE_PATHS_STATEMENT_TIMEOUT}'; {_queued_live_paths_delete_sql()}",
+    )
+    remaining = _pg_query_one(conn, _queued_live_paths_count_sql())[0]
+    if remaining:
+        raise RuntimeError(
+            f"protect-live-paths: {remaining} queued path(s) still reference a live file after removal; "
+            "refusing to run cleanup"
+        )
+    log.info("protect-live-paths: removed %d queue row(s)", count)
+    return count
+
+
 def cleanup(conn: duckdb.DuckDBPyConnection, days: int, dry_run: bool) -> None:
     """Delete files scheduled for deletion older than N days."""
     if not dry_run:
@@ -641,6 +734,8 @@ def cleanup(conn: duckdb.DuckDBPyConnection, days: int, dry_run: bool) -> None:
         # is fine: pg advisory locks are reentrant per session.
         _acquire_advisory_lock(conn)
     log.info("Cleaning up files older than %d days (dry_run=%s)", days, dry_run)
+    # Never delete a path a live file still references, whatever queued it.
+    protect_live_paths(conn, dry_run)
     t0 = time.monotonic()
     result = conn.execute(
         f"CALL ducklake_cleanup_old_files('{ATTACH_NAME}', "
@@ -670,6 +765,7 @@ def cleanup_all(conn: duckdb.DuckDBPyConnection) -> None:
     """
     _acquire_advisory_lock(conn)
     log.info("Cleaning up all files scheduled for deletion")
+    protect_live_paths(conn, dry_run=False)
     t0 = time.monotonic()
     result = conn.execute(f"CALL ducklake_cleanup_old_files('{ATTACH_NAME}', cleanup_all => true)").fetchall()
     elapsed = time.monotonic() - t0

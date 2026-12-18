@@ -464,6 +464,9 @@ class TestCleanupFamilyAdvisoryLock:
             result = MagicMock()
             if "pg_try_advisory_lock" in sql:
                 result.fetchone.return_value = (True,)
+            elif "postgres_query" in sql and "hit" in sql:
+                # protect_live_paths: no queued path is live.
+                result.fetchone.return_value = (0, None)
             elif "COUNT(*)" in sql:
                 result.fetchone.return_value = (0,)
             else:
@@ -503,6 +506,81 @@ class TestCleanupFamilyAdvisoryLock:
         conn = self._conn()
         ducklake_maintenance.checkpoint(conn)
         assert self._locked(conn)
+
+
+class TestProtectLivePaths:
+    """cleanup must take queued paths that a live file still references out of
+    the queue before ducklake_cleanup_old_files runs."""
+
+    def _conn(self, hits):
+        """hits: successive results of the count query."""
+        conn = MagicMock()
+        counts = iter(hits)
+
+        def fake_execute(sql, *args, **kwargs):
+            result = MagicMock()
+            if "pg_try_advisory_lock" in sql:
+                result.fetchone.return_value = (True,)
+            elif "postgres_query" in sql and "hit" in sql:
+                n = next(counts)
+                result.fetchone.return_value = (n, "posthog/events/a.parquet" if n else None)
+            elif "COUNT(*)" in sql:
+                result.fetchone.return_value = (0,)
+            else:
+                result.fetchall.return_value = []
+            return result
+
+        conn.execute.side_effect = fake_execute
+        return conn
+
+    def _sqls(self, conn):
+        return [str(c.args[0]) for c in conn.execute.call_args_list]
+
+    def _index(self, sqls, needle):
+        return next(i for i, q in enumerate(sqls) if needle in q)
+
+    def test_no_hits_deletes_nothing(self):
+        conn = self._conn([0])
+        assert ducklake_maintenance.protect_live_paths(conn, dry_run=False) == 0
+        assert not any("postgres_execute" in q for q in self._sqls(conn))
+
+    def test_hits_are_removed_and_logged(self, caplog):
+        conn = self._conn([5, 0])
+        with caplog.at_level(logging.ERROR, logger=ducklake_maintenance.log.name):
+            assert ducklake_maintenance.protect_live_paths(conn, dry_run=False) == 5
+        deletes = [q for q in self._sqls(conn) if "postgres_execute" in q]
+        assert len(deletes) == 1
+        assert "DELETE FROM public.ducklake_files_scheduled_for_deletion" in deletes[0]
+        assert any("5 queued path(s)" in r.getMessage() for r in caplog.records)
+
+    def test_dry_run_reports_without_deleting(self):
+        conn = self._conn([5])
+        assert ducklake_maintenance.protect_live_paths(conn, dry_run=True) == 5
+        assert not any("postgres_execute" in q for q in self._sqls(conn))
+
+    def test_refuses_cleanup_when_hits_remain(self):
+        conn = self._conn([5, 2])
+        with pytest.raises(RuntimeError, match="refusing to run cleanup"):
+            ducklake_maintenance.cleanup(conn, days=1, dry_run=False)
+        assert not any("ducklake_cleanup_old_files" in q for q in self._sqls(conn))
+
+    def test_cleanup_guards_before_deleting(self):
+        conn = self._conn([3, 0])
+        ducklake_maintenance.cleanup(conn, days=1, dry_run=False)
+        sqls = self._sqls(conn)
+        assert self._index(sqls, "postgres_execute") < self._index(sqls, "ducklake_cleanup_old_files")
+
+    def test_cleanup_all_guards_before_deleting(self):
+        conn = self._conn([3, 0])
+        ducklake_maintenance.cleanup_all(conn)
+        sqls = self._sqls(conn)
+        assert self._index(sqls, "postgres_execute") < self._index(sqls, "ducklake_cleanup_old_files")
+
+    def test_guard_runs_even_with_an_empty_queue_match(self):
+        conn = self._conn([0])
+        ducklake_maintenance.cleanup(conn, days=1, dry_run=False)
+        sqls = self._sqls(conn)
+        assert self._index(sqls, "hit") < self._index(sqls, "ducklake_cleanup_old_files")
 
 
 class TestRepairDiscoveryNameGate:
