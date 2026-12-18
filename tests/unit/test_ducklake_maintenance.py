@@ -466,7 +466,7 @@ class TestCleanupFamilyAdvisoryLock:
                 result.fetchone.return_value = (True,)
             elif "postgres_query" in sql and "hit" in sql:
                 # protect_live_paths: no queued path is live.
-                result.fetchone.return_value = (0, None)
+                result.fetchone.return_value = (0, None, 1)
             elif "COUNT(*)" in sql:
                 result.fetchone.return_value = (0,)
             else:
@@ -512,7 +512,7 @@ class TestProtectLivePaths:
     """cleanup must take queued paths that a live file still references out of
     the queue before ducklake_cleanup_old_files runs."""
 
-    def _conn(self, hits):
+    def _conn(self, hits, data_paths=1):
         """hits: successive results of the count query."""
         conn = MagicMock()
         counts = iter(hits)
@@ -523,7 +523,7 @@ class TestProtectLivePaths:
                 result.fetchone.return_value = (True,)
             elif "postgres_query" in sql and "hit" in sql:
                 n = next(counts)
-                result.fetchone.return_value = (n, "posthog/events/a.parquet" if n else None)
+                result.fetchone.return_value = (n, "posthog/events/a.parquet" if n else None, data_paths)
             elif "COUNT(*)" in sql:
                 result.fetchone.return_value = (0,)
             else:
@@ -561,6 +561,13 @@ class TestProtectLivePaths:
     def test_refuses_cleanup_when_hits_remain(self):
         conn = self._conn([5, 2])
         with pytest.raises(RuntimeError, match="refusing to run cleanup"):
+            ducklake_maintenance.cleanup(conn, days=1, dry_run=False)
+        assert not any("ducklake_cleanup_old_files" in q for q in self._sqls(conn))
+
+    @pytest.mark.parametrize("data_paths", [0, 2])
+    def test_refuses_cleanup_when_the_data_path_does_not_resolve(self, data_paths):
+        conn = self._conn([0], data_paths=data_paths)
+        with pytest.raises(RuntimeError, match="expected one catalog data_path"):
             ducklake_maintenance.cleanup(conn, days=1, dry_run=False)
         assert not any("ducklake_cleanup_old_files" in q for q in self._sqls(conn))
 

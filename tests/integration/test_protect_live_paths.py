@@ -99,8 +99,31 @@ def test_live_delete_file_and_absolute_queue_row_are_protected(pg):
     assert _queued(pg) == set()
 
 
-def test_ended_file_does_not_protect_its_path(pg):
+def test_another_ended_registration_still_protects_the_path(pg):
     _make_catalog(pg)
+    # Registered three times: the first expired (queued), the second ended but
+    # not yet expired, so time travel still reads the object.
+    _data_file(pg, 2, ABS, relative=False, end=5)
+    _queue(pg, 1, ABS.removeprefix(DATA_PATH))
+
+    assert _count(pg) == 1
+    pg.execute(dm._queued_live_paths_delete_sql())
+
+    assert _queued(pg) == set()
+
+
+def test_missing_data_path_is_reported(pg):
+    _make_catalog(pg)
+    pg.execute("DELETE FROM ducklake_metadata WHERE scope IS NULL")
+    _data_file(pg, 2, ABS, relative=False)
+    _queue(pg, 1, ABS.removeprefix(DATA_PATH))
+
+    assert pg.execute(dm._queued_live_paths_count_sql()).fetchone()[2] == 0
+
+
+def test_queued_file_does_not_protect_its_own_path(pg):
+    _make_catalog(pg)
+    # The queued file's own row, should one remain, is not another reference.
     _data_file(pg, 9, ABS, relative=False, end=5)
     _queue(pg, 9, ABS.removeprefix(DATA_PATH))
 
