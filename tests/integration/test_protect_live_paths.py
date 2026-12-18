@@ -11,6 +11,7 @@ still live.
 
 from __future__ import annotations
 
+import duckdb
 import ducklake_maintenance as dm
 import pytest
 
@@ -143,3 +144,39 @@ def test_duplicate_queue_rows_for_a_live_path_are_all_removed(pg):
     pg.execute(dm._queued_live_paths_delete_sql())
 
     assert _queued(pg) == set()
+
+
+def _duckdb_over_catalog(db: dict) -> duckdb.DuckDBPyConnection:
+    """The connection shape the tool uses: DuckDB with the catalog database attached as Postgres."""
+    conn = duckdb.connect()
+    conn.execute("INSTALL postgres; LOAD postgres")
+    conn.execute(
+        f"ATTACH 'host={db['host']} port={db['port']} dbname={db['dbname']} user={db['user']} "
+        f"password={db['password']}' AS {dm.PG_ATTACH_NAME} (TYPE postgres)"
+    )
+    return conn
+
+
+def test_guard_runs_through_the_postgres_attach(catalog_db, pg):
+    """The guard's SQL reaches Postgres through postgres_query and postgres_execute, which
+    have rules of their own (unique column names, one call per transaction)."""
+    _make_catalog(pg)
+    _data_file(pg, 2, ABS, relative=False)
+    _queue(pg, 1, ABS.removeprefix(DATA_PATH))
+    _queue(pg, 3, "posthog/events/ducklake-dead.parquet")
+    conn = _duckdb_over_catalog(catalog_db)
+
+    assert dm.protect_live_paths(conn, dry_run=True) == 1
+    assert len(_queued(pg)) == 2
+    assert dm.protect_live_paths(conn, dry_run=False) == 1
+    assert _queued(pg) == {"posthog/events/ducklake-dead.parquet"}
+    assert dm.protect_live_paths(conn, dry_run=False) == 0
+
+
+def test_guard_refuses_through_the_postgres_attach_without_a_data_path(catalog_db, pg):
+    _make_catalog(pg)
+    pg.execute("DELETE FROM ducklake_metadata WHERE scope IS NULL")
+    conn = _duckdb_over_catalog(catalog_db)
+
+    with pytest.raises(RuntimeError, match="expected one catalog data_path"):
+        dm.protect_live_paths(conn, dry_run=False)

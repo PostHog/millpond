@@ -685,8 +685,9 @@ def _queued_live_paths_count_sql() -> str:
     sample = f"SELECT path FROM hit ORDER BY path LIMIT {_PROTECT_LIVE_PATHS_SAMPLE}"
     return (
         _queued_live_paths_cte()
-        + f"SELECT (SELECT COUNT(*) FROM hit), (SELECT string_agg(path, ', ') FROM ({sample}) x), "
-        "(SELECT COUNT(*) FROM dp WHERE data_path IS NOT NULL)"
+        # Named columns: the query runs through postgres_query, which rejects duplicate column names.
+        + f"SELECT (SELECT COUNT(*) FROM hit) AS hits, (SELECT string_agg(path, ', ') FROM ({sample}) x) AS sample, "
+        "(SELECT COUNT(*) FROM dp WHERE data_path IS NOT NULL) AS data_paths"
     )
 
 
