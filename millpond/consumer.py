@@ -2,7 +2,7 @@ import logging
 import os
 
 import orjson
-from confluent_kafka import OFFSET_INVALID, OFFSET_STORED, Consumer, KafkaException, TopicPartition
+from confluent_kafka import OFFSET_INVALID, OFFSET_STORED, Consumer, IsolationLevel, KafkaException, TopicPartition
 from confluent_kafka.admin import AdminClient, OffsetSpec
 
 from millpond import metrics
@@ -111,8 +111,24 @@ def compute_assignment(partition_count: int, replica_count: int, ordinal: int) -
 _RECOVERY_TIMEOUT_S = 10.0
 
 
-def query_watermarks(admin: AdminClient, tps: list[TopicPartition]) -> dict[int, tuple[int, int]]:
+def _consumer_isolation_level(cfg: Config) -> IsolationLevel:
+    """The isolation level the assigned consumer fetches with: librdkafka's
+    default `read_committed` unless `isolation.level` is overridden."""
+    level = str(_base_kafka_config(cfg).get("isolation.level", "read_committed")).strip().lower()
+    return IsolationLevel.READ_UNCOMMITTED if level == "read_uncommitted" else IsolationLevel.READ_COMMITTED
+
+
+def query_watermarks(
+    admin: AdminClient, tps: list[TopicPartition], isolation_level: IsolationLevel | None = None
+) -> dict[int, tuple[int, int]]:
     """Batched watermark fetch via AdminClient.list_offsets.
+
+    `isolation_level` decides what "high" means. Unset, it is the log end
+    offset (the admin client's read_uncommitted default), which is right for
+    a lag gauge. A caller that COMMITS `high` as a start position must pass
+    the consumer's own level: under read_committed the broker then returns
+    the last stable offset, and records of a producer transaction that is
+    still open are not skipped when it commits later.
 
     Returns dict[partition_id, (low, high)]. Partitions whose
     per-partition future raises are silently absent from the result — the
@@ -131,9 +147,11 @@ def query_watermarks(admin: AdminClient, tps: list[TopicPartition]) -> dict[int,
             {tp: OffsetSpec.earliest() for tp in tps},
             request_timeout=_RECOVERY_TIMEOUT_S,
         )
+        latest_kwargs = {} if isolation_level is None else {"isolation_level": isolation_level}
         latest_futs = admin.list_offsets(
             {tp: OffsetSpec.latest() for tp in tps},
             request_timeout=_RECOVERY_TIMEOUT_S,
+            **latest_kwargs,
         )
     except KafkaException:
         log.warning(
@@ -254,10 +272,16 @@ def _recover_stale_committed_offsets(consumer: Consumer, cfg: Config, partitions
     n_fresh = len(fresh)
 
     admin = AdminClient(_base_kafka_config(cfg))
-    watermarks = query_watermarks(admin, [TopicPartition(tp.topic, tp.partition) for tp in needs_watermark + fresh])
+    # `high` may be committed below as a start position, so it must be the
+    # offset the assigned consumer would itself resolve "latest" to.
+    watermarks = query_watermarks(
+        admin,
+        [TopicPartition(tp.topic, tp.partition) for tp in needs_watermark + fresh],
+        isolation_level=_consumer_isolation_level(cfg),
+    )
 
     to_recover: list[TopicPartition] = []
-    n_skipped = 0
+    skipped_by_partition: dict[int, int] = {}
     n_in_retention = 0
     n_no_watermark = 0
     for tp in needs_watermark:
@@ -274,7 +298,7 @@ def _recover_stale_committed_offsets(consumer: Consumer, cfg: Config, partitions
         # exactly which partition recovered, from where, and how many.
         target = high if cfg.stale_offset_reset == "latest" else low
         skipped = target - tp.offset
-        n_skipped += skipped
+        skipped_by_partition[tp.partition] = skipped
         log.error(
             "Stale committed offset on %s [%d]: committed=%d, low=%d, high=%d, recovering to %d (%s); "
             "%d record(s) are skipped and never written",
@@ -319,39 +343,47 @@ def _recover_stale_committed_offsets(consumer: Consumer, cfg: Config, partitions
             n_no_watermark,
         )
 
-    commit_ok = True
+    # Only offsets the coordinator confirmed count as committed. A synchronous
+    # commit can return without raising and still carry a per-partition error
+    # (a partition the coordinator has not learned about yet, for one).
+    confirmed: list[TopicPartition] = []
     if to_recover or to_pin:
         if to_pin:
             log.info("Pinning %d never-committed partition(s) to the %s offset", len(to_pin), cfg.auto_offset_reset)
+        requested = to_recover + to_pin
         try:
-            consumer.commit(offsets=to_recover + to_pin, asynchronous=False)
+            result = consumer.commit(offsets=requested, asynchronous=False)
         except KafkaException:
             log.warning(
                 "Failed to commit recovered offsets; auto.offset.reset fallback still applies",
                 exc_info=True,
             )
-            commit_ok = False
-        if commit_ok and n_skipped > 0:
-            # Counted only once the commit is durable: a failed commit leaves
-            # the stale offset in place, and the next start counts it again.
+        else:
+            failed = {tp.partition: tp.error for tp in result or [] if tp.error is not None}
+            for partition, error in failed.items():
+                log.warning("Recovery commit rejected for %s [%d]: %s", cfg.topic, partition, error)
+            confirmed = [tp for tp in requested if tp.partition not in failed]
+        # Counted only once the commit is durable: a failed commit leaves the
+        # stale offset in place, and the next start counts it again.
+        n_skipped = sum(skipped_by_partition.get(tp.partition, 0) for tp in confirmed)
+        if n_skipped > 0:
             metrics.records_skipped_total.labels(reason="offset_out_of_retention").inc(n_skipped)
 
     # Seed gauges unconditionally so the dashboard isn't haunted by stale
     # values from prior pod runs. See _seed_startup_gauges docstring.
-    _seed_startup_gauges(cfg, committed, watermarks, to_recover + to_pin if commit_ok else [])
+    _seed_startup_gauges(cfg, committed, watermarks, confirmed)
 
     if cfg.auto_offset_reset == cfg.stale_offset_reset:
         return cfg.auto_offset_reset
     # Every assigned partition must be accounted for: in retention, recovered
     # or pinned. Anything else (an errored or missing committed() entry, no
     # watermark) may be a partition with no committed offset.
-    n_unpinned = len(partitions) - (n_in_retention + len(to_recover) + len(to_pin))
-    if not commit_ok or n_unpinned:
+    n_unpinned = len(partitions) - (n_in_retention + len(confirmed))
+    if n_unpinned:
         log.warning(
-            "Not every assigned partition holds a known committed offset (unpinned=%d, commit_ok=%s); "
+            "Not every assigned partition holds a known committed offset (unaccounted=%d); "
             "an offset that goes out of range while this pod runs follows auto.offset.reset=%s, not %s",
             n_unpinned,
-            commit_ok,
             cfg.auto_offset_reset,
             cfg.stale_offset_reset,
         )

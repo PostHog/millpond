@@ -2,7 +2,7 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
-from confluent_kafka import OFFSET_INVALID, OFFSET_STORED, KafkaException, TopicPartition
+from confluent_kafka import OFFSET_INVALID, OFFSET_STORED, IsolationLevel, KafkaException, TopicPartition
 
 from millpond.config import Config
 from millpond.consumer import (
@@ -444,8 +444,11 @@ class _FakeAdminContext:
     the watermarks the test wants. Use via the helper below; AdminClient is
     constructed by the SUT, not the test, so we can't pass a Mock directly."""
 
-    def __init__(self, watermarks, raise_on_dispatch=False, raise_on_partition=None):
+    def __init__(self, watermarks, raise_on_dispatch=False, raise_on_partition=None, stable_high=None):
         self.watermarks = watermarks
+        # partition -> last stable offset, returned as "latest" under
+        # read_committed (an open producer transaction holds it below high).
+        self.stable_high = stable_high or {}
         self.raise_on_dispatch = raise_on_dispatch
         self.raise_on_partition = raise_on_partition or set()
 
@@ -454,7 +457,7 @@ class _FakeAdminContext:
         admin_cls = self._patcher.start()
         admin_inst = admin_cls.return_value
 
-        def list_offsets(spec_dict, request_timeout=None):
+        def list_offsets(spec_dict, request_timeout=None, isolation_level=None):
             if self.raise_on_dispatch:
                 raise KafkaException("dispatch failed")
             # spec_dict is {TopicPartition: OffsetSpec}. We return per-tp
@@ -469,6 +472,8 @@ class _FakeAdminContext:
                 else:
                     info = MagicMock()
                     low, high = self.watermarks[tp.partition]
+                    if isolation_level == IsolationLevel.READ_COMMITTED:
+                        high = self.stable_high.get(tp.partition, high)
                     info.offset = low if isinstance(spec, OffsetSpec.earliest().__class__) else high
                     fut.result.return_value = info
                 futures[tp] = fut
@@ -517,6 +522,7 @@ class TestRecoverStaleCommittedOffsets:
             ]
 
         consumer.committed.side_effect = fake_committed
+        consumer.commit.return_value = None
         return consumer
 
     def test_no_committed_offsets_makes_no_commit(self):
@@ -586,6 +592,52 @@ class TestRecoverStaleCommittedOffsets:
         committed = consumer.commit.call_args[1]["offsets"]
         assert {tp.partition: tp.offset for tp in committed} == {0: 200}
         assert policy == "earliest"
+
+    def test_fresh_partition_is_pinned_at_the_last_stable_offset(self):
+        """The assigned consumer reads committed records only. With a producer
+        transaction open, "latest" for it is the last stable offset, below the
+        log end. Pinning the log end would skip that transaction's records
+        when it commits after startup."""
+        cfg = _make_cfg(auto_offset_reset="latest")
+        consumer = self._make_consumer(committed_offsets={0: OFFSET_INVALID})
+        with _FakeAdminContext(watermarks={0: (100, 200)}, stable_high={0: 180}):
+            _recover_stale_committed_offsets(consumer, cfg, [0])
+
+        assert consumer.commit.call_args[1]["offsets"][0].offset == 180
+
+    def test_read_uncommitted_consumer_pins_the_log_end(self):
+        cfg = _make_cfg(auto_offset_reset="latest", kafka_config_overrides=(("isolation.level", "read_uncommitted"),))
+        consumer = self._make_consumer(committed_offsets={0: OFFSET_INVALID})
+        with _FakeAdminContext(watermarks={0: (100, 200)}, stable_high={0: 180}):
+            _recover_stale_committed_offsets(consumer, cfg, [0])
+
+        assert consumer.commit.call_args[1]["offsets"][0].offset == 200
+
+    def test_partition_rejected_by_the_commit_is_not_treated_as_committed(self):
+        """A synchronous commit can return a per-partition error without
+        raising. A pin that was rejected leaves the partition with no committed
+        offset: handing librdkafka "earliest" would replay its retention
+        window, and a rejected recovery must not be counted or seeded."""
+        from types import SimpleNamespace
+
+        cfg = _make_cfg(auto_offset_reset="latest")
+        consumer = self._make_consumer(committed_offsets={0: 50, 1: OFFSET_INVALID, 2: 60})
+        consumer.commit.return_value = [
+            SimpleNamespace(topic="test-topic", partition=0, offset=100, error=None),
+            SimpleNamespace(topic="test-topic", partition=1, offset=200, error="UNKNOWN_TOPIC_OR_PART"),
+            SimpleNamespace(topic="test-topic", partition=2, offset=100, error="COORDINATOR_LOAD_IN_PROGRESS"),
+        ]
+        with (
+            _FakeAdminContext(watermarks={0: (100, 200), 1: (100, 200), 2: (100, 200)}),
+            patch("millpond.consumer.metrics") as mock_metrics,
+            patch("millpond.consumer._seed_startup_gauges") as mock_seed,
+        ):
+            policy = _recover_stale_committed_offsets(consumer, cfg, [0, 1, 2])
+
+        assert policy == "latest"
+        # Partition 0 skipped 50 and was confirmed; partition 2 skipped 40 and was not.
+        mock_metrics.records_skipped_total.labels.return_value.inc.assert_called_once_with(50)
+        assert [tp.partition for tp in mock_seed.call_args[0][3]] == [0]
 
     @pytest.mark.parametrize(
         ("committed_offsets", "errors", "watermarks"),
