@@ -270,6 +270,22 @@ class TestLoad:
         cfg = load()
         assert cfg.auto_offset_reset == "latest"
 
+    def test_stale_offset_reset_defaults_earliest_whatever_the_fresh_policy(self, monkeypatch):
+        # An NRT consumer starts new partitions at the head, and still must
+        # not jump to the head when it falls behind retention.
+        monkeypatch.setenv("KAFKA_AUTO_OFFSET_RESET", "latest")
+        cfg = load()
+        assert cfg.stale_offset_reset == "earliest"
+
+    def test_stale_offset_reset_latest(self, monkeypatch):
+        monkeypatch.setenv("KAFKA_STALE_OFFSET_RESET", " LATEST ")
+        assert load().stale_offset_reset == "latest"
+
+    def test_stale_offset_reset_rejects_other_values(self, monkeypatch):
+        monkeypatch.setenv("KAFKA_STALE_OFFSET_RESET", "error")
+        with pytest.raises(RuntimeError, match="KAFKA_STALE_OFFSET_RESET"):
+            load()
+
     def test_auto_offset_reset_is_case_and_whitespace_insensitive(self, monkeypatch):
         monkeypatch.setenv("KAFKA_AUTO_OFFSET_RESET", "  LATEST ")
         cfg = load()

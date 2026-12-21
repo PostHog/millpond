@@ -2,7 +2,7 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
-from confluent_kafka import OFFSET_INVALID, OFFSET_STORED, KafkaException, TopicPartition
+from confluent_kafka import OFFSET_INVALID, OFFSET_STORED, IsolationLevel, KafkaException, TopicPartition
 
 from millpond.config import Config
 from millpond.consumer import (
@@ -407,6 +407,30 @@ class TestCreate:
         consumer_config = mock_consumer_cls.call_args[0][0]
         assert consumer_config["auto.offset.reset"] == "latest"
 
+    @patch("millpond.consumer._recover_stale_committed_offsets", return_value="earliest")
+    @patch("millpond.consumer.Consumer")
+    @patch("millpond.consumer.discover_partition_count", return_value=8)
+    def test_recovery_decides_the_reset_policy_before_the_consumer_exists(
+        self, mock_discover, mock_consumer_cls, mock_recover
+    ):
+        """librdkafka cannot change auto.offset.reset after construction, so the
+        recovery runs on a short-lived consumer of the same group, which is
+        closed, and the assigned consumer is built with what it returned."""
+        recovery_consumer, real_consumer = MagicMock(), MagicMock()
+        mock_consumer_cls.side_effect = [recovery_consumer, real_consumer]
+        cfg = _make_cfg(auto_offset_reset="latest")
+
+        assert create(cfg) is real_consumer
+
+        assert mock_recover.call_args[0][0] is recovery_consumer
+        recovery_consumer.close.assert_called_once()
+        recovery_consumer.assign.assert_not_called()
+        recovery_config, real_config = (c[0][0] for c in mock_consumer_cls.call_args_list)
+        assert recovery_config["group.id"] == real_config["group.id"] == cfg.group_id
+        assert recovery_config["enable.auto.commit"] is False
+        assert real_config["auto.offset.reset"] == "earliest"
+        real_consumer.assign.assert_called_once()
+
     @patch("millpond.consumer.Consumer")
     @patch("millpond.consumer.discover_partition_count", return_value=2)
     def test_no_partitions_raises(self, mock_discover, mock_consumer_cls):
@@ -420,8 +444,11 @@ class _FakeAdminContext:
     the watermarks the test wants. Use via the helper below; AdminClient is
     constructed by the SUT, not the test, so we can't pass a Mock directly."""
 
-    def __init__(self, watermarks, raise_on_dispatch=False, raise_on_partition=None):
+    def __init__(self, watermarks, raise_on_dispatch=False, raise_on_partition=None, stable_high=None):
         self.watermarks = watermarks
+        # partition -> last stable offset, returned as "latest" under
+        # read_committed (an open producer transaction holds it below high).
+        self.stable_high = stable_high or {}
         self.raise_on_dispatch = raise_on_dispatch
         self.raise_on_partition = raise_on_partition or set()
 
@@ -430,7 +457,7 @@ class _FakeAdminContext:
         admin_cls = self._patcher.start()
         admin_inst = admin_cls.return_value
 
-        def list_offsets(spec_dict, request_timeout=None):
+        def list_offsets(spec_dict, request_timeout=None, isolation_level=None):
             if self.raise_on_dispatch:
                 raise KafkaException("dispatch failed")
             # spec_dict is {TopicPartition: OffsetSpec}. We return per-tp
@@ -445,6 +472,8 @@ class _FakeAdminContext:
                 else:
                     info = MagicMock()
                     low, high = self.watermarks[tp.partition]
+                    if isolation_level == IsolationLevel.READ_COMMITTED:
+                        high = self.stable_high.get(tp.partition, high)
                     info.offset = low if isinstance(spec, OffsetSpec.earliest().__class__) else high
                     fut.result.return_value = info
                 futures[tp] = fut
@@ -493,12 +522,18 @@ class TestRecoverStaleCommittedOffsets:
             ]
 
         consumer.committed.side_effect = fake_committed
+        # Like the real binding: a synchronous commit returns every requested
+        # partition, error None when the coordinator accepted it.
+        consumer.commit.side_effect = lambda offsets, asynchronous: [
+            SimpleNamespace(topic=tp.topic, partition=tp.partition, offset=tp.offset, error=None) for tp in offsets
+        ]
         return consumer
 
     def test_no_committed_offsets_makes_no_commit(self):
-        """Fresh consumer group (OFFSET_INVALID everywhere) — recovery is a no-op.
-        auto.offset.reset handles fresh subscriptions correctly on first fetch."""
-        cfg = _make_cfg(auto_offset_reset="latest")
+        """Fresh consumer group (OFFSET_INVALID everywhere) and one policy for
+        both cases — recovery is a no-op. auto.offset.reset handles fresh
+        subscriptions correctly on first fetch."""
+        cfg = _make_cfg(auto_offset_reset="latest", stale_offset_reset="latest")
         consumer = self._make_consumer(
             committed_offsets={0: OFFSET_INVALID, 1: OFFSET_INVALID},
         )
@@ -514,9 +549,146 @@ class TestRecoverStaleCommittedOffsets:
             _recover_stale_committed_offsets(consumer, cfg, [0, 1])
         consumer.commit.assert_not_called()
 
-    def test_stale_offsets_commit_high_for_latest_policy(self):
-        """Committed below low + auto.offset.reset=latest → commit the high watermark."""
+    def test_stale_offsets_resume_at_low_for_a_latest_consumer(self):
+        """The production loss: an NRT consumer (auto.offset.reset=latest) that
+        fell behind retention on a partition must resume at the oldest retained
+        record. Jumping to the head threw away everything still retained in
+        [low, high), days of that partition per restart."""
         cfg = _make_cfg(auto_offset_reset="latest")
+        consumer = self._make_consumer(committed_offsets={0: 50, 1: 50})  # below low=100 for both
+        with (
+            _FakeAdminContext(watermarks={0: (100, 200), 1: (100, 250)}),
+            patch("millpond.consumer.metrics") as mock_metrics,
+        ):
+            policy = _recover_stale_committed_offsets(consumer, cfg, [0, 1])
+
+        committed = consumer.commit.call_args[1]["offsets"]
+        assert {tp.partition: tp.offset for tp in committed} == {0: 100, 1: 100}
+        # Only the records the broker already deleted are counted as skipped.
+        mock_metrics.records_skipped_total.labels.assert_called_once_with(reason="offset_out_of_retention")
+        mock_metrics.records_skipped_total.labels.return_value.inc.assert_called_once_with(100)
+        # Every partition now holds an in-range committed offset, so librdkafka
+        # may apply the stale policy to an offset that goes out of range mid-run.
+        assert policy == "earliest"
+
+    def test_skipped_records_not_counted_when_the_commit_fails(self):
+        """A failed recovery commit leaves the stale offset in place; the next
+        start recovers and counts it, so counting here would double it."""
+        cfg = _make_cfg(auto_offset_reset="latest")
+        consumer = self._make_consumer(committed_offsets={0: 50})
+        consumer.commit.side_effect = KafkaException("group coordinator unavailable")
+        with _FakeAdminContext(watermarks={0: (100, 200)}), patch("millpond.consumer.metrics") as mock_metrics:
+            policy = _recover_stale_committed_offsets(consumer, cfg, [0])
+
+        mock_metrics.records_skipped_total.labels.assert_not_called()
+        # The partition's offset is still out of range: keep the old policy.
+        assert policy == "latest"
+
+    def test_fresh_partitions_are_pinned_when_policies_differ(self):
+        """A never-committed partition of an NRT consumer is committed at the
+        head, so it neither replays the retention window nor depends on
+        librdkafka's reset, which then follows the stale policy."""
+        cfg = _make_cfg(auto_offset_reset="latest")
+        consumer = self._make_consumer(committed_offsets={0: OFFSET_INVALID, 1: 150})
+        with _FakeAdminContext(watermarks={0: (100, 200), 1: (100, 200)}):
+            policy = _recover_stale_committed_offsets(consumer, cfg, [0, 1])
+
+        committed = consumer.commit.call_args[1]["offsets"]
+        assert {tp.partition: tp.offset for tp in committed} == {0: 200}
+        assert policy == "earliest"
+
+    def test_fresh_partition_is_pinned_at_the_last_stable_offset(self):
+        """The assigned consumer reads committed records only. With a producer
+        transaction open, "latest" for it is the last stable offset, below the
+        log end. Pinning the log end would skip that transaction's records
+        when it commits after startup."""
+        cfg = _make_cfg(auto_offset_reset="latest")
+        consumer = self._make_consumer(committed_offsets={0: OFFSET_INVALID})
+        with _FakeAdminContext(watermarks={0: (100, 200)}, stable_high={0: 180}):
+            _recover_stale_committed_offsets(consumer, cfg, [0])
+
+        assert consumer.commit.call_args[1]["offsets"][0].offset == 180
+
+    def test_read_uncommitted_consumer_pins_the_log_end(self):
+        cfg = _make_cfg(auto_offset_reset="latest", kafka_config_overrides=(("isolation.level", "read_uncommitted"),))
+        consumer = self._make_consumer(committed_offsets={0: OFFSET_INVALID})
+        with _FakeAdminContext(watermarks={0: (100, 200)}, stable_high={0: 180}):
+            _recover_stale_committed_offsets(consumer, cfg, [0])
+
+        assert consumer.commit.call_args[1]["offsets"][0].offset == 200
+
+    def test_commit_without_a_per_partition_result_confirms_nothing(self):
+        """Fail closed: no result for a partition is not a confirmation."""
+        cfg = _make_cfg(auto_offset_reset="latest")
+        consumer = self._make_consumer(committed_offsets={0: OFFSET_INVALID})
+        consumer.commit.side_effect = None
+        consumer.commit.return_value = None
+        with _FakeAdminContext(watermarks={0: (100, 200)}):
+            assert _recover_stale_committed_offsets(consumer, cfg, [0]) == "latest"
+
+    def test_committed_beyond_the_log_end_resumes_at_the_end(self):
+        """A truncated log or recreated topic leaves the committed offset past
+        the end. Left alone, the first fetch goes out of range and
+        auto.offset.reset=earliest replays the whole retained window as
+        duplicates. Nothing is skipped by resuming at the end."""
+        cfg = _make_cfg(auto_offset_reset="latest")
+        consumer = self._make_consumer(committed_offsets={0: 1000})
+        with _FakeAdminContext(watermarks={0: (0, 990)}), patch("millpond.consumer.metrics") as mock_metrics:
+            policy = _recover_stale_committed_offsets(consumer, cfg, [0])
+
+        assert consumer.commit.call_args[1]["offsets"][0].offset == 990
+        mock_metrics.records_skipped_total.labels.assert_not_called()
+        assert policy == "earliest"
+
+    def test_partition_rejected_by_the_commit_is_not_treated_as_committed(self):
+        """A synchronous commit can return a per-partition error without
+        raising. A pin that was rejected leaves the partition with no committed
+        offset: handing librdkafka "earliest" would replay its retention
+        window, and a rejected recovery must not be counted or seeded."""
+        from types import SimpleNamespace
+
+        cfg = _make_cfg(auto_offset_reset="latest")
+        consumer = self._make_consumer(committed_offsets={0: 50, 1: OFFSET_INVALID, 2: 60})
+        consumer.commit.side_effect = None
+        consumer.commit.return_value = [
+            SimpleNamespace(topic="test-topic", partition=0, offset=100, error=None),
+            SimpleNamespace(topic="test-topic", partition=1, offset=200, error="UNKNOWN_TOPIC_OR_PART"),
+            SimpleNamespace(topic="test-topic", partition=2, offset=100, error="COORDINATOR_LOAD_IN_PROGRESS"),
+        ]
+        with (
+            _FakeAdminContext(watermarks={0: (100, 200), 1: (100, 200), 2: (100, 200)}),
+            patch("millpond.consumer.metrics") as mock_metrics,
+            patch("millpond.consumer._seed_startup_gauges") as mock_seed,
+        ):
+            policy = _recover_stale_committed_offsets(consumer, cfg, [0, 1, 2])
+
+        assert policy == "latest"
+        # Partition 0 skipped 50 and was confirmed; partition 2 skipped 40 and was not.
+        mock_metrics.records_skipped_total.labels.return_value.inc.assert_called_once_with(50)
+        assert [tp.partition for tp in mock_seed.call_args[0][3]] == [0]
+
+    @pytest.mark.parametrize(
+        ("committed_offsets", "errors", "watermarks"),
+        [
+            ({0: OFFSET_INVALID, 1: 150}, None, {1: (100, 200)}),  # fresh partition without a watermark
+            ({0: 150, 1: 150}, {0: "coordinator load in progress"}, {0: (100, 200), 1: (100, 200)}),  # errored
+        ],
+    )
+    def test_unaccounted_partition_keeps_the_fresh_policy(self, committed_offsets, errors, watermarks):
+        """If any assigned partition may still have no committed offset,
+        librdkafka keeps auto.offset.reset: handing it "earliest" would make
+        that partition replay the whole retention window."""
+        cfg = _make_cfg(auto_offset_reset="latest")
+        consumer = self._make_consumer(committed_offsets=committed_offsets, errors=errors)
+        with _FakeAdminContext(watermarks=watermarks, raise_on_partition=set(committed_offsets) - set(watermarks)):
+            policy = _recover_stale_committed_offsets(consumer, cfg, [0, 1])
+
+        assert policy == "latest"
+
+    def test_stale_offsets_commit_high_when_stale_policy_is_latest(self):
+        """KAFKA_STALE_OFFSET_RESET=latest keeps the old behaviour: commit the
+        high watermark and count everything passed over."""
+        cfg = _make_cfg(auto_offset_reset="latest", stale_offset_reset="latest")
         consumer = self._make_consumer(committed_offsets={0: 50, 1: 50})  # below low=100 for both
         with _FakeAdminContext(watermarks={0: (100, 200), 1: (100, 250)}):
             _recover_stale_committed_offsets(consumer, cfg, [0, 1])
@@ -526,6 +698,14 @@ class TestRecoverStaleCommittedOffsets:
         committed_by_partition = {tp.partition: tp.offset for tp in committed}
         assert committed_by_partition == {0: 200, 1: 250}
         assert consumer.commit.call_args[1]["asynchronous"] is False
+
+    def test_skipped_records_counted_to_the_head_when_stale_policy_is_latest(self):
+        cfg = _make_cfg(auto_offset_reset="latest", stale_offset_reset="latest")
+        consumer = self._make_consumer(committed_offsets={0: 50})
+        with _FakeAdminContext(watermarks={0: (100, 200)}), patch("millpond.consumer.metrics") as mock_metrics:
+            _recover_stale_committed_offsets(consumer, cfg, [0])
+
+        mock_metrics.records_skipped_total.labels.return_value.inc.assert_called_once_with(150)
 
     def test_stale_offsets_commit_low_for_earliest_policy(self):
         """Committed below low + auto.offset.reset=earliest → commit the low
@@ -544,7 +724,7 @@ class TestRecoverStaleCommittedOffsets:
         """Stale + in-retention + never-committed → only the stale partition
         is committed; the others are left to auto.offset.reset / current consumer
         position. A partial sweep must not blow away healthy commits."""
-        cfg = _make_cfg(auto_offset_reset="latest")
+        cfg = _make_cfg(auto_offset_reset="latest", stale_offset_reset="latest")
         consumer = self._make_consumer(
             committed_offsets={
                 0: 50,  # stale
@@ -663,7 +843,7 @@ class TestRecoverStaleCommittedOffsets:
         """Recovery committed successfully → seeding gets the to_recover list as
         `recovered`, so the seeder uses the recovery target (not the pre-recovery
         stale committed value) when computing the gauge."""
-        cfg = _make_cfg(auto_offset_reset="latest")
+        cfg = _make_cfg(auto_offset_reset="latest", stale_offset_reset="latest")
         consumer = self._make_consumer(committed_offsets={0: 50})  # stale
         with _FakeAdminContext(watermarks={0: (100, 200)}):
             _recover_stale_committed_offsets(consumer, cfg, [0])
