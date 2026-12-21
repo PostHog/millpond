@@ -154,7 +154,7 @@ def query_watermarks(admin: AdminClient, tps: list[TopicPartition]) -> dict[int,
     return out
 
 
-def _recover_stale_committed_offsets(consumer: Consumer, cfg: Config, partitions: list[int]) -> None:
+def _recover_stale_committed_offsets(consumer: Consumer, cfg: Config, partitions: list[int]) -> str:
     """Eagerly bring committed offsets within retention for assigned partitions.
 
     Without this, partitions whose stored offset is below the broker's
@@ -179,12 +179,22 @@ def _recover_stale_committed_offsets(consumer: Consumer, cfg: Config, partitions
          (two RPCs, not 1-per-partition). Fresh partitions are included so
          gauge seeding covers them; only committed ones enter the stale check.
       3. If committed >= low the offset is still within retention; do nothing.
-      4. Committed < low: stale. Commit the `auto.offset.reset` target —
-         `low` for "earliest", `high` for "latest". This is the same position
-         librdkafka would seek to on first fetch, just made durable across
-         restarts. `low` is the next-to-fetch (first available record) and
-         `high` is the next-to-be-produced; both match Kafka commit semantics
-         where the committed value IS the next-to-fetch.
+      4. Committed < low: stale. The consumer fell behind retention and the
+         records in [committed, low) are gone. Commit the
+         `cfg.stale_offset_reset` target: `low` for "earliest" (the default),
+         `high` for "latest". `low` is the next-to-fetch (first available
+         record) and `high` is the next-to-be-produced; both match Kafka
+         commit semantics where the committed value IS the next-to-fetch.
+
+         This is deliberately NOT `auto.offset.reset`. That setting says
+         where a partition with no committed offset starts, and an NRT
+         consumer sets it to "latest" so a fresh group does not replay the
+         retention window. Applied to a stale offset it also discarded
+         everything still retained in [low, high): a consumer that lagged
+         past retention on a partition silently lost days of that partition
+         on its next restart. Every recovery is logged at ERROR and counted
+         in `millpond_records_skipped_total{reason="offset_out_of_retention"}`
+         with the number of records passed over.
 
     We intentionally drop `leader_epoch` on the recovered TopicPartition. The
     epoch reported alongside the stale committed offset refers to a leader era
@@ -192,20 +202,32 @@ def _recover_stale_committed_offsets(consumer: Consumer, cfg: Config, partitions
     would be semantically wrong. Modern brokers accept `-1`/None and resolve
     the current epoch from metadata on next fetch.
 
+      5. Never committed (fresh), when the two policies differ: commit the
+         `auto.offset.reset` target explicitly (`high` for "latest"). With
+         every assigned partition holding a committed offset, librdkafka's
+         own reset can only fire for an offset that goes out of range while
+         the pod runs, so `create()` can hand it the stale policy.
+
+    Returns the policy `create()` must give librdkafka as
+    `auto.offset.reset`: `cfg.stale_offset_reset` when every assigned
+    partition is known to hold an in-range committed offset after this
+    call, else `cfg.auto_offset_reset`. The fallback keeps a fresh partition
+    from replaying the retention window when its start could not be pinned,
+    at the price of the old behaviour (an offset that goes out of range
+    mid-run follows `auto.offset.reset`) until the next start.
+
     Bails gracefully on per-partition errors (logs and continues) and on the
-    overall commit (logs warning). The auto.offset.reset fallback still works
-    if this function fails entirely — it's an optimization, not a correctness
-    requirement.
+    overall commit (logs warning).
     """
     if not partitions:
-        return
+        return cfg.auto_offset_reset
 
     tps = [TopicPartition(cfg.topic, p) for p in partitions]
     try:
         committed = consumer.committed(tps, timeout=_RECOVERY_TIMEOUT_S)
     except KafkaException:
         log.warning("Skipping stale-offset recovery: failed to query committed offsets", exc_info=True)
-        return
+        return cfg.auto_offset_reset
 
     # Split partitions: committed ones need the stale check, fresh ones
     # (OFFSET_INVALID) skip recovery but still need watermarks so
@@ -235,6 +257,7 @@ def _recover_stale_committed_offsets(consumer: Consumer, cfg: Config, partitions
     watermarks = query_watermarks(admin, [TopicPartition(tp.topic, tp.partition) for tp in needs_watermark + fresh])
 
     to_recover: list[TopicPartition] = []
+    n_skipped = 0
     n_in_retention = 0
     n_no_watermark = 0
     for tp in needs_watermark:
@@ -246,41 +269,47 @@ def _recover_stale_committed_offsets(consumer: Consumer, cfg: Config, partitions
             n_in_retention += 1
             continue
         # Stale: records at tp.offset are gone from the broker. Commit the
-        # auto.offset.reset target so OFFSET_STORED resolves to something
-        # in-range. Per-partition WARNING so an operator triaging weird lag can
-        # see exactly which partition recovered and from where.
-        target = high if cfg.auto_offset_reset == "latest" else low
-        log.warning(
-            "Stale committed offset on %s [%d]: committed=%d, low=%d, high=%d, recovering to %d (%s)",
+        # stale-offset target so OFFSET_STORED resolves to something in-range.
+        # Per-partition ERROR, because records are lost: an operator can see
+        # exactly which partition recovered, from where, and how many.
+        target = high if cfg.stale_offset_reset == "latest" else low
+        skipped = target - tp.offset
+        n_skipped += skipped
+        log.error(
+            "Stale committed offset on %s [%d]: committed=%d, low=%d, high=%d, recovering to %d (%s); "
+            "%d record(s) are skipped and never written",
             tp.topic,
             tp.partition,
             tp.offset,
             low,
             high,
             target,
-            cfg.auto_offset_reset,
+            cfg.stale_offset_reset,
+            skipped,
         )
         to_recover.append(TopicPartition(tp.topic, tp.partition, target))
+
+    # Pin the start of never-committed partitions, so that no assigned
+    # partition depends on librdkafka's reset for "no committed offset".
+    # Only needed when the policies differ.
+    to_pin: list[TopicPartition] = []
+    if cfg.auto_offset_reset != cfg.stale_offset_reset:
+        for tp in fresh:
+            if tp.partition not in watermarks:
+                continue
+            low, high = watermarks[tp.partition]
+            to_pin.append(TopicPartition(tp.topic, tp.partition, high if cfg.auto_offset_reset == "latest" else low))
 
     if to_recover:
         log.info(
             "Recovering %d stale committed offsets (target=%s, fresh=%d, in_retention=%d, errored=%d, no_watermark=%d)",
             len(to_recover),
-            cfg.auto_offset_reset,
+            cfg.stale_offset_reset,
             n_fresh,
             n_in_retention,
             n_error,
             n_no_watermark,
         )
-        commit_ok = True
-        try:
-            consumer.commit(offsets=to_recover, asynchronous=False)
-        except KafkaException:
-            log.warning(
-                "Failed to commit recovered offsets; auto.offset.reset fallback still applies",
-                exc_info=True,
-            )
-            commit_ok = False
     else:
         log.info(
             "Committed offsets healthy at startup (fresh=%d, in_retention=%d, errored=%d, no_watermark=%d)",
@@ -289,11 +318,45 @@ def _recover_stale_committed_offsets(consumer: Consumer, cfg: Config, partitions
             n_error,
             n_no_watermark,
         )
-        commit_ok = True
+
+    commit_ok = True
+    if to_recover or to_pin:
+        if to_pin:
+            log.info("Pinning %d never-committed partition(s) to the %s offset", len(to_pin), cfg.auto_offset_reset)
+        try:
+            consumer.commit(offsets=to_recover + to_pin, asynchronous=False)
+        except KafkaException:
+            log.warning(
+                "Failed to commit recovered offsets; auto.offset.reset fallback still applies",
+                exc_info=True,
+            )
+            commit_ok = False
+        if commit_ok and n_skipped > 0:
+            # Counted only once the commit is durable: a failed commit leaves
+            # the stale offset in place, and the next start counts it again.
+            metrics.records_skipped_total.labels(reason="offset_out_of_retention").inc(n_skipped)
 
     # Seed gauges unconditionally so the dashboard isn't haunted by stale
     # values from prior pod runs. See _seed_startup_gauges docstring.
-    _seed_startup_gauges(cfg, committed, watermarks, to_recover if commit_ok else [])
+    _seed_startup_gauges(cfg, committed, watermarks, to_recover + to_pin if commit_ok else [])
+
+    if cfg.auto_offset_reset == cfg.stale_offset_reset:
+        return cfg.auto_offset_reset
+    # Every assigned partition must be accounted for: in retention, recovered
+    # or pinned. Anything else (an errored or missing committed() entry, no
+    # watermark) may be a partition with no committed offset.
+    n_unpinned = len(partitions) - (n_in_retention + len(to_recover) + len(to_pin))
+    if not commit_ok or n_unpinned:
+        log.warning(
+            "Not every assigned partition holds a known committed offset (unpinned=%d, commit_ok=%s); "
+            "an offset that goes out of range while this pod runs follows auto.offset.reset=%s, not %s",
+            n_unpinned,
+            commit_ok,
+            cfg.auto_offset_reset,
+            cfg.stale_offset_reset,
+        )
+        return cfg.auto_offset_reset
+    return cfg.stale_offset_reset
 
 
 def make_admin_client(cfg: Config) -> AdminClient:
@@ -370,10 +433,26 @@ def create(cfg: Config) -> Consumer:
 
     log.info("Assigned partitions: %s", my_partitions)
 
+    # Recover stale committed offsets BEFORE the real consumer exists: the
+    # recovery decides which `auto.offset.reset` librdkafka gets, and that
+    # cannot change after construction. A short-lived consumer in the same
+    # group reads and commits the offsets; it is never assigned a partition.
+    # Without the recovery, quiet partitions whose committed offset is below
+    # the broker's log-start-offset stay logging `offset_out_of_range` on
+    # every restart and report misleading lag in millpond_consumer_lag.
+    recovery_consumer = Consumer({**_base_kafka_config(cfg), "group.id": cfg.group_id, "enable.auto.commit": False})
+    try:
+        offset_reset = _recover_stale_committed_offsets(recovery_consumer, cfg, my_partitions)
+    finally:
+        recovery_consumer.close()
+
     consumer_config = {
         **_base_kafka_config(cfg),
         "group.id": cfg.group_id,
-        "auto.offset.reset": cfg.auto_offset_reset,
+        # Fires when an offset goes out of range while the pod runs, and for a
+        # partition with no committed offset. `offset_reset` is the stale
+        # policy only when the recovery left no partition of the second kind.
+        "auto.offset.reset": offset_reset,
         "enable.auto.commit": False,
         "enable.auto.offset.store": False,
         "fetch.min.bytes": cfg.fetch_min_bytes,
@@ -388,18 +467,11 @@ def create(cfg: Config) -> Consumer:
 
     consumer = Consumer(consumer_config)
 
-    # Recover stale committed offsets BEFORE assign() so the OFFSET_STORED
-    # resolution below picks up the fresh committed value rather than the
-    # ancient out-of-retention one. Without this, quiet partitions whose
-    # committed offset is below the broker's log-start-offset stay logging
-    # `offset_out_of_range` on every restart and report misleading lag in
-    # millpond_consumer_lag.
-    _recover_stale_committed_offsets(consumer, cfg, my_partitions)
-
     # OFFSET_STORED: resume from committed offset in __consumer_offsets.
-    # Falls back to auto.offset.reset (cfg.auto_offset_reset) if no offset
-    # committed — set this to "latest" for fresh NRT consumers so they don't
-    # replay the entire retention window before catching up.
+    # A partition with no committed offset starts at cfg.auto_offset_reset —
+    # set this to "latest" for fresh NRT consumers so they don't replay the
+    # entire retention window before catching up. The recovery above pins
+    # that start; if it could not, librdkafka applies the same policy.
     # Critical for replica count changes — new pods must resume from offsets
     # committed by whichever pod previously owned each partition.
     consumer.assign([TopicPartition(cfg.topic, p, OFFSET_STORED) for p in my_partitions])

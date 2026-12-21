@@ -258,6 +258,16 @@ class Config:
     # millpond package version. Operators can override via
     # MILLPOND_SERVICE_VERSION (e.g. to expose the image digest).
     service_version: str = "unknown"
+    # Where a partition resumes when its COMMITTED offset has fallen below
+    # the broker's log-start offset (the consumer fell behind retention).
+    # "earliest" resumes at the oldest record still retained, so only the
+    # records the broker already deleted are lost. "latest" jumps to the
+    # head and also discards everything still retained. Separate from
+    # auto_offset_reset, which decides where a partition with NO committed
+    # offset starts: an NRT consumer wants "latest" there and still must not
+    # throw away its backlog when it lags. Loaded from
+    # KAFKA_STALE_OFFSET_RESET.
+    stale_offset_reset: str = "earliest"
     # Optional (column_name, default) pairs from MILLPOND_COLUMN_DEFAULTS:
     # SQL NULL or an absent key in a pinned column becomes the default (see
     # arrow_converter.fill_column_defaults). None disables the fill.
@@ -715,6 +725,18 @@ def _load_auto_offset_reset() -> str:
     raw = os.environ.get("KAFKA_AUTO_OFFSET_RESET", "earliest").strip().lower()
     if raw not in _VALID_AUTO_OFFSET_RESET:
         raise RuntimeError(f"KAFKA_AUTO_OFFSET_RESET={raw!r} must be one of {_VALID_AUTO_OFFSET_RESET}")
+    return raw
+
+
+def _load_stale_offset_reset() -> str:
+    """Parse KAFKA_STALE_OFFSET_RESET (default: 'earliest').
+
+    The resume point for a partition whose committed offset is below the
+    broker's log-start offset. See Config.stale_offset_reset.
+    """
+    raw = os.environ.get("KAFKA_STALE_OFFSET_RESET", "earliest").strip().lower()
+    if raw not in _VALID_AUTO_OFFSET_RESET:
+        raise RuntimeError(f"KAFKA_STALE_OFFSET_RESET={raw!r} must be one of {_VALID_AUTO_OFFSET_RESET}")
     return raw
 
 
@@ -1795,6 +1817,7 @@ def load() -> Config:
         consume_batch_size=int(os.environ.get("CONSUME_BATCH_SIZE", "1000")),
         stats_interval_ms=int(os.environ.get("STATS_INTERVAL_MS", "5000")),
         auto_offset_reset=_load_auto_offset_reset(),
+        stale_offset_reset=_load_stale_offset_reset(),
         broker_source=os.environ.get("BROKER_SOURCE", "").strip().lower(),
         http_port=_load_http_port(),
         filter_keep_field=filter_keep_field,

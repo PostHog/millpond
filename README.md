@@ -350,6 +350,7 @@ All configuration via environment variables.
 | `FLUSH_INTERVAL_MS` | no | `60000` | Flush after this many ms |
 | `GROUP_ID` | no | `millpond-{topic}-{table}` for `ducklake`, `millpond-{destination}-{topic}-{table}` otherwise | Kafka group.id — used for offset storage in `__consumer_offsets` only, no consumer group semantics. Changing this loses committed offsets and triggers full replay, which is why the DuckLake form is frozen. Non-DuckLake destinations carry the destination name so a shadow deployment (same topic, same table name, other destination) cannot share an offset namespace with the pipeline it shadows and split the partitions between them. |
 | `KAFKA_AUTO_OFFSET_RESET` | no | `earliest` | Applied only when no offset is committed for a partition: `earliest` (backfill/catch-up) or `latest` (NRT consumers — don't replay the retention window). `KAFKA_CONSUMER_AUTO_OFFSET_RESET` is rejected at startup; use this var. |
+| `KAFKA_STALE_OFFSET_RESET` | no | `earliest` | Where a partition resumes when its committed offset has fallen below the broker's log-start offset (the consumer fell behind retention): `earliest` resumes at the oldest retained record, so only what the broker already deleted is lost; `latest` jumps to the head and also discards everything still retained. Independent of `KAFKA_AUTO_OFFSET_RESET`. Every such recovery is logged at ERROR and counted in `millpond_records_skipped_total{reason="offset_out_of_retention"}`. |
 | `KAFKA_CONSUMER_*` | no | | Passthrough to librdkafka: `KAFKA_CONSUMER_SECURITY_PROTOCOL=SASL_SSL` → `security.protocol=SASL_SSL`. `KAFKA_CONSUMER_QUEUED_MAX_MESSAGES_KBYTES` overrides the 16MB-per-partition fetch-buffer default. `sasl.mechanisms=OAUTHBEARER` enables the MSK IAM token callback. |
 | `BROKER_SOURCE` | no | | Broker label attached to every metric (e.g. `msk`, `warpstream`) |
 | `CONSUME_BATCH_SIZE` | no | `1000` | Max messages per `consume()` call — amortizes Python↔C boundary cost |
@@ -591,7 +592,9 @@ Partition count is discovered at startup via `admin.list_topics(topic=cfg.topic,
 my_partitions = [p for p in range(partition_count) if p % replica_count == ordinal]
 ```
 
-Before assigning, the consumer recovers committed offsets that have fallen below the broker's log-start-offset: stale offsets are re-committed to the `KAFKA_AUTO_OFFSET_RESET` target, and lag/offset gauges are seeded for every assigned partition — so quiet partitions don't report `offset_out_of_range` and inflated `millpond_consumer_lag` across restarts.
+Before assigning, the consumer recovers committed offsets that have fallen below the broker's log-start-offset: stale offsets are re-committed to the `KAFKA_STALE_OFFSET_RESET` target (default `earliest`: resume at the oldest retained record, never skip to the head), the records passed over are counted in `millpond_records_skipped_total{reason="offset_out_of_retention"}`, and lag/offset gauges are seeded for every assigned partition — so quiet partitions don't report `offset_out_of_range` and inflated `millpond_consumer_lag` across restarts.
+
+When the two policies differ (an NRT consumer: `latest` for a new partition, `earliest` for a stale one), the recovery also commits the head offset for partitions that have never been committed. With every assigned partition holding a committed offset, librdkafka's own `auto.offset.reset` is set to the stale policy, so an offset that goes out of range while the pod runs also resumes at the oldest retained record. If any partition cannot be accounted for at startup, librdkafka keeps `KAFKA_AUTO_OFFSET_RESET` until the next start, and a warning says so. Records lost to a mid-run reset are not counted: alert on `millpond_consumer_lag` approaching the topic's retention.
 
 ### Updating
 
