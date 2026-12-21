@@ -289,6 +289,23 @@ def _recover_stale_committed_offsets(consumer: Consumer, cfg: Config, partitions
             n_no_watermark += 1
             continue
         low, high = watermarks[tp.partition]
+        if tp.offset > high:
+            # Committed past the end of the log: the log was truncated (unclean
+            # leader election) or the topic recreated. The first fetch would go
+            # out of range, and with auto.offset.reset=earliest librdkafka
+            # would replay the whole retained window as duplicates. Nothing
+            # past `high` exists to lose, so resume at the end.
+            log.error(
+                "Committed offset beyond the log end on %s [%d]: committed=%d, low=%d, high=%d, recovering to %d",
+                tp.topic,
+                tp.partition,
+                tp.offset,
+                low,
+                high,
+                high,
+            )
+            to_recover.append(TopicPartition(tp.topic, tp.partition, high))
+            continue
         if tp.offset >= low:
             n_in_retention += 1
             continue
@@ -359,10 +376,18 @@ def _recover_stale_committed_offsets(consumer: Consumer, cfg: Config, partitions
                 exc_info=True,
             )
         else:
-            failed = {tp.partition: tp.error for tp in result or [] if tp.error is not None}
-            for partition, error in failed.items():
-                log.warning("Recovery commit rejected for %s [%d]: %s", cfg.topic, partition, error)
-            confirmed = [tp for tp in requested if tp.partition not in failed]
+            # Fail closed: a partition counts only if the result names it
+            # without an error.
+            outcome = {tp.partition: tp.error for tp in result or []}
+            for tp in requested:
+                if tp.partition not in outcome:
+                    log.warning("Recovery commit returned no result for %s [%d]", cfg.topic, tp.partition)
+                elif outcome[tp.partition] is not None:
+                    log.warning(
+                        "Recovery commit rejected for %s [%d]: %s", cfg.topic, tp.partition, outcome[tp.partition]
+                    )
+                else:
+                    confirmed.append(tp)
         # Counted only once the commit is durable: a failed commit leaves the
         # stale offset in place, and the next start counts it again.
         n_skipped = sum(skipped_by_partition.get(tp.partition, 0) for tp in confirmed)

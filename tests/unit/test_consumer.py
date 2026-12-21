@@ -522,7 +522,11 @@ class TestRecoverStaleCommittedOffsets:
             ]
 
         consumer.committed.side_effect = fake_committed
-        consumer.commit.return_value = None
+        # Like the real binding: a synchronous commit returns every requested
+        # partition, error None when the coordinator accepted it.
+        consumer.commit.side_effect = lambda offsets, asynchronous: [
+            SimpleNamespace(topic=tp.topic, partition=tp.partition, offset=tp.offset, error=None) for tp in offsets
+        ]
         return consumer
 
     def test_no_committed_offsets_makes_no_commit(self):
@@ -613,6 +617,29 @@ class TestRecoverStaleCommittedOffsets:
 
         assert consumer.commit.call_args[1]["offsets"][0].offset == 200
 
+    def test_commit_without_a_per_partition_result_confirms_nothing(self):
+        """Fail closed: no result for a partition is not a confirmation."""
+        cfg = _make_cfg(auto_offset_reset="latest")
+        consumer = self._make_consumer(committed_offsets={0: OFFSET_INVALID})
+        consumer.commit.side_effect = None
+        consumer.commit.return_value = None
+        with _FakeAdminContext(watermarks={0: (100, 200)}):
+            assert _recover_stale_committed_offsets(consumer, cfg, [0]) == "latest"
+
+    def test_committed_beyond_the_log_end_resumes_at_the_end(self):
+        """A truncated log or recreated topic leaves the committed offset past
+        the end. Left alone, the first fetch goes out of range and
+        auto.offset.reset=earliest replays the whole retained window as
+        duplicates. Nothing is skipped by resuming at the end."""
+        cfg = _make_cfg(auto_offset_reset="latest")
+        consumer = self._make_consumer(committed_offsets={0: 1000})
+        with _FakeAdminContext(watermarks={0: (0, 990)}), patch("millpond.consumer.metrics") as mock_metrics:
+            policy = _recover_stale_committed_offsets(consumer, cfg, [0])
+
+        assert consumer.commit.call_args[1]["offsets"][0].offset == 990
+        mock_metrics.records_skipped_total.labels.assert_not_called()
+        assert policy == "earliest"
+
     def test_partition_rejected_by_the_commit_is_not_treated_as_committed(self):
         """A synchronous commit can return a per-partition error without
         raising. A pin that was rejected leaves the partition with no committed
@@ -622,6 +649,7 @@ class TestRecoverStaleCommittedOffsets:
 
         cfg = _make_cfg(auto_offset_reset="latest")
         consumer = self._make_consumer(committed_offsets={0: 50, 1: OFFSET_INVALID, 2: 60})
+        consumer.commit.side_effect = None
         consumer.commit.return_value = [
             SimpleNamespace(topic="test-topic", partition=0, offset=100, error=None),
             SimpleNamespace(topic="test-topic", partition=1, offset=200, error="UNKNOWN_TOPIC_OR_PART"),
