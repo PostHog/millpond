@@ -36,6 +36,12 @@ import duckdb
 # Update both constants together when revalidating against a new release.
 # The DuckDB version is exact; the DuckLake SHA is whatever the core
 # extension repo currently serves for that DuckDB version's platform.
+#
+# This is the build the unit and integration tests run against (`INSTALL
+# ducklake` on a laptop or CI runner). The IMAGE ships PostHog's build of the
+# same DuckLake line instead, pinned in the Dockerfile by release tag and
+# SHA-256; the e2e suite runs against the image. The fork publishes linux
+# builds only, so the tests outside the image cannot use it.
 _VERIFIED_DUCKDB_VERSION = "1.5.5"
 _VERIFIED_DUCKLAKE_SHA = "d8a1881e"
 
@@ -66,3 +72,21 @@ def test_ducklake_extension_sha_is_pinned():
         f"change observable behaviour — revalidate ducklake.py + schema.py "
         f"against the new release before bumping this constant."
     )
+
+
+def test_image_pins_a_ducklake_release_by_checksum():
+    """The image installs DuckLake from a PostHog/ducklake release. The pin
+    must name the release, the build the loaded extension reports, and a
+    SHA-256 per platform, or the image build cannot detect a wrong file."""
+    import re
+    from pathlib import Path
+
+    dockerfile = (Path(__file__).resolve().parents[2] / "Dockerfile").read_text()
+    args = dict(re.findall(r"^ARG (DUCKLAKE_\w+)=(\S+)$", dockerfile, flags=re.M))
+    assert re.fullmatch(r"v1\.0-posthog\.\d+", args["DUCKLAKE_TAG"])
+    assert re.fullmatch(r"[0-9a-f]{8}", args["DUCKLAKE_SHA"])
+    assert re.fullmatch(r"[0-9a-f]{64}", args["DUCKLAKE_SHA256_AMD64"])
+    assert re.fullmatch(r"[0-9a-f]{64}", args["DUCKLAKE_SHA256_ARM64"])
+    assert args["DUCKLAKE_SHA256_AMD64"] != args["DUCKLAKE_SHA256_ARM64"]
+    # No step may install DuckLake from the extension channel over the pinned file.
+    assert "INSTALL ducklake" not in dockerfile

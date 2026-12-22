@@ -185,7 +185,8 @@ def connect(debug: bool = False) -> duckdb.DuckDBPyConnection:
     query debug output. Both are off by default because they add per-call
     overhead that compounds across 30k+ S3 deletes and many catalog reads.
     """
-    conn = duckdb.connect()
+    # The image ships PostHog's unsigned DuckLake build (see the Dockerfile).
+    conn = duckdb.connect(config={"allow_unsigned_extensions": "true"})
 
     # DuckDB defaults to spilling under '.tmp' relative to CWD; in the millpond
     # image that path is on the read-only rootfs, so any compaction that needs

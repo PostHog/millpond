@@ -68,20 +68,29 @@ USER millpond
 # httpfs must be installed before ducklake — there's a race condition with S3 access
 # if ducklake loads first and tries to use httpfs before it's available.
 #
-# The DuckLake extension cannot be version-pinned at install time — the extension
-# repository doesn't expose pinned versions for it (INSTALL ducklake VERSION '...'
-# returns 404), and the channel the duckdb pin selects is LIVE: it can re-serve
-# a new ducklake build under the same URL at any time. So the build SHA is
-# asserted HERE, failing the image build on drift — the release workflow runs
-# in parallel with CI, so the CI canary (tests/unit/test_ducklake_pin.py,
-# same SHA constant; update both together) alone cannot stop a drifted build
-# from reaching the fleet via the mutable tag. An unexpected ducklake build
-# must be unable to produce an image at all.
+# DuckLake is PostHog's build (github.com/PostHog/ducklake, branch
+# posthog/v1.5.5), not the one DuckDB's extension channel serves. The channel
+# build copies ducklake_snapshot and ducklake_snapshot_changes to the client
+# on every commit retry; on a busy Postgres catalog a retry then never wins
+# and the consumer exhausts its retries and restarts (PostHog/ducklake#52).
+# A release is immutable, and the file is checked against the SHA-256 the
+# release published, so the build cannot drift. The build is not signed by
+# DuckDB: every DuckDB connection in this image opens with
+# allow_unsigned_extensions (millpond/ducklake.py, tools/ducklake_maintenance.py,
+# the justfile shell), or LOAD ducklake fails.
+# To move to a new release, update the tag, both checksums (the release's
+# SHA256SUMS) and DUCKLAKE_SHA (the first 8 hex of the tagged commit, which
+# is what the loaded extension reports).
 # aws: required by CREATE SECRET (TYPE s3, PROVIDER credential_chain) — the
 # Pod-Identity path the tenant maintenance crons use. Without it DuckDB
 # auto-installs at runtime, which dies on a read-only root filesystem.
-ARG DUCKLAKE_SHA=d8a1881e
-RUN python -c "import duckdb, os; c = duckdb.connect(); c.execute('INSTALL httpfs'); c.execute('INSTALL ducklake'); c.execute('INSTALL postgres'); c.execute('INSTALL aws'); c.execute('LOAD ducklake'); v = c.execute(\"SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'ducklake'\").fetchone()[0]; want = os.environ['DUCKLAKE_SHA']; assert v == want, f'ducklake extension channel drift: channel serves {v}, image validated against {want}'"
+ARG TARGETARCH
+ARG DUCKLAKE_TAG=v1.0-posthog.10
+ARG DUCKLAKE_SHA=cbca48d5
+ARG DUCKLAKE_SHA256_AMD64=8dcb9fcae180bde597b73402163f938b2b30ff226972a011e3a9bc18f56606d8
+ARG DUCKLAKE_SHA256_ARM64=cd8467ef3425ee5d0ecc1e3a196fb115ad5e84c53326b68985d88c1827cc60c7
+COPY tools/install_ducklake.py /tmp/install_ducklake.py
+RUN python /tmp/install_ducklake.py
 
 # Build-time smoke test for the duckdb CLI as the runtime user. Catches any
 # regression where the CLI is installed somewhere the `millpond` user can't

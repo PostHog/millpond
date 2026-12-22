@@ -295,7 +295,11 @@ def _sanitize_setting_value(val: str) -> str:
 
 def connect(cfg: Config) -> duckdb.DuckDBPyConnection:
     """Initialize DuckDB with httpfs and ducklake, attach the catalog."""
-    conn = duckdb.connect(cfg.ducklake_connection)
+    # The image ships PostHog's DuckLake build (see the Dockerfile), which is
+    # not signed by DuckDB. The setting can only be given when the database
+    # is opened. millpond runs no SQL from outside its own code, and the
+    # image rootfs is read-only, so nothing else can be loaded through it.
+    conn = duckdb.connect(cfg.ducklake_connection, config={"allow_unsigned_extensions": "true"})
 
     # Pin the session timezone: the partition transforms
     # (year/month/day/hour on the TIMESTAMPTZ _inserted_at) bind the SESSION

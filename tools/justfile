@@ -124,7 +124,7 @@ _confirm-target:
 [group('interactive')]
 shell:
     @bash -c 'echo "TARGET CATALOG (duckdb shell): host=$0 port=$1 db=$2 data_path=$3" >&2' {{ quote(rds_host) }} {{ quote(rds_port) }} {{ quote(rds_db) }} {{ quote(data_path) }}
-    @{{ duckdb }} -cmd "{{ _setup }}" -cmd ".read {{ ducklake_maintenance_sql }}"
+    @{{ duckdb }} -unsigned -cmd "{{ _setup }}" -cmd ".read {{ ducklake_maintenance_sql }}"
 
 # ----------------------------------------------------------------------------
 # snapshot + file lifecycle
