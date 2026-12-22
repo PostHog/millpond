@@ -1,7 +1,8 @@
 """Image build step: install the DuckDB extensions millpond loads at runtime.
 
 Run by the Dockerfile as the runtime user. httpfs, postgres and aws come from
-DuckDB's extension channel. DuckLake is a file from a PostHog/ducklake
+DuckDB's extension channel and are loaded once with signature checks on.
+DuckLake is a file from a PostHog/ducklake
 release, which the builder stage downloaded and checked against the pinned
 SHA-256. It is installed and loaded here, and the build it reports is checked.
 A mismatch fails the image build.
@@ -22,9 +23,18 @@ def main(path: str) -> int:
         print(f"expected a file named ducklake.duckdb_extension, got {path!r}", file=sys.stderr)
         return 1
 
-    conn = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+    # The channel extensions are fetched over HTTP, and the runtime
+    # connections skip signature checks (they must, for the DuckLake build).
+    # So verify them here: a default connection refuses to LOAD a file that
+    # DuckDB did not sign, and nothing can replace the files afterwards (the
+    # runtime rootfs is read-only).
+    signed = duckdb.connect()
     for ext in ("httpfs", "postgres", "aws"):
-        conn.execute(f"INSTALL {ext}")
+        signed.execute(f"INSTALL {ext}")
+        signed.execute(f"LOAD {ext}")
+    signed.close()
+
+    conn = duckdb.connect(config={"allow_unsigned_extensions": "true"})
     conn.execute("FORCE INSTALL '" + path.replace("'", "''") + "'")
     conn.execute("LOAD ducklake")
     row = conn.execute(
