@@ -110,6 +110,11 @@ S3_SECRET_NAME = "s3"
 # directly) must use PG_CATALOG_SCHEMA, not METADATA_SCHEMA.
 PG_CATALOG_SCHEMA = "public"
 
+# DuckDB spill directory. The default ('.tmp' relative to CWD) is on the
+# read-only rootfs in the millpond image, so any compaction that needs to spill
+# crashes. /tmp is the writable emptyDir in the cron pod.
+SPILL_DIR = "/tmp/duckdb_spill"
+
 # Companion SQL file: header conventions plus runtime-loadable macros.
 MAINTENANCE_SQL_PATH = Path(__file__).resolve().parent / "ducklake_maintenance.sql"
 
@@ -178,20 +183,49 @@ def _positive_float(s: str) -> float:
     return v
 
 
-def connect(debug: bool = False) -> duckdb.DuckDBPyConnection:
+def _as_directory(path: str) -> str:
+    """`path` with a trailing slash, so a prefix match stops at the directory boundary."""
+    return path if path.endswith("/") else path + "/"
+
+
+def _lockdown_statements(data_path: str) -> list[str]:
+    """The statements that end connect(): no new code, no new files, no new settings.
+
+    DuckLake evaluates SQL text it reads from the catalog (sort expressions,
+    inlined-data table names), and the catalog database is not trusted to hold
+    only what DuckLake wrote. After these, a session can reach the lake's own
+    files, the spill directory and the databases already attached.
+
+    The order matters: allowed_directories cannot change once external access
+    is off, and nothing can change once the configuration is locked.
+    """
+    directories = ", ".join(_sql_string_literal(_as_directory(d)) for d in (data_path, SPILL_DIR))
+    return [
+        "SET allow_community_extensions = false",
+        "SET autoinstall_known_extensions = false",
+        "SET autoload_known_extensions = false",
+        f"SET allowed_directories = [{directories}]",
+        "SET enable_external_access = false",
+        "SET lock_configuration = true",
+    ]
+
+
+def connect(debug: bool = False, settings: dict[str, str] | None = None) -> duckdb.DuckDBPyConnection:
     """Connect to DuckLake using environment variables.
 
     debug=True re-enables DuckDB's HTTP logging and the postgres extension's
     query debug output. Both are off by default because they add per-call
     overhead that compounds across 30k+ S3 deletes and many catalog reads.
+
+    settings are DuckDB settings for the session (see _compaction_settings).
+    They must be passed here: the returned connection is locked down
+    (_lockdown_statements) and rejects every later SET, LOAD and ATTACH.
     """
+    settings = {name: _sanitize_setting_value(value) for name, value in (settings or {}).items()}
     # The image ships PostHog's unsigned DuckLake build (see the Dockerfile).
     conn = duckdb.connect(config={"allow_unsigned_extensions": "true"})
 
-    # DuckDB defaults to spilling under '.tmp' relative to CWD; in the millpond
-    # image that path is on the read-only rootfs, so any compaction that needs
-    # to spill crashes. /tmp is the writable emptyDir in the cron pod.
-    conn.execute("SET temp_directory = '/tmp/duckdb_spill'")
+    conn.execute(f"SET temp_directory = '{SPILL_DIR}'")
 
     # Static keys are optional. If both DUCKDB_S3_ACCESS_KEY_ID and
     # DUCKDB_S3_SECRET_ACCESS_KEY are set, we use PROVIDER config (the
@@ -250,6 +284,10 @@ def connect(debug: bool = False) -> duckdb.DuckDBPyConnection:
     conn.execute("LOAD httpfs")
     conn.execute("LOAD ducklake")
     conn.execute("LOAD postgres")
+    if use_credential_chain:
+        # Provides PROVIDER credential_chain. Loaded by name because autoload
+        # is off by the time connect() returns.
+        conn.execute("LOAD aws")
     conn.execute(f"SET enable_http_logging = {str(debug).lower()}")
     conn.execute(f"SET pg_debug_show_queries = {str(debug).lower()}")
 
@@ -260,6 +298,12 @@ def connect(debug: bool = False) -> duckdb.DuckDBPyConnection:
     # low when millpond is committing hundreds of snapshots per minute.
     retry_count = int(os.environ.get("COMPACTION_MAX_RETRY_COUNT", "200"))
     conn.execute(f"SET ducklake_max_retry_count = {retry_count}")
+
+    # After the LOADs: http_timeout only exists once httpfs is loaded.
+    for name, value in settings.items():
+        conn.execute(f"SET {name} = '{value}'")
+    if settings:
+        log.info("session settings: %s", " ".join(f"{name}={value}" for name, value in settings.items()))
 
     # Modern DuckLake (1.5.x, pinned by millpond) reads S3 through the SECRET
     # manager from both the catalog driver and ad-hoc httpfs ops (`glob`,
@@ -343,6 +387,9 @@ def connect(debug: bool = False) -> duckdb.DuckDBPyConnection:
         log.debug("Loaded SQL macros from %s", MAINTENANCE_SQL_PATH)
     else:
         log.warning("ducklake_maintenance.sql not found at %s; macros unavailable", MAINTENANCE_SQL_PATH)
+
+    for statement in _lockdown_statements(data_path):
+        conn.execute(statement)
 
     log.info(
         "Connected: metadata=%s:%s/%s data=%s",
@@ -638,6 +685,21 @@ _PROTECT_LIVE_PATHS_STATEMENT_TIMEOUT = "300s"
 _PROTECT_LIVE_PATHS_SAMPLE = 20
 
 
+def _table_paths_cte() -> str:
+    """CTE `tp(table_id, tpath)`: every version of every table's path, absolute.
+
+    Needs a preceding CTE `dp(data_path)`.
+    """
+    s = PG_CATALOG_SCHEMA
+    return (
+        f"tp AS (SELECT DISTINCT t.table_id, "
+        f"  CASE WHEN t.path_is_relative THEN "
+        f"    (CASE WHEN sc.path_is_relative THEN dp.data_path || sc.path ELSE sc.path END) || t.path "
+        f"  ELSE t.path END AS tpath "
+        f"  FROM {s}.ducklake_table t JOIN {s}.ducklake_schema sc USING (schema_id), dp)"
+    )
+
+
 def _queued_live_paths_cte() -> str:
     """CTE prefix exposing `hit(rid)`: queue rows whose file another catalog row still references.
 
@@ -663,11 +725,7 @@ def _queued_live_paths_cte() -> str:
     return (
         f"WITH dp AS (SELECT value AS data_path FROM {s}.ducklake_metadata "
         f"  WHERE key = 'data_path' AND scope IS NULL), "
-        f"tp AS (SELECT DISTINCT t.table_id, "
-        f"  CASE WHEN t.path_is_relative THEN "
-        f"    (CASE WHEN sc.path_is_relative THEN dp.data_path || sc.path ELSE sc.path END) || t.path "
-        f"  ELSE t.path END AS tpath "
-        f"  FROM {s}.ducklake_table t JOIN {s}.ducklake_schema sc USING (schema_id), dp), "
+        f"{_table_paths_cte()}, "
         f"ref AS ("
         f"  SELECT d.data_file_id AS fid, "
         f"    CASE WHEN d.path_is_relative THEN tp.tpath || d.path ELSE d.path END AS abs "
@@ -1946,8 +2004,8 @@ def _scoped_target_file_size(conn_getter: Callable[[], duckdb.DuckDBPyConnection
             log.info("target_file_size restored to %s", restore)
 
 
-def _set_compaction_tuning(conn: duckdb.DuckDBPyConnection, threads: int, memory_limit: str) -> None:
-    """Bound DuckDB resource use for compaction.
+def _compaction_settings(threads: int, memory_limit: str) -> dict[str, str]:
+    """DuckDB settings that bound resource use for compaction; pass to connect().
 
     Defaults are conservative to keep ducklake_merge_adjacent_files within a
     cron pod's memory limit: empirically the merge plan still over-uses memory
@@ -1955,20 +2013,16 @@ def _set_compaction_tuning(conn: duckdb.DuckDBPyConnection, threads: int, memory
     is the safe floor that succeeded where 12 threads / 20 GB OOMKilled.
     Operators can raise via --threads / --memory-limit when the lake fits.
     """
-    _sanitize_setting_value(memory_limit)
-    conn.execute(f"SET threads = {threads}")
-    conn.execute(f"SET memory_limit = '{memory_limit}'")
-    # Skip the implicit sort to preserve insert order; not needed for a merge
-    # that already orders by (begin_snapshot, row_id_start, data_file_id).
-    conn.execute("SET preserve_insertion_order = false")
-    # Default 30s is too tight for the multi-MB GETs/PUTs that compaction
-    # drives; 10 min covers the worst-case S3 hiccup without livelocking.
-    conn.execute("SET http_timeout = 600000")
-    log.info(
-        "compaction tuning: threads=%d memory_limit=%s preserve_insertion_order=false http_timeout=600000ms",
-        threads,
-        memory_limit,
-    )
+    return {
+        "threads": str(threads),
+        "memory_limit": memory_limit,
+        # Skip the implicit sort to preserve insert order; not needed for a merge
+        # that already orders by (begin_snapshot, row_id_start, data_file_id).
+        "preserve_insertion_order": "false",
+        # Default 30s is too tight for the multi-MB GETs/PUTs that compaction
+        # drives; 10 min covers the worst-case S3 hiccup without livelocking.
+        "http_timeout": "600000",
+    }
 
 
 # Errors after which the DuckDB instance must be treated as unusable. The
@@ -2039,8 +2093,7 @@ def _abandon_connection(conn: duckdb.DuckDBPyConnection) -> None:
 
 
 def _fresh_compaction_connection(threads: int, memory_limit: str, target: str) -> duckdb.DuckDBPyConnection:
-    conn = connect()
-    _set_compaction_tuning(conn, threads, memory_limit)
+    conn = connect(settings=_compaction_settings(threads, memory_limit))
     _sanitize_setting_value(target)
     conn.execute(f"CALL ducklake_set_option('{ATTACH_NAME}', 'target_file_size', '{target}')")
     return conn
@@ -2393,6 +2446,10 @@ def compact(
     catalog, where a single large merge txn cannot commit inside the
     activeDeadline (documented DeadlineExceeded history) but dozens of
     ~10-output txns per run converge its tier-3 backlog.
+
+    `conn` must already carry _compaction_settings(threads, memory_limit):
+    a connection from connect() rejects SET. Here the two values only
+    configure the replacement connection after an instance-fatal error.
     """
     spec = TIERS[tier]
     min_b, max_b, target = spec["min"], spec["max"], spec["target"]
@@ -2445,7 +2502,6 @@ def compact(
     if min_b is not None:
         args.append(f"min_file_size => {min_b}")
 
-    _set_compaction_tuning(conn, threads, memory_limit)
     t0 = time.monotonic()
     result: list[tuple] = []
     failed: list[str] = []
@@ -4539,6 +4595,194 @@ def _is_retryable_inline_error(exc: BaseException) -> bool:
     return getattr(exc, "sqlstate", None) in _DROP_INLINE_RETRYABLE_SQLSTATES
 
 
+# ---------------------------------------------------------------------------
+# Catalog pre-flight
+#
+# Runs on a direct libpq connection before DuckDB attaches the catalog. DuckLake
+# runs some catalog values as SQL and uses others as object keys, so they are
+# checked before it reads them. connect()'s lockdown is the second layer: it
+# bounds what gets past these checks, or changes after them.
+#
+# Two outcomes, on purpose:
+#   * A bad table name, sort expression or file path raises
+#     CatalogViolationError. The run exits non-zero and does nothing.
+#   * A bad deletion-queue row is removed and the run continues. One such row
+#     would otherwise abort every cleanup.
+# ---------------------------------------------------------------------------
+
+
+class CatalogViolationError(RuntimeError):
+    """The catalog holds a value DuckLake maintenance must not act on."""
+
+
+# A sort key DuckLake can store for a plain column: bare, or double-quoted when
+# the name needs it. Anything else is an expression. Used with fullmatch().
+_SORT_COLUMN_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*|"(?:[^"]|"")+"')
+_PREFLIGHT_SAMPLE = 5
+_PREFLIGHT_CHECKS = ("inlined_table_name", "sort_expression", "table_path", "data_file_path", "delete_file_path")
+
+
+def _invalid_inline_tables(rows: list[tuple]) -> list[str]:
+    """Registry rows (table_id, table_name) whose name is not the one DuckLake gives that table."""
+    return [
+        f"table_id={table_id} table_name={table_name!r}"
+        for table_id, table_name in rows
+        if not isinstance(table_name, str)
+        or not _INLINE_TABLE_NAME_RE.fullmatch(table_name)
+        or not table_name.startswith(f"ducklake_inlined_data_{table_id}_")
+    ]
+
+
+def _invalid_sort_expressions(rows: list[tuple]) -> list[str]:
+    """Sort rows (table_id, expression) that are not a plain column name."""
+    return [
+        f"table_id={table_id} expression={expression!r}"
+        for table_id, expression in rows
+        if not isinstance(expression, str) or not _SORT_COLUMN_RE.fullmatch(expression)
+    ]
+
+
+def _unsafe_path_sql(path: str, is_relative: str = "false") -> str:
+    """Postgres predicate: the path leaves %(data_path)s.
+
+    An absolute path must start with the data path. No path, relative or not,
+    may hold a `..` segment or a `?`: DuckDB's allowed_directories check does
+    not stop either on S3, and httpfs reads the part after `?` as connection
+    parameters (`?s3_endpoint=...` sends the request to another host). DuckLake
+    writes neither.
+    """
+    return (
+        f"(({is_relative} IS NOT TRUE AND NOT starts_with({path}, %(data_path)s)) "
+        f"OR {path} ~ '(^|/)\\.\\.(/|$)' OR strpos({path}, '?') > 0)"
+    )
+
+
+def _count_and_sample(pg: psycopg.Connection, sql: str, data_path: str) -> tuple[int, list[str]]:
+    """Run a `SELECT COUNT(*) OVER (), <path>` query; return the count and the sampled paths."""
+    rows = pg.execute(f"{sql} LIMIT {_PREFLIGHT_SAMPLE}", {"data_path": data_path}).fetchall()
+    return (rows[0][0], [repr(path) for _, path in rows]) if rows else (0, [])
+
+
+def _catalog_violations(pg: psycopg.Connection, data_path: str, present: set[str]) -> dict[str, tuple[int, list[str]]]:
+    """Every pre-flight check -> (violations, sample). `present` names the catalog tables that exist."""
+    s = PG_CATALOG_SCHEMA
+    found: dict[str, tuple[int, list[str]]] = dict.fromkeys(_PREFLIGHT_CHECKS, (0, []))
+
+    if "ducklake_inlined_data_tables" in present:
+        rows = pg.execute(f"SELECT table_id, table_name FROM {s}.ducklake_inlined_data_tables").fetchall()
+        bad = _invalid_inline_tables(rows)
+        found["inlined_table_name"] = (len(bad), bad[:_PREFLIGHT_SAMPLE])
+
+    if {"ducklake_sort_info", "ducklake_sort_expression", "ducklake_snapshot"} <= present:
+        # The same join and liveness rule as DuckLake's own query: sort_id only,
+        # and an end_snapshot the catalog has not reached yet is still live.
+        rows = pg.execute(
+            f"SELECT i.table_id, e.expression FROM {s}.ducklake_sort_info i "
+            f"JOIN {s}.ducklake_sort_expression e USING (sort_id) "
+            f"WHERE i.end_snapshot IS NULL "
+            f"  OR i.end_snapshot > (SELECT COALESCE(MAX(snapshot_id), -1) FROM {s}.ducklake_snapshot)"
+        ).fetchall()
+        bad = _invalid_sort_expressions(rows)
+        found["sort_expression"] = (len(bad), bad[:_PREFLIGHT_SAMPLE])
+
+    # A relative file path is resolved against its table's path, so the table
+    # paths are checked once here and the file checks need no join.
+    if {"ducklake_table", "ducklake_schema"} <= present:
+        found["table_path"] = _count_and_sample(
+            pg,
+            f"WITH dp AS (SELECT %(data_path)s::text AS data_path), {_table_paths_cte()} "
+            f"SELECT COUNT(*) OVER (), tpath FROM tp WHERE {_unsafe_path_sql('tpath')}",
+            data_path,
+        )
+    for check, table in (("data_file_path", "ducklake_data_file"), ("delete_file_path", "ducklake_delete_file")):
+        if table in present:
+            found[check] = _count_and_sample(
+                pg,
+                f"SELECT COUNT(*) OVER (), path FROM {s}.{table} WHERE {_unsafe_path_sql('path', 'path_is_relative')}",
+                data_path,
+            )
+    return found
+
+
+def _strip_unsafe_queue_rows(pg: psycopg.Connection, data_path: str, read_only: bool) -> int:
+    """Remove deletion-queue rows whose path leaves the data path. Returns how many matched."""
+    queue = f"{PG_CATALOG_SCHEMA}.ducklake_files_scheduled_for_deletion"
+    unsafe = _unsafe_path_sql("path", "path_is_relative")
+    count, sample = _count_and_sample(pg, f"SELECT COUNT(*) OVER (), path FROM {queue} WHERE {unsafe}", data_path)
+    if not count:
+        return 0
+    log.error(
+        "pre-flight: %d row(s) in the deletion queue point outside the data path and will NOT be deleted from "
+        "storage (read_only=%s); first %d: %s",
+        count,
+        read_only,
+        _PREFLIGHT_SAMPLE,
+        ", ".join(sample),
+    )
+    if read_only:
+        return count
+    with conn_transaction(pg) as cur:
+        if not cur.execute(f"SELECT pg_try_advisory_xact_lock({ADVISORY_LOCK_KEY_SQL})").fetchone()[0]:
+            # Another maintenance run may be working through the queue. Leaving
+            # the rows is safe: every command that deletes files needs this
+            # lock too, and the lockdown refuses paths outside the data path.
+            log.warning("pre-flight: another maintenance session holds the advisory lock; queue rows left in place")
+            return count
+        removed = cur.execute(f"DELETE FROM {queue} WHERE {unsafe}", {"data_path": data_path}).rowcount
+    log.info("pre-flight: removed %d deletion-queue row(s)", removed)
+    return count
+
+
+def preflight_catalog(operation: str, read_only: bool, gauges: dict) -> None:
+    """Check the catalog before DuckDB attaches it; raise CatalogViolationError if it is not safe to.
+
+    read_only (dry runs, find-orphans) reports unsafe queue rows without
+    removing them. Violations are never repaired: they need a person.
+    """
+    # The configured path, not the catalog's own data_path value.
+    data_path = _as_directory(_require("DUCKLAKE_DATA_PATH"))
+    with _pg_direct_connect("millpond-maintenance-preflight") as pg:
+        # A new catalog has no tables yet and an old one lacks the sort tables.
+        present = {
+            name
+            for (name,) in pg.execute(
+                "SELECT c.relname::text FROM pg_catalog.pg_class c "
+                "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = %s AND c.relname = ANY(%s::name[])",
+                (
+                    PG_CATALOG_SCHEMA,
+                    [
+                        "ducklake_inlined_data_tables",
+                        "ducklake_sort_info",
+                        "ducklake_sort_expression",
+                        "ducklake_snapshot",
+                        "ducklake_table",
+                        "ducklake_schema",
+                        "ducklake_data_file",
+                        "ducklake_delete_file",
+                        "ducklake_files_scheduled_for_deletion",
+                    ],
+                ),
+            )
+        }
+        violations = _catalog_violations(pg, data_path, present)
+        # Zeros too: the pushgateway keeps the last value, so a clean run has
+        # to clear the alert.
+        for check, (count, sample) in violations.items():
+            gauges["violations"].labels(operation=operation, check=check).set(count)
+            if count:
+                log.error(
+                    "pre-flight: %d %s violation(s); first %d: %s", count, check, _PREFLIGHT_SAMPLE, ", ".join(sample)
+                )
+        failed = [f"{check}={count}" for check, (count, _) in violations.items() if count]
+        if failed:
+            raise CatalogViolationError(f"catalog pre-flight failed ({', '.join(failed)}); refusing to run {operation}")
+
+        if "ducklake_files_scheduled_for_deletion" in present:
+            stripped = _strip_unsafe_queue_rows(pg, data_path, read_only)
+            gauges["queue_rows"].labels(operation=operation).set(stripped)
+
+
 _DIRECT_PG_COMMANDS = frozenset({"drop-partitions", "list-droppable-partitions", "drop-orphan-inline-tables"})
 
 
@@ -4985,6 +5229,20 @@ def main(argv: list[str] | None = None) -> None:
             registry=inline_registry,
         ),
     }
+    preflight_gauges = {
+        "violations": Gauge(
+            "maintenance_preflight_violations",
+            "Catalog values the pre-flight rejected; any nonzero value failed the run",
+            ["operation", "check"],
+            registry=registry,
+        ),
+        "queue_rows": Gauge(
+            "maintenance_preflight_unsafe_queue_rows",
+            "Deletion-queue rows pointing outside the data path that the pre-flight found (removed unless read-only)",
+            ["operation"],
+            registry=registry,
+        ),
+    }
     operation = args.command
     if hasattr(args, "days") and args.days < 1:
         parser.error("--days must be >= 1")
@@ -5008,12 +5266,15 @@ def main(argv: list[str] | None = None) -> None:
     t0 = time.monotonic()
     status = "success"
     conn = None
-    # drop-partitions / list-droppable-partitions / drop-orphan-inline-tables
-    # run on a direct libpq connection and never touch duckdb (see the
-    # section headers above them).
-    if args.command not in _DIRECT_PG_COMMANDS:
-        conn = connect(debug=args.debug)
     try:
+        # drop-partitions / list-droppable-partitions / drop-orphan-inline-tables
+        # run on a direct libpq connection and never touch duckdb (see the
+        # section headers above them).
+        if args.command not in _DIRECT_PG_COMMANDS:
+            read_only = getattr(args, "dry_run", False) or args.command == "find-orphans"
+            preflight_catalog(operation, read_only, preflight_gauges)
+            settings = _compaction_settings(args.threads, args.memory_limit) if args.command == "compact" else None
+            conn = connect(debug=args.debug, settings=settings)
         match args.command:
             case "list-droppable-partitions":
                 list_droppable_partitions(args, drop_gauges)
