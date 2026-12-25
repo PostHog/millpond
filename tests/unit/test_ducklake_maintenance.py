@@ -8,6 +8,7 @@ real lake) are intentionally out of scope here — they need either an
 in-process duckdb with stubbed schemas or the docker-compose stack.
 """
 
+import contextlib
 import logging
 import re
 from unittest.mock import MagicMock, patch
@@ -882,24 +883,14 @@ class TestFsck:
                 ducklake_maintenance.fsck(MagicMock(), dry_run=True, max_iterations=10)
 
 
-class TestSetCompactionTuning:
-    """Pure SQL emission; no real connection needed."""
-
-    def test_emits_expected_sets(self):
-        conn = MagicMock()
-        ducklake_maintenance._set_compaction_tuning(conn, threads=4, memory_limit="8GB")
-        executed = [c.args[0] for c in conn.execute.call_args_list]
-        assert "SET threads = 4" in executed
-        assert "SET memory_limit = '8GB'" in executed
-        assert "SET preserve_insertion_order = false" in executed
-        assert "SET http_timeout = 600000" in executed
-
-    def test_rejects_injection_in_memory_limit(self):
-        conn = MagicMock()
-        with pytest.raises(ValueError, match="Illegal character"):
-            ducklake_maintenance._set_compaction_tuning(conn, threads=2, memory_limit="4GB'; DROP TABLE x; --")
-        # Sanitization happens before any execute; conn must not have been touched.
-        conn.execute.assert_not_called()
+class TestCompactionSettings:
+    def test_settings(self):
+        assert ducklake_maintenance._compaction_settings(threads=4, memory_limit="8GB") == {
+            "threads": "4",
+            "memory_limit": "8GB",
+            "preserve_insertion_order": "false",
+            "http_timeout": "600000",
+        }
 
 
 class TestHeartbeat:
@@ -1328,7 +1319,7 @@ class TestCompactPerTable:
         monkeypatch.setattr(
             ducklake_maintenance,
             "connect",
-            lambda debug=False: pytest.fail("must not rebuild when the instance is alive"),
+            lambda settings=None: pytest.fail("must not rebuild when the instance is alive"),
         )
 
         n_failed = ducklake_maintenance.compact(
@@ -1351,7 +1342,8 @@ class TestCompactPerTable:
             [("posthog", "events"), ("posthog", "persons")],
             merge_rows={"persons": [("posthog", "persons", 4, 1)]},
         )
-        monkeypatch.setattr(ducklake_maintenance, "connect", lambda debug=False: conn2)
+        connect = MagicMock(return_value=conn2)
+        monkeypatch.setattr(ducklake_maintenance, "connect", connect)
         monkeypatch.setattr(ducklake_maintenance, "_connection_alive", lambda c, timeout_s=5.0: c is not conn1)
 
         n_failed = ducklake_maintenance.compact(
@@ -1365,8 +1357,10 @@ class TestCompactPerTable:
         assert not any("'persons'" in c for c in _merge_calls(conn1))
         assert any("'persons'" in c for c in _merge_calls(conn2))
         assert any("ducklake_set_option" in c.args[0] and "128MiB" in c.args[0] for c in conn2.execute.call_args_list)
-        # Fresh connection got the compaction tuning reapplied.
-        assert any("SET threads" in c.args[0] for c in conn2.execute.call_args_list)
+        # The fresh connection got the compaction tuning, through connect():
+        # a SET on the connection it returns would be rejected.
+        connect.assert_called_once_with(settings=ducklake_maintenance._compaction_settings(2, "16GB"))
+        assert not any(c.args[0].startswith("SET ") for c in conn2.execute.call_args_list)
         conn1.close.assert_called_once()
         assert ducklake_maintenance._last_compact_rebuilds == 1
 
@@ -1381,7 +1375,7 @@ class TestCompactPerTable:
 
         rebuilt: list[MagicMock] = []
 
-        def _connect(debug=False):
+        def _connect(settings=None):
             conn = _poisoned()
             rebuilt.append(conn)
             return conn
@@ -1405,7 +1399,7 @@ class TestCompactPerTable:
             merge_rows_seq={"events": [duckdb.InternalException("INTERNAL Error: boom")]},
         )
 
-        def _connect(debug=False):
+        def _connect(settings=None):
             raise RuntimeError("duckgres unreachable")
 
         monkeypatch.setattr(ducklake_maintenance, "connect", _connect)
@@ -1824,6 +1818,357 @@ class TestConnectS3SecretProvider:
         conn = self._connect_with_env(env)
         secret_sql = next(s for s in self._executed_sql(conn) if "CREATE OR REPLACE SECRET s3" in s)
         assert "REGION 'us-east-1'" in secret_sql
+
+
+class TestConnectLockdown:
+    """connect() returns a session that catalog content cannot widen."""
+
+    _STATIC_KEYS = {"DUCKDB_S3_ACCESS_KEY_ID": "AKIA_X", "DUCKDB_S3_SECRET_ACCESS_KEY": "SECRET_X"}
+
+    def _statements(self, env: dict[str, str] | None = None, **kwargs) -> list[str]:
+        """Every statement connect() executes, in order."""
+        base = {
+            "DUCKLAKE_RDS_HOST": "h",
+            "DUCKLAKE_RDS_PASSWORD": "p",
+            "DUCKLAKE_DATA_PATH": "s3://bucket/lake",
+            "DUCKDB_S3_REGION": "us-east-1",
+        }
+        with (
+            patch.dict("os.environ", {**base, **(env or {})}, clear=True),
+            patch("ducklake_maintenance.duckdb.connect") as connect,
+        ):
+            ducklake_maintenance.connect(**kwargs)
+        return [c.args[0].strip() for c in connect.return_value.execute.call_args_list]
+
+    def test_session_ends_with_the_lockdown(self):
+        statements = self._statements()
+        assert statements[-6:] == [
+            "SET allow_community_extensions = false",
+            "SET autoinstall_known_extensions = false",
+            "SET autoload_known_extensions = false",
+            "SET allowed_directories = ['s3://bucket/lake/', '/tmp/duckdb_spill/']",
+            "SET enable_external_access = false",
+            "SET lock_configuration = true",
+        ]
+        before = statements[:-6]
+        assert sum(s.startswith("ATTACH") for s in before) == 2
+        assert ducklake_maintenance.MAINTENANCE_SQL_PATH.read_text().strip() in before
+
+    def test_settings_are_applied_after_the_loads_and_before_the_catalog_is_attached(self):
+        statements = self._statements(settings=ducklake_maintenance._compaction_settings(2, "4GB"))
+        first_attach = next(i for i, s in enumerate(statements) if s.startswith("ATTACH"))
+        for setting in (
+            "SET threads = '2'",
+            "SET memory_limit = '4GB'",
+            "SET preserve_insertion_order = 'false'",
+            "SET http_timeout = '600000'",
+        ):
+            assert statements.index("LOAD httpfs") < statements.index(setting) < first_attach
+
+    def test_illegal_setting_value_is_refused_before_connecting(self):
+        with (
+            patch("ducklake_maintenance.duckdb.connect") as connect,
+            pytest.raises(ValueError, match="Illegal character"),
+        ):
+            ducklake_maintenance.connect(settings={"memory_limit": "4GB'; DROP TABLE x; --"})
+        connect.assert_not_called()
+
+    def test_credential_chain_loads_aws_before_the_secret(self):
+        statements = self._statements()
+        secret = next(i for i, s in enumerate(statements) if s.startswith("CREATE OR REPLACE SECRET"))
+        assert statements.index("LOAD aws") < secret
+
+    def test_static_keys_do_not_need_aws(self):
+        assert "LOAD aws" not in self._statements(self._STATIC_KEYS)
+
+    def test_a_quote_in_the_data_path_stays_inside_the_literal(self):
+        statements = ducklake_maintenance._lockdown_statements("s3://bucket/o'brien")
+        assert "SET allowed_directories = ['s3://bucket/o''brien/', '/tmp/duckdb_spill/']" in statements
+
+    def test_real_duckdb_enforces_the_lockdown(self, tmp_path):
+        """The settings exist under these names and do what connect() relies on."""
+        inside, outside = tmp_path / "lake", tmp_path / "lake-other"
+        for directory in (inside, outside):
+            directory.mkdir()
+            (directory / "x.csv").write_text("a\n1\n")
+        conn = duckdb.connect()
+        try:
+            for name, value in ducklake_maintenance._compaction_settings(2, "1GB").items():
+                if name != "http_timeout":  # needs httpfs
+                    conn.execute(f"SET {name} = '{value}'")
+            for statement in ducklake_maintenance._lockdown_statements(str(inside)):
+                conn.execute(statement)
+
+            assert conn.execute(f"SELECT a FROM read_csv('{inside}/x.csv')").fetchall() == [(1,)]
+            # `lake-other` shares the prefix `lake`: the trailing slash keeps it out.
+            for path in (f"{outside}/x.csv", "/etc/passwd", "http://127.0.0.1:1/x.csv"):
+                with pytest.raises(duckdb.PermissionException):
+                    conn.execute(f"SELECT * FROM read_csv('{path}')")
+            for statement in ("SET threads = 1", "SET enable_external_access = true", "RESET allowed_directories"):
+                with pytest.raises(duckdb.Error, match="locked"):
+                    conn.execute(statement)
+            # cleanup() and expire() need this without the icu extension being autoloaded.
+            conn.execute("SELECT now() - INTERVAL '1 days'")
+        finally:
+            conn.close()
+
+    def test_a_locked_session_can_still_spill(self, tmp_path, monkeypatch):
+        """A merge larger than memory_limit spills to a directory that does not exist yet
+        (a fresh emptyDir). If the lockdown refused it, big tables would fail to merge
+        while the run still exits 0."""
+        spill = tmp_path / "spill"
+        monkeypatch.setattr(ducklake_maintenance, "SPILL_DIR", str(spill))
+        conn = duckdb.connect()
+        try:
+            for name, value in {"temp_directory": spill, "memory_limit": "40MB", "threads": 2}.items():
+                conn.execute(f"SET {name} = '{value}'")
+            for statement in ducklake_maintenance._lockdown_statements(str(tmp_path / "lake")):
+                conn.execute(statement)
+            assert not spill.exists()
+            # ~100 MB of sort input. The cursor stays open: DuckDB removes the files with the result.
+            cursor = conn.execute(
+                "SELECT i, md5(i::VARCHAR) || md5((i + 1)::VARCHAR) FROM range(1500000) t(i) ORDER BY 2"
+            )
+            assert cursor.fetchone() is not None
+            assert conn.cursor().execute("SELECT SUM(size) FROM duckdb_temporary_files()").fetchone()[0] > 0
+            assert spill.exists()
+        finally:
+            conn.close()
+
+
+class _StubPg:
+    """A psycopg connection stub: answers by statement text and records every statement."""
+
+    def __init__(self, answers: dict[str, list[tuple]] | None = None):
+        self.answers = answers or {}
+        self.statements: list[str] = []
+
+    def execute(self, sql, params=None):
+        self.statements.append(sql)
+        rows = next((rows for text, rows in self.answers.items() if text in sql), [])
+        result = MagicMock(rowcount=len(rows))
+        result.fetchall.return_value = rows
+        result.fetchone.return_value = rows[0] if rows else None
+        result.__iter__.side_effect = lambda: iter(rows)
+        return result
+
+    def transaction(self):
+        return contextlib.nullcontext()
+
+    def cursor(self):
+        return self
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def ran(self, text: str) -> bool:
+        return any(text in statement for statement in self.statements)
+
+
+class TestPreflightQueueStripping:
+    _POISONED = {"FROM public.ducklake_files_scheduled_for_deletion": [(2, "s3://other/a"), (2, "s3://other/b")]}
+
+    def test_removes_the_rows_and_logs_an_error(self, caplog):
+        pg = _StubPg({**self._POISONED, "pg_try_advisory_xact_lock": [(True,)]})
+        with caplog.at_level(logging.INFO, logger="maintenance"):
+            assert ducklake_maintenance._strip_unsafe_queue_rows(pg, "s3://bucket/lake/", read_only=False) == 2
+        assert pg.ran("DELETE FROM public.ducklake_files_scheduled_for_deletion")
+        (error,) = [r.message for r in caplog.records if r.levelno == logging.ERROR]
+        assert "s3://other/a" in error
+
+    def test_read_only_reports_without_deleting(self, caplog):
+        pg = _StubPg({**self._POISONED, "pg_try_advisory_xact_lock": [(True,)]})
+        assert ducklake_maintenance._strip_unsafe_queue_rows(pg, "s3://bucket/lake/", read_only=True) == 2
+        assert not pg.ran("DELETE")
+        assert "s3://other/a" in caplog.text
+
+    def test_leaves_the_rows_while_another_session_holds_the_lock(self):
+        pg = _StubPg({**self._POISONED, "pg_try_advisory_xact_lock": [(False,)]})
+        assert ducklake_maintenance._strip_unsafe_queue_rows(pg, "s3://bucket/lake/", read_only=False) == 2
+        assert not pg.ran("DELETE")
+
+    def test_clean_queue_is_silent(self, caplog):
+        pg = _StubPg()
+        with caplog.at_level(logging.INFO, logger="maintenance"):
+            assert ducklake_maintenance._strip_unsafe_queue_rows(pg, "s3://bucket/lake/", read_only=False) == 0
+        assert not pg.ran("DELETE")
+        assert caplog.records == []
+
+
+class TestPreflightCatalog:
+    @pytest.fixture()
+    def preflight(self, monkeypatch):
+        """preflight(answers) -> (the stub connection, the gauges, the exception or None)."""
+        monkeypatch.setenv("DUCKLAKE_DATA_PATH", "s3://bucket/lake")
+
+        def preflight(answers):
+            pg = _StubPg(answers)
+            monkeypatch.setattr(ducklake_maintenance, "_pg_direct_connect", lambda _name: pg)
+            gauges = {"violations": MagicMock(), "queue_rows": MagicMock()}
+            try:
+                ducklake_maintenance.preflight_catalog("cleanup-all", False, gauges)
+            except ducklake_maintenance.CatalogViolationError as e:
+                return pg, gauges, e
+            return pg, gauges, None
+
+        return preflight
+
+    def test_violation_raises_before_the_queue_is_touched(self, preflight):
+        pg, gauges, error = preflight(
+            {
+                "pg_class": [("ducklake_inlined_data_tables",), ("ducklake_files_scheduled_for_deletion",)],
+                "FROM public.ducklake_inlined_data_tables": [(7, "pg_authid")],
+                **TestPreflightQueueStripping._POISONED,
+            }
+        )
+        assert "inlined_table_name=1" in str(error)
+        assert not pg.ran("FROM public.ducklake_files_scheduled_for_deletion")
+        gauges["violations"].labels.assert_any_call(operation="cleanup-all", check="inlined_table_name")
+
+    def test_tables_the_catalog_lacks_are_not_queried(self, preflight):
+        pg, gauges, error = preflight({})
+        assert error is None
+        assert not pg.ran("FROM public.")
+        gauges["queue_rows"].labels.assert_not_called()
+
+
+class TestPreflightValidators:
+    @pytest.mark.parametrize(
+        ("table_id", "table_name", "valid"),
+        [
+            (7, "ducklake_inlined_data_7_1", True),
+            (7, "ducklake_inlined_data_7_120", True),
+            # Well-formed, but another table's data. 70 also shares the prefix `7`.
+            (7, "ducklake_inlined_data_8_1", False),
+            (7, "ducklake_inlined_data_70_1", False),
+            (70, "ducklake_inlined_data_7_1", False),
+            (7, "ducklake_inlined_data_7_1\n", False),
+            (7, "ducklake_inlined_data_7_1 UNION SELECT 1", False),
+            (7, "(SELECT * FROM read_csv('/etc/passwd'))", False),
+            (7, "DUCKLAKE_INLINED_DATA_7_1", False),
+            (7, "", False),
+            (7, None, False),
+            (None, "ducklake_inlined_data_7_1", False),
+        ],
+    )
+    def test_inline_table_names(self, table_id, table_name, valid):
+        assert (ducklake_maintenance._invalid_inline_tables([(table_id, table_name)]) == []) is valid
+
+    @pytest.mark.parametrize(
+        ("expression", "valid"),
+        [
+            ("team_id", True),
+            ("_inserted_at", True),
+            ('"Weird Col"', True),
+            ('"a""b"', True),
+            ("read_csv('/etc/passwd')", False),
+            ("json_serialize_plan('SELECT 1')", False),
+            ("date_trunc('hour', ts)", False),
+            ("(SELECT 1)", False),
+            ("team_id, error('x')", False),
+            ("team_id\n", False),
+            ("team_id -- x", False),
+            ("a.b", False),
+            ("1", False),
+            ('"a" || "b"', False),
+            ('"a"b"', False),
+            ('""', False),
+            ("", False),
+            (None, False),
+        ],
+    )
+    def test_sort_expressions(self, expression, valid):
+        assert (ducklake_maintenance._invalid_sort_expressions([(7, expression)]) == []) is valid
+
+    def test_canonical_sort_keys_are_valid(self):
+        """ensure-sort-keys must not write a key that fails the next run."""
+        rows = [(1, column) for columns in ducklake_maintenance.SORT_KEYS.values() for column in columns]
+        assert ducklake_maintenance._invalid_sort_expressions(rows) == []
+
+    def test_untrusted_values_are_logged_escaped(self):
+        (described,) = ducklake_maintenance._invalid_sort_expressions([(7, "x\nERROR forged line")])
+        assert "\n" not in described
+
+
+class TestMainPreflight:
+    """What a pre-flight result does to the run's exit code, connection and metrics."""
+
+    @pytest.fixture()
+    def run(self, monkeypatch):
+        """run(argv, preflight=...) -> main() with every connection stubbed; the mocks are attributes."""
+        monkeypatch.setenv("PUSHGATEWAY_URL", "http://pushgateway:9091")
+        mocks = MagicMock()
+        for name in ("preflight_catalog", "connect", "compact", "cleanup_all", "find_orphans"):
+            monkeypatch.setattr(ducklake_maintenance, name, getattr(mocks, name))
+        mocks.compact.return_value = 0
+        pushed = {}
+
+        def push(registry, _url):
+            for metric in registry.collect():
+                pushed.update({(s.name, *sorted(s.labels.values())): s.value for s in metric.samples})
+
+        monkeypatch.setattr(ducklake_maintenance, "_push", push)
+
+        def run(*argv):
+            ducklake_maintenance.main(list(argv))
+
+        run.mocks, run.pushed = mocks, pushed
+        return run
+
+    def test_violation_fails_the_run_before_connecting(self, run):
+        def violate(operation, read_only, gauges):
+            gauges["violations"].labels(operation=operation, check="sort_expression").set(2)
+            raise ducklake_maintenance.CatalogViolationError("catalog pre-flight failed")
+
+        run.mocks.preflight_catalog.side_effect = violate
+        # An exception out of main() is exit code 1.
+        with pytest.raises(ducklake_maintenance.CatalogViolationError):
+            run("compact", "--tier", "1")
+
+        run.mocks.connect.assert_not_called()
+        run.mocks.compact.assert_not_called()
+        assert run.pushed[("maintenance_preflight_violations", "compact", "sort_expression")] == 2
+        assert ("maintenance_duration_seconds", "compact", "error") in run.pushed
+
+    def test_failed_table_merges_still_exit_zero(self, run):
+        run.mocks.compact.return_value = 3
+        run("compact", "--tier", "1")
+
+        assert run.pushed[("maintenance_compact_tables_failed", "1")] == 3
+        assert ("maintenance_duration_seconds", "compact", "success") in run.pushed
+
+    def test_preflight_runs_before_connect_and_compact_gets_its_settings(self, run):
+        run("compact", "--tier", "1", "--threads", "3", "--memory-limit", "5GB")
+
+        assert [c[0] for c in run.mocks.mock_calls[:2]] == ["preflight_catalog", "connect"]
+        run.mocks.connect.assert_called_once_with(
+            debug=False, settings=ducklake_maintenance._compaction_settings(3, "5GB")
+        )
+
+    @pytest.mark.parametrize(
+        ("argv", "read_only"),
+        [
+            (["cleanup-all"], False),
+            (["compact", "--tier", "1"], False),
+            (["compact", "--tier", "1", "--dry-run"], True),
+            (["find-orphans"], True),
+        ],
+    )
+    def test_only_mutating_commands_may_change_the_queue(self, run, argv, read_only):
+        run(*argv)
+        assert run.mocks.preflight_catalog.call_args.args[:2] == (argv[0], read_only)
+
+    def test_direct_postgres_commands_skip_it(self, run, monkeypatch):
+        monkeypatch.setattr(ducklake_maintenance, "drop_orphan_inline_tables", MagicMock())
+        run("drop-orphan-inline-tables")
+        run.mocks.preflight_catalog.assert_not_called()
+        run.mocks.connect.assert_not_called()
 
 
 class TestConnectSecretDdlAgainstRealDuckdb:

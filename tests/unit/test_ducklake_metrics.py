@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 import threading
+from unittest.mock import MagicMock
 
 import duckdb
 import ducklake_metrics as dm
@@ -716,7 +717,7 @@ class TestConnectWithBackoff:
         sentinel = object()
         attempts = {"n": 0}
 
-        def fake_connect():
+        def fake_connect(settings=None):
             attempts["n"] += 1
             if attempts["n"] < 3:
                 raise RuntimeError("transient")
@@ -741,7 +742,7 @@ class TestConnectWithBackoff:
         sm = dm._build_self_metrics(registry=registry)
         stop = threading.Event()
 
-        def fake_connect():
+        def fake_connect(settings=None):
             # Set stop on the first failure so the next stop.wait() exits.
             stop.set()
             raise RuntimeError("never recovers")
@@ -753,43 +754,33 @@ class TestConnectWithBackoff:
 
 
 class TestConnectMemoryLimit:
-    """`SET memory_limit` is applied right after connect when configured.
+    """memory_limit is handed to connect(), never SET on the returned connection.
 
     Critical because DuckDB's default budget is ~75% of detected RAM, which
     in a cgroup-limited pod resolves to host RAM and OOM-kills the pod
-    before any query runs.
+    before any query runs. connect() returns a connection whose configuration
+    is locked, so a SET here would fail on every attempt.
     """
 
-    def test_memory_limit_applied_when_set(self, registry, monkeypatch):
-        sm = dm._build_self_metrics(registry=registry)
-        executed: list[str] = []
-
-        class FakeConn:
-            def execute(self, sql):
-                executed.append(sql)
-
-        monkeypatch.setattr(dm.ducklake_maintenance, "connect", FakeConn)
+    @pytest.fixture()
+    def connect(self, monkeypatch):
+        connect = MagicMock()
+        monkeypatch.setattr(dm.ducklake_maintenance, "connect", connect)
         monkeypatch.setattr(dm, "_BACKOFF_INITIAL_SECONDS", 0.001)
+        return connect
 
-        result = dm._connect_with_backoff(threading.Event(), sm, TENANT, memory_limit="512MB")
-        assert isinstance(result, FakeConn)
-        assert executed == ["SET memory_limit = '512MB'"]
-
-    def test_memory_limit_omitted_when_none(self, registry, monkeypatch):
-        # No SET statement at all when caller doesn't pass a limit — preserves
-        # the previous behaviour for callers that haven't been wired through.
+    @pytest.mark.parametrize(("memory_limit", "settings"), [("512MB", {"memory_limit": "512MB"}), (None, None)])
+    def test_backoff_connect_passes_the_limit_through(self, registry, connect, memory_limit, settings):
         sm = dm._build_self_metrics(registry=registry)
-        executed: list[str] = []
+        result = dm._connect_with_backoff(threading.Event(), sm, TENANT, memory_limit=memory_limit)
+        connect.assert_called_once_with(settings=settings)
+        result.execute.assert_not_called()
 
-        class FakeConn:
-            def execute(self, sql):
-                executed.append(sql)
-
-        monkeypatch.setattr(dm.ducklake_maintenance, "connect", FakeConn)
-        monkeypatch.setattr(dm, "_BACKOFF_INITIAL_SECONDS", 0.001)
-
-        dm._connect_with_backoff(threading.Event(), sm, TENANT, memory_limit=None)
-        assert executed == []
+    @pytest.mark.parametrize(("memory_limit", "settings"), [("512MB", {"memory_limit": "512MB"}), (None, None)])
+    def test_connect_once_passes_the_limit_through(self, connect, memory_limit, settings):
+        result = dm._connect_once(memory_limit)
+        connect.assert_called_once_with(settings=settings)
+        result.execute.assert_not_called()
 
     def test_memory_limit_rejects_injection_at_startup(self, registry, monkeypatch):
         # Reuses ducklake_maintenance._sanitize_setting_value, which only
@@ -800,7 +791,7 @@ class TestConnectMemoryLimit:
         # retry the bad input forever in a tight 0.001s sleep loop.
         sm = dm._build_self_metrics(registry=registry)
 
-        def must_not_connect():
+        def must_not_connect(settings=None):
             pytest.fail("connect() must not be reached with an invalid memory_limit value")
 
         monkeypatch.setattr(dm.ducklake_maintenance, "connect", must_not_connect)

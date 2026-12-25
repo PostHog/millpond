@@ -1387,6 +1387,11 @@ def _start_http(
     return srv
 
 
+def _connect_settings(memory_limit: str | None) -> dict[str, str] | None:
+    """connect() settings for --memory-limit; None keeps DuckDB's default."""
+    return None if memory_limit is None else {"memory_limit": memory_limit}
+
+
 _BACKOFF_INITIAL_SECONDS = 1.0
 _BACKOFF_MAX_SECONDS = 60.0
 
@@ -1419,8 +1424,8 @@ def _connect_with_backoff(
     misleading reason that points at the scheduler thread instead of the
     catalog.
 
-    ``memory_limit`` (when set) is applied via ``SET memory_limit = '<v>'``
-    immediately after connect — DuckDB's default budget is ~75% of detected
+    ``memory_limit`` (when set) is handed to connect(), which applies it before
+    it locks the session's configuration — DuckDB's default budget is ~75% of detected
     RAM, which inside a constrained pod (cgroup limit small, host RAM
     large) means DuckDB tries to grow well past the cgroup and the kernel
     OOM-kills the pod before the daemon can do anything useful. Setting it
@@ -1442,9 +1447,8 @@ def _connect_with_backoff(
         try:
             if postgres:
                 return _connect_postgres(pg_options or PgOptions())
-            conn = ducklake_maintenance.connect()
+            conn = ducklake_maintenance.connect(settings=_connect_settings(memory_limit))
             if memory_limit is not None:
-                conn.execute(f"SET memory_limit = '{memory_limit}'")
                 log.info("Connected to DuckLake catalog (memory_limit=%s)", memory_limit)
             else:
                 log.info("Connected to DuckLake catalog (memory_limit=DuckDB default)")
@@ -1464,9 +1468,7 @@ def _connect_once(memory_limit: str | None) -> duckdb.DuckDBPyConnection:
     cron)."""
     if memory_limit is not None:
         ducklake_maintenance._sanitize_setting_value(memory_limit)
-    conn = ducklake_maintenance.connect()
-    if memory_limit is not None:
-        conn.execute(f"SET memory_limit = '{memory_limit}'")
+    conn = ducklake_maintenance.connect(settings=_connect_settings(memory_limit))
     log.info(
         "Connected to DuckLake catalog (memory_limit=%s)",
         memory_limit if memory_limit is not None else "DuckDB default",
