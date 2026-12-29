@@ -1,3 +1,4 @@
+import traceback
 from unittest.mock import MagicMock, patch
 
 import duckdb
@@ -6,7 +7,6 @@ import pytest
 
 from millpond.ducklake import (
     _ensure_table,
-    _escape_libpq,
     _sanitize_setting_value,
     _table_exists,
     _validate_partition_expr,
@@ -74,26 +74,35 @@ class TestValidatePartitionExpr:
             _validate_partition_expr("'malicious'")
 
 
-class TestEscapeLibpq:
-    """libpq connstring grammar: backslash escapes, NOT SQL-style doubled quotes."""
-
-    def test_plain_value(self):
-        assert _escape_libpq("ducklake") == "'ducklake'"
-
-    def test_single_quote(self):
-        assert _escape_libpq("pass'word") == "'pass\\'word'"
-
-    def test_backslash(self):
-        assert _escape_libpq("pass\\word") == "'pass\\\\word'"
-
-    def test_both(self):
-        assert _escape_libpq("it's\\complex") == "'it\\'s\\\\complex'"
-
-    def test_none(self):
-        assert _escape_libpq(None) == "''"
-
-
 class TestConnect:
+    @pytest.mark.parametrize("failing_statement", ["CREATE OR REPLACE TEMPORARY SECRET", "ATTACH"])
+    def test_postgres_setup_failure_redacts_password(self, failing_statement):
+        from millpond.ducklake import connect
+
+        password = "ingest 'test' \\ password="
+        sql_password = password.replace("'", "''")
+        cfg = MagicMock(rds_password=password, duckdb_memory_limit=None, ducklake_data_path="test-data")
+        conn = MagicMock()
+
+        def execute(sql):
+            if sql.lstrip().startswith("ATTACH"):
+                assert password not in sql
+                assert sql_password not in sql
+            if sql.lstrip().startswith(failing_statement):
+                raise duckdb.IOException(f"catalog setup failed: {password}\n{sql}")
+
+        conn.execute.side_effect = execute
+        with patch("millpond.ducklake.duckdb.connect", return_value=conn):
+            try:
+                connect(cfg)
+            except duckdb.IOException as exc:
+                for rendered in (str(exc), repr(exc), traceback.format_exc()):
+                    assert "catalog setup failed: ***" in rendered
+                    assert password not in rendered
+                    assert sql_password not in rendered
+            else:
+                pytest.fail("Expected Postgres setup to raise")
+
     def test_timezone_pinned_utc(self):
         """Partition transforms (year/month/day/hour on the TIMESTAMPTZ
         _inserted_at) bind the SESSION TimeZone at write time. The pin keeps

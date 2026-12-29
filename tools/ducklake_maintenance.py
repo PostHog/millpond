@@ -51,6 +51,13 @@ import psycopg
 from prometheus_client import CollectorRegistry, Gauge, pushadd_to_gateway
 from psycopg import sql as pgsql
 
+from millpond._postgres import (
+    POSTGRES_SECRET_NAME,
+    create_postgres_secret,
+    redact_duckdb_postgres_errors,
+    redact_postgres_error,
+)
+
 log = logging.getLogger("maintenance")
 
 
@@ -141,19 +148,6 @@ def _require(name: str) -> str:
     if not val:
         raise RuntimeError(f"Required environment variable {name} is not set")
     return val
-
-
-def _escape_libpq(value: str | None) -> str:
-    """Escape a value for a libpq connection string.
-
-    Wraps in single quotes and backslash-escapes internal single quotes and
-    backslashes, per the libpq connstring grammar (NOT the Postgres SQL
-    parser's grammar — they're different parsers with different rules).
-    """
-    if value is None:
-        return "''"
-    escaped = value.replace("\\", "\\\\").replace("'", "\\'")
-    return f"'{escaped}'"
 
 
 def _sanitize_setting_value(val: str) -> str:
@@ -362,21 +356,17 @@ def connect(debug: bool = False, settings: dict[str, str] | None = None) -> duck
     rds_password = _require("DUCKLAKE_RDS_PASSWORD")
     data_path = _require("DUCKLAKE_DATA_PATH")
 
-    pg_connstr = (
-        f"host={rds_host} port={rds_port} "
-        f"dbname={_escape_libpq(rds_database)} user={_escape_libpq(rds_username)} "
-        f"password={_escape_libpq(rds_password)}"
-    )
-    pg_connstr_sql = pg_connstr.replace("'", "''")
-    conn.execute(f"""
-        ATTACH 'ducklake:postgres:{pg_connstr_sql}' AS {ATTACH_NAME} (
-            DATA_PATH '{data_path.replace("'", "''")}'
+    with redact_duckdb_postgres_errors(rds_password):
+        create_postgres_secret(
+            conn, host=rds_host, port=rds_port, database=rds_database, username=rds_username, password=rds_password
         )
-    """)
-    # Direct Postgres ATTACH for postgres_execute / postgres_query; needed by
-    # the catalog-maintenance recipes that touch ctid or run DML the duckdb
-    # postgres extension doesn't expose duckdb-side.
-    conn.execute(f"ATTACH '{pg_connstr_sql}' AS {PG_ATTACH_NAME} (TYPE postgres)")
+        conn.execute(f"""
+            ATTACH 'ducklake:postgres:' AS {ATTACH_NAME} (
+                DATA_PATH {_sql_string_literal(data_path)}, META_SECRET '{POSTGRES_SECRET_NAME}'
+            )
+        """)
+        # Needed by recipes that use postgres_execute or postgres_query.
+        conn.execute(f"ATTACH '' AS {PG_ATTACH_NAME} (TYPE postgres, SECRET '{POSTGRES_SECRET_NAME}')")
 
     if MAINTENANCE_SQL_PATH.exists():
         # File is executed verbatim by both ducklake_maintenance.py and the duckdb CLI's
@@ -2929,20 +2919,25 @@ def _pg_direct_connect(application_name: str = "millpond-drop-partitions") -> ps
     — the drop txn overrides it with SET LOCAL. TCP keepalives bound a
     half-open socket to ~90s instead of the kernel-default hours (a zombie
     would otherwise hold the advisory lock and defeat --max-seconds)."""
-    conninfo = (
-        f"host={_escape_libpq(_require('DUCKLAKE_RDS_HOST'))} "
-        f"port={_escape_libpq(os.environ.get('DUCKLAKE_RDS_PORT', '5432'))} "
-        f"dbname={_escape_libpq(os.environ.get('DUCKLAKE_RDS_DATABASE', 'ducklake'))} "
-        f"user={_escape_libpq(os.environ.get('DUCKLAKE_RDS_USERNAME', 'ducklake'))} "
-        f"password={_escape_libpq(_require('DUCKLAKE_RDS_PASSWORD'))} "
-        f"application_name={_escape_libpq(application_name)} "
-        f"keepalives=1 keepalives_idle=60 keepalives_interval=10 keepalives_count=3 "
-        # 10-min session budget covers the driver-phase whole-table reads
-        # (enumeration pivot, unageable anti-join); the drop txn overrides it
-        # with SET LOCAL 10s.
-        f"options='-c statement_timeout=600000'"
-    )
-    return psycopg.connect(conninfo, autocommit=True, connect_timeout=10)
+    rds_password = _require("DUCKLAKE_RDS_PASSWORD")
+    try:
+        return psycopg.connect(
+            host=_require("DUCKLAKE_RDS_HOST"),
+            port=os.environ.get("DUCKLAKE_RDS_PORT", "5432"),
+            dbname=os.environ.get("DUCKLAKE_RDS_DATABASE", "ducklake"),
+            user=os.environ.get("DUCKLAKE_RDS_USERNAME", "ducklake"),
+            password=rds_password,
+            application_name=application_name,
+            keepalives=1,
+            keepalives_idle=60,
+            keepalives_interval=10,
+            keepalives_count=3,
+            options="-c statement_timeout=600000",
+            autocommit=True,
+            connect_timeout=10,
+        )
+    except psycopg.Error as exc:
+        raise type(exc)(redact_postgres_error(str(exc), rds_password)) from None
 
 
 def _resolve_table_id(pg: psycopg.Connection, schema_table: str) -> tuple[int, str, str]:

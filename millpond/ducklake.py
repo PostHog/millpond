@@ -10,6 +10,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from millpond import arrow_converter, metrics, schema
+from millpond._postgres import POSTGRES_SECRET_NAME, create_postgres_secret, redact_duckdb_postgres_errors
 from millpond.config import Config
 from millpond.schema import variant_column_name
 from millpond.sink import check_reserved_collision
@@ -267,25 +268,6 @@ def build_insert_select_sql(
     return ", ".join(parts)
 
 
-def _escape_libpq(value: str | None) -> str:
-    """Escape a value for a libpq connection string.
-
-    Wraps in single quotes and backslash-escapes internal single quotes and
-    backslashes, per the libpq connstring grammar:
-
-      https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNSTRING
-
-    Note this is *not* the same parser as Postgres SQL string literals — the
-    SQL parser uses ``''`` for embedded quotes and is governed by
-    ``standard_conforming_strings``; the libpq connstring parser is a
-    separate grammar that has always required ``\\'`` and ``\\\\``.
-    """
-    if value is None:
-        return "''"
-    escaped = value.replace("\\", "\\\\").replace("'", "\\'")
-    return f"'{escaped}'"
-
-
 def _sanitize_setting_value(val: str) -> str:
     """Validate a DuckDB SET value to prevent SQL injection."""
     if not _SETTING_VALUE_RE.match(val):
@@ -354,23 +336,20 @@ def connect(cfg: Config) -> duckdb.DuckDBPyConnection:
     if cfg.duckdb_memory_limit is not None:
         conn.execute(f"SET memory_limit = '{_sanitize_setting_value(cfg.duckdb_memory_limit)}'")
 
-    # Build a libpq connection string for DuckLake.
-    # The 'postgres:' prefix tells DuckLake to use the Postgres extension
-    # for metadata storage rather than a local DuckDB file.
-    # See: https://ducklake.select/docs/stable/duckdb/usage/connecting
-    pg_connstr = (
-        f"host={cfg.rds_host} port={cfg.rds_port} "
-        f"dbname={_escape_libpq(cfg.rds_database)} user={_escape_libpq(cfg.rds_username)} "
-        f"password={_escape_libpq(cfg.rds_password)}"
-    )
-    # Double single quotes for DuckDB SQL string literal — the libpq layer
-    # inside DuckLake sees the unescaped quotes after DuckDB parses the string.
-    pg_connstr_sql = pg_connstr.replace("'", "''")
-    conn.execute(f"""
-        ATTACH 'ducklake:postgres:{pg_connstr_sql}' AS lake (
-            DATA_PATH '{cfg.ducklake_data_path.replace("'", "''")}'
+    with redact_duckdb_postgres_errors(cfg.rds_password):
+        create_postgres_secret(
+            conn,
+            host=cfg.rds_host,
+            port=cfg.rds_port,
+            database=cfg.rds_database,
+            username=cfg.rds_username,
+            password=cfg.rds_password,
         )
-    """)
+        conn.execute(f"""
+            ATTACH 'ducklake:postgres:' AS lake (
+                DATA_PATH '{cfg.ducklake_data_path.replace("'", "''")}', META_SECRET '{POSTGRES_SECRET_NAME}'
+            )
+        """)
 
     log.info(
         "DuckLake connected: metadata=%s:%s/%s data=%s",
@@ -664,11 +643,8 @@ class DuckLakeSink:
     """
 
     def __init__(self, cfg: Config):
-        # Explicit guards rather than assert: `python -O` strips asserts and
-        # would forward None to connect(), producing a cryptic libpq
-        # "host=None" failure instead of a clear startup error. All fields
-        # below are read either by connect() building the Postgres
-        # connstring or by this constructor.
+        # Keep the required-field checks active under python -O so missing
+        # values fail before DuckDB can fall back to Postgres defaults.
         for name in (
             "ducklake_schema",
             "ducklake_table",
