@@ -32,6 +32,7 @@ Self-contained CLI for DuckLake catalog and storage maintenance. Designed to run
 | File lifecycle | `cleanup-all-safe` | Loop dedup + heal-orphans + cleanup-all under one advisory lock until cleanup-all exits clean |
 | File lifecycle | `fsck` | `cleanup-all-safe` + `ducklake_delete_orphaned_files` (S3-side sweep) |
 | File lifecycle | `orphans` | Delete S3-side orphaned files (no catalog row references them) |
+| File lifecycle | `sweep-landing-orphans` | Report import landing files no catalog row references; `--apply` deletes them. See [below](#sweep-landing-orphans) |
 | File lifecycle | `maintain` | `expire` + `cleanup` |
 | Catalog hygiene | `purge-orphan-stats` | Delete global-stats rows of dropped tables (they tax every commit) |
 | Catalog hygiene | `drop-orphan-inline-tables` | Drop the Postgres inlined-data tables (`ducklake_inlined_data_<table_id>_<schema_version>`) and registry rows of DuckLake tables no retained snapshot can reach. Direct libpq connection, never the DuckLake ATTACH (which a large leak makes OOM). `--batch-size` (default 500, absolute max 2000) is an upper bound: the effective size is derived at run time from the server's `max_locks_per_transaction` / `max_connections` / `max_prepared_transactions` (a quarter of the lock table's documented floor, at the 5 entries per DROP measured on PG 16/17/18 — heap + TOAST heap + TOAST index + 2 `pg_type` object locks). A stock server caps at 320; an RDS-sized `max_connections` puts the raw cap in the thousands, so the 2000 ceiling is what governs production. SQLSTATE `53200` halves the size for the rest of the run (re-growing after 10 clean batches) and is fatal after 5 attempts in one batch, deliberately. `--run-budget-s` bounds the wall clock (the run holds the maintenance advisory lock throughout) and is enforced inside a batch as well as between batches; also `--max-batches`, `--dry-run`. Non-empty orphans and unexpected names are skipped with a WARN. Remediation for the `ducklake_unreachable_inline_tables` metric |
@@ -46,6 +47,65 @@ Before deleting anything, `cleanup` and `cleanup-all` take out of the deletion q
 Every `cleanup` (skipped on `--dry-run`) and `cleanup-all` (which has no dry-run form — the CLI rejects `--dry-run`; preview with `cleanup-dry-run` for the age-gated subset or `fsck-dry-run` for the full pipeline) logs a single structured throughput line: `cleanup throughput: files_processed=N elapsed_s=T rate_obj_s=R queue_depth_after=A`. `--debug` flips DuckDB's HTTP logging and the postgres extension's `pg_debug_show_queries` back on for short-lived debugging; both are off by default because they add per-call overhead that compounds across tens of thousands of S3 deletes.
 
 If `PUSHGATEWAY_URL` is set, the script pushes `maintenance_start_time{operation}` (on start) and `maintenance_duration_seconds{operation, status}` (on completion) to a Prometheus Pushgateway, enabling Grafana annotation queries for maintenance windows.
+
+### sweep-landing-orphans
+
+Import jobs upload files to a landing prefix and then register them with `ducklake_add_data_files`. A job that dies in between, or uploads again on retry, leaves files the catalog never knew about, so no expiry or cleanup reaches them. This command finds them, and deletes them with `--apply`.
+
+```
+sweep-landing-orphans [--min-age-hours 72] [--apply] [--max-delete-objects 10000] [--max-delete-bytes 107374182400]
+                      [--manifest-out PATH_OR_S3_URI] [--from-manifest PATH_OR_S3_URI --manifest-sha256 SHA256]
+```
+
+Only these two layouts are ever considered. Files named `ducklake-*.parquet` are skipped even there, and anything else under the landing prefixes is counted and left alone:
+
+- `<data_path>_ph_imports/<schema>/<table>/<uuid>/<job>/...`
+- `<data_path><schema>/<table>/_imports/<uuid>/<job>/...`
+
+A file is a candidate when both of these hold:
+
+- It was last modified before the cutoff: `--min-age-hours` ago, or 24 hours before the oldest retained snapshot, whichever is earlier.
+- No row of `ducklake_data_file`, `ducklake_delete_file` (ended rows included) or `ducklake_files_scheduled_for_deletion` names it. A row names a file when its path ends with the file's landing path, so a different bucket spelling or an unresolved relative path still protects it.
+
+Storage is listed before the catalog is read, so a file registered in between counts as referenced.
+
+The default is a dry run. It writes a JSON manifest (`key`, `size`, `last_modified`, `etag` per file; a file in the temp directory unless `--manifest-out` is given) and prints its path, SHA-256, file count and total size. To delete exactly what was reviewed, pass that manifest and hash back:
+
+```
+just sweep-landing-orphans-dry-run 72 s3://audit-bucket/sweep.json
+just sweep-landing-orphans-from-manifest s3://audit-bucket/sweep.json <sha256>
+```
+
+`--from-manifest` deletes the listed files that still qualify. It never deletes a file the manifest does not list. Without it, `--apply` requires `--manifest-out`, and writes the manifest before the first delete.
+
+Deletes go in batches of up to 1000 keys. Before each batch, every key is checked again: its ETag and `LastModified` must be unchanged, and the catalog must still not name it. Keys that fail are logged and skipped.
+
+The run aborts without deleting anything if:
+
+- the catalog `data_path` is not `DUCKLAKE_DATA_PATH`, or that is not an `s3://` path
+- another maintenance run holds the advisory lock (`--apply` only)
+- the catalog has no snapshot
+- the catalog names landing files but storage holds none of them (the two do not describe the same lake)
+- the candidates exceed `--max-delete-objects` or `--max-delete-bytes`
+- `--manifest-out` is inside the data path, or `--from-manifest` does not match its hash, this data path or the two layouts
+
+A failed delete, or an error while deleting, stops the run; earlier batches stay deleted.
+
+After the deletes, also when one failed, `--apply` checks that every live landing file (`end_snapshot IS NULL` in `ducklake_data_file`) is still in storage. If one is missing, the run logs each missing key at ERROR, says whether this run selected it for deletion, and exits non-zero. A file that was already missing before the run fails it too.
+
+Dry runs do not take the advisory lock, so they never block other maintenance. If a cleanup runs at the same time, the manifest can list files that cleanup has just deleted; `--from-manifest` skips them.
+
+S3 access uses boto3 with the same `DUCKDB_S3_*` variables and credential rule as the rest of the script. It needs `s3:ListBucket`, `s3:GetObject` and, for `--apply`, `s3:DeleteObject`, plus `s3:PutObject` for an `s3://` manifest.
+
+With `PUSHGATEWAY_URL` set, every run pushes:
+
+| Metric | Meaning |
+|---|---|
+| `ducklake_landing_objects` | Landing files in storage |
+| `ducklake_landing_unreferenced_objects`, `ducklake_landing_unreferenced_bytes` | Candidates left at the end of the run |
+| `ducklake_landing_unreferenced_oldest_age_seconds` | Age of the oldest candidate; 0 when there are none |
+| `ducklake_landing_sweep_last_success_timestamp` | Last run that completed, dry run or not. Not pushed by an aborted run |
+| `ducklake_landing_sweep_aborted{reason}` | 1 for the reason the last run aborted (`data_path`, `lock`, `snapshot`, `self_check`, `manifest`, `cap`, `delete`, `live_missing`, `error`), else 0 |
 
 ## ducklake_maintenance.sql
 

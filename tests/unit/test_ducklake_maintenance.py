@@ -9,14 +9,19 @@ in-process duckdb with stubbed schemas or the docker-compose stack.
 """
 
 import contextlib
+import hashlib
+import io
+import json
 import logging
 import re
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import duckdb
 import ducklake_maintenance
 import psycopg
 import pytest
+from botocore.exceptions import ClientError
 
 # ---------------------------------------------------------------------------
 # Tier A — pure helpers and log shape
@@ -2597,3 +2602,576 @@ class TestInlineRunBudgetArgs:
     def test_non_positive_rejected(self, value):
         with pytest.raises(SystemExit):
             self.parser.parse_args(["drop-orphan-inline-tables", "--run-budget-s", value])
+
+
+# ---------------------------------------------------------------------------
+# sweep-landing-orphans
+# ---------------------------------------------------------------------------
+
+_LAKE = "s3://bucket/lake/"
+_RUN = "0b7c9a52-4f0e-4c57-9d0b-6a3c1f2e8d11"
+_ROOT_KEY = f"lake/_ph_imports/main/t/{_RUN}/job-1/a.parquet"
+_TABLE_KEY = f"lake/main/t/_imports/{_RUN}/job-1/part-0/b.parquet"
+_NOW = datetime(2026, 6, 10, 12, tzinfo=UTC)
+_OLD = _NOW - timedelta(days=30)
+
+
+class _FakeS3:
+    """The S3 calls the sweep makes, over a dict, two keys per listing page."""
+
+    def __init__(self, objects: dict[str, datetime]):
+        self.objects = {key: {"etag": f"etag-{key}", "at": at, "size": 10} for key, at in objects.items()}
+        self.puts: dict[str, bytes] = {}
+        self.delete_calls: list[list[str]] = []
+        self.delete_errors: list[dict] = []
+
+    def list_objects_v2(self, Bucket, Prefix, Delimiter="", ContinuationToken="0"):
+        entries = {}
+        for key, o in sorted(self.objects.items()):
+            if not key.startswith(Prefix):
+                continue
+            head, sep, _ = key.removeprefix(Prefix).partition(Delimiter or "\0")
+            entries[Prefix + head + sep if sep else key] = None if sep else o
+        start = int(ContinuationToken)
+        page = list(entries.items())[start : start + 2]
+        return {
+            "CommonPrefixes": [{"Prefix": name} for name, o in page if o is None],
+            "Contents": [
+                {"Key": name, "Size": o["size"], "LastModified": o["at"], "ETag": f'"{o["etag"]}"'}
+                for name, o in page
+                if o is not None
+            ],
+            "IsTruncated": start + 2 < len(entries),
+            "NextContinuationToken": str(start + 2),
+        }
+
+    def head_object(self, Bucket, Key):
+        if Key not in self.objects:
+            raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
+        o = self.objects[Key]
+        # The header has whole seconds, unlike the listing.
+        return {"ETag": f'"{o["etag"]}"', "LastModified": o["at"].replace(microsecond=0)}
+
+    def delete_objects(self, Bucket, Delete):
+        keys = [o["Key"] for o in Delete["Objects"]]
+        self.delete_calls.append(keys)
+        if self.delete_errors:
+            return {"Errors": self.delete_errors}
+        for key in keys:
+            del self.objects[key]
+        return {}
+
+    def put_object(self, Bucket, Key, Body, ContentType):
+        self.puts[f"s3://{Bucket}/{Key}"] = Body
+
+    def get_object(self, Bucket, Key):
+        return {"Body": io.BytesIO(self.puts[f"s3://{Bucket}/{Key}"])}
+
+
+class TestLandingSuffix:
+    @pytest.mark.parametrize(
+        "relative_key, suffix",
+        [
+            (f"_ph_imports/main/t/{_RUN}/job/a.parquet", f"_ph_imports/main/t/{_RUN}/job/a.parquet"),
+            (f"main/t/_imports/{_RUN}/job/a.parquet", f"_imports/{_RUN}/job/a.parquet"),
+            (f"main/t/_imports/{_RUN}/job/x=1/y=2/a.parquet", f"_imports/{_RUN}/job/x=1/y=2/a.parquet"),
+            (f"main/t/_imports/{_RUN.replace('-', '')}/job/a", f"_imports/{_RUN.replace('-', '')}/job/a"),
+        ],
+    )
+    def test_landing_files(self, relative_key, suffix):
+        assert ducklake_maintenance._landing_suffix(relative_key) == suffix
+
+    @pytest.mark.parametrize(
+        "relative_key",
+        [
+            "main/t/ducklake-1.parquet",
+            "main/t/a.parquet",
+            f"main/t/{_RUN}/job/a.parquet",
+            f"main/t/other/{_RUN}/job/a.parquet",
+            f"main/_imports/{_RUN}/job/a.parquet",  # no table level
+            f"x/main/t/_imports/{_RUN}/job/a.parquet",  # one level too deep
+            f"main/t/my_imports/{_RUN}/job/a.parquet",
+            f"x/_ph_imports/main/t/{_RUN}/job/a.parquet",
+            f"_ph_imports/t/{_RUN}/job/a.parquet",
+            "main/t/_imports/not-a-uuid/job/a.parquet",
+            f"main/t/_imports/{_RUN}/a.parquet",  # no job level
+            f"main/t/_imports/{_RUN}/job/",  # directory marker
+            f"main/t/_imports/{_RUN}/job//a.parquet",
+            f"main/t/_imports/{_RUN}/../a.parquet",
+            f"main/t/_imports/{_RUN}/job/ducklake-1.parquet",  # a name DuckLake gives its own files
+            f"_ph_imports/main/t/{_RUN}/job/ducklake-1-delete.parquet",
+            "",
+        ],
+    )
+    def test_everything_else_is_not(self, relative_key):
+        assert ducklake_maintenance._landing_suffix(relative_key) is None
+
+
+class TestLandingCutoff:
+    def test_min_age_governs_when_snapshots_are_newer(self):
+        assert ducklake_maintenance._landing_cutoff(_NOW, 72, _NOW) == _NOW - timedelta(hours=72)
+
+    def test_oldest_snapshot_governs_when_it_is_older(self):
+        oldest = _NOW - timedelta(days=7)
+        assert ducklake_maintenance._landing_cutoff(_NOW, 72, oldest) == oldest - timedelta(hours=24)
+
+    def test_small_min_age_cannot_pass_the_snapshot_margin(self):
+        assert ducklake_maintenance._landing_cutoff(_NOW, 1, _NOW) == _NOW - timedelta(hours=24)
+
+    def test_no_snapshot_aborts(self):
+        with pytest.raises(ducklake_maintenance._LandingAbort) as e:
+            ducklake_maintenance._landing_cutoff(_NOW, 72, None)
+        assert e.value.reason == "snapshot"
+
+
+class TestLandingMatching:
+    def _objects(self, *keys):
+        return [ducklake_maintenance._LandingObject(k, 1, _OLD, "e") for k in keys]
+
+    @pytest.mark.parametrize(
+        "reference",
+        [
+            "s3://bucket/" + _TABLE_KEY,
+            "s3a://alias/elsewhere/" + _TABLE_KEY,  # another spelling of the location
+            f"_imports/{_RUN}/job-1/part-0/b.parquet",  # relative row whose table did not resolve
+            f"main/t/_imports/{_RUN}/job-1/part-0/b.parquet",
+        ],
+    )
+    def test_any_path_ending_with_the_suffix_protects(self, reference):
+        objects = self._objects(_ROOT_KEY, _TABLE_KEY)
+        (left,) = ducklake_maintenance._unreferenced_landing(objects, {reference}, "lake/")
+        assert left.key == _ROOT_KEY
+
+    @pytest.mark.parametrize(
+        "reference",
+        [
+            f"s3://bucket/lake/main/t/_imports/{_RUN}/job-1/part-1/b.parquet",
+            f"s3://bucket/lake/main/t/_imports/{_RUN}/job-1/part-0/b.parquet.bak",
+            "b.parquet",
+        ],
+    )
+    def test_a_different_file_does_not(self, reference):
+        objects = self._objects(_TABLE_KEY)
+        assert ducklake_maintenance._unreferenced_landing(objects, {reference}, "lake/") == objects
+
+    def test_self_check_aborts_without_any_match(self):
+        with pytest.raises(ducklake_maintenance._LandingAbort) as e:
+            ducklake_maintenance._check_landing_overlap(
+                self._objects(_TABLE_KEY), {f"s3://other/_ph_imports/main/t/{_RUN}/job-9/z.parquet"}, "lake/"
+            )
+        assert e.value.reason == "self_check"
+
+    def test_self_check_aborts_when_storage_lists_nothing(self):
+        with pytest.raises(ducklake_maintenance._LandingAbort):
+            ducklake_maintenance._check_landing_overlap([], {"s3://bucket/" + _TABLE_KEY}, "lake/")
+
+    @pytest.mark.parametrize(
+        "references",
+        [
+            set(),
+            {"s3://bucket/" + _TABLE_KEY, f"s3://bucket/lake/_ph_imports/main/t/{_RUN}/gone/z.parquet"},
+            # Tables whose own name looks like a landing directory.
+            {"s3://bucket/lake/main/raw_imports/ducklake-1.parquet", "s3://bucket/lake/main/_imports/x.parquet"},
+        ],
+    )
+    def test_self_check_passes(self, references):
+        ducklake_maintenance._check_landing_overlap(self._objects(_ROOT_KEY, _TABLE_KEY), references, "lake/")
+
+
+class TestLandingListing:
+    def test_walks_both_layouts_and_counts_the_rest(self):
+        extra = f"lake/s2/t2/_imports/{_RUN}/job/c.parquet"
+        s3 = _FakeS3(
+            dict.fromkeys(
+                [
+                    _ROOT_KEY,
+                    _TABLE_KEY,
+                    extra,
+                    f"lake/_ph_imports/main/t/{_RUN}/job-1/ducklake-1.parquet",
+                    "lake/main/t/_imports/README",
+                    "lake/main/t/ducklake-1.parquet",
+                    "lake/loose.parquet",
+                    f"other/_ph_imports/main/t/{_RUN}/job/d.parquet",
+                ],
+                _OLD,
+            )
+        )
+        found, skipped = ducklake_maintenance._list_landing(s3, "bucket", "lake/")
+        assert {o.key for o in found} == {_ROOT_KEY, _TABLE_KEY, extra}
+        assert len(found) == 3
+        assert skipped == 2
+
+    def test_data_path_at_the_bucket_root(self):
+        s3 = _FakeS3({_ROOT_KEY.removeprefix("lake/"): _OLD, _TABLE_KEY.removeprefix("lake/"): _OLD})
+        found, _ = ducklake_maintenance._list_landing(s3, "bucket", "")
+        assert len(found) == 2
+
+
+class TestLandingS3Client:
+    @pytest.fixture(autouse=True)
+    def env(self, monkeypatch):
+        for name in ("ENDPOINT", "USE_SSL", "URL_STYLE", "REGION", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"):
+            monkeypatch.delenv(f"DUCKDB_S3_{name}", raising=False)
+        monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+    def test_endpoint_without_scheme_follows_use_ssl(self, monkeypatch):
+        monkeypatch.setenv("DUCKDB_S3_ENDPOINT", "minio:9000")
+        assert ducklake_maintenance._landing_s3_client().meta.endpoint_url == "https://minio:9000"
+        monkeypatch.setenv("DUCKDB_S3_USE_SSL", "false")
+        assert ducklake_maintenance._landing_s3_client().meta.endpoint_url == "http://minio:9000"
+
+    def test_half_a_key_pair_is_refused(self, monkeypatch):
+        monkeypatch.setenv("DUCKDB_S3_ACCESS_KEY_ID", "k")
+        with pytest.raises(RuntimeError, match="must be set together"):
+            ducklake_maintenance._landing_s3_client()
+
+
+class TestSweepLandingOrphans:
+    """The run through main(), with storage and the catalog queries faked."""
+
+    @pytest.fixture()
+    def sweep(self, monkeypatch, tmp_path):
+        dm = ducklake_maintenance
+        monkeypatch.setenv("DUCKLAKE_DATA_PATH", _LAKE)
+        monkeypatch.setenv("PUSHGATEWAY_URL", "http://pushgateway:9091")
+        referenced = "lake/_ph_imports/main/t/" + _RUN + "/job-1/registered.parquet"
+        fresh = "lake/_ph_imports/main/t/" + _RUN + "/job-2/fresh.parquet"
+        s3 = _FakeS3({_ROOT_KEY: _OLD, _TABLE_KEY: _OLD + timedelta(days=1), referenced: _OLD, fresh: _NOW})
+
+        class Run:
+            store = s3
+            references = {"s3://bucket/" + referenced}
+            late_references: set[str] = set()  # committed after the run's own catalog read
+            live = [["s3://bucket/" + referenced]]  # live data files, for the check after the deletes
+            catalog_data_path = _LAKE
+            oldest_snapshot = _NOW
+            pushes: list[dict] = []
+            mocks = MagicMock()
+
+            def __call__(self, *argv):
+                dm.main(["sweep-landing-orphans", *argv])
+
+            @property
+            def pushed(self):
+                return self.pushes[-1]
+
+            def manifest(self, keys=None, **header):
+                """A manifest file for `keys` as listed now; returns its --from-manifest arguments."""
+                objects, _ = dm._list_landing(s3, "bucket", "lake/")
+                chosen = [o for o in objects if keys is None or o.key in keys]
+                path = tmp_path / "manifest.json"
+                dm._write_landing_manifest(s3, str(path), _LAKE, _NOW, _NOW, chosen)
+                if header:
+                    path.write_text(json.dumps(json.loads(path.read_text()) | header))
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                return "--apply", "--from-manifest", str(path), "--manifest-sha256", digest
+
+        run = Run()
+        run.pushes = []
+
+        def execute(sql, *_):
+            result = MagicMock()
+            result.fetchall.return_value = [(run.catalog_data_path,)]
+            result.fetchone.return_value = (run.oldest_snapshot,)
+            return result
+
+        def references(_pg, _data_path, names=None):
+            return run.references | (run.late_references if names is not None else set())
+
+        def push(registry, _url):
+            run.pushes.append(
+                {(s.name, *sorted(s.labels.values())): s.value for m in registry.collect() for s in m.samples}
+            )
+
+        pg = MagicMock()
+        pg.__enter__.return_value.execute.side_effect = execute
+        for name in ("preflight_catalog", "connect", "_acquire_advisory_lock"):
+            monkeypatch.setattr(dm, name, getattr(run.mocks, name))
+        monkeypatch.setattr(dm, "_pg_direct_connect", lambda _name: pg)
+        monkeypatch.setattr(dm, "_landing_references", references)
+        monkeypatch.setattr(dm, "_live_landing_files", lambda _pg, _data_path: run.live)
+        monkeypatch.setattr(dm, "_landing_s3_client", lambda: s3)
+        monkeypatch.setattr(dm, "_utcnow", lambda: _NOW)
+        monkeypatch.setattr(dm, "_push", push)
+        return run
+
+    def _assert_aborted(self, sweep, reason, *argv):
+        with pytest.raises(ducklake_maintenance._LandingAbort) as e:
+            sweep(*argv)
+        assert e.value.reason == reason
+        assert sweep.store.delete_calls == []
+        assert sweep.pushed[("ducklake_landing_sweep_aborted", reason)] == 1
+        assert ("ducklake_landing_sweep_last_success_timestamp",) not in sweep.pushed
+
+    def test_dry_run_reports_and_deletes_nothing(self, sweep, tmp_path, capsys):
+        out = tmp_path / "m.json"
+        sweep("--manifest-out", str(out))
+
+        manifest = json.loads(out.read_text())
+        assert manifest["objects"] == [
+            {"key": _ROOT_KEY, "size": 10, "last_modified": _OLD.isoformat(), "etag": f"etag-{_ROOT_KEY}"},
+            {
+                "key": _TABLE_KEY,
+                "size": 10,
+                "last_modified": (_OLD + timedelta(days=1)).isoformat(),
+                "etag": f"etag-{_TABLE_KEY}",
+            },
+        ]
+        assert f"sha256={hashlib.sha256(out.read_bytes()).hexdigest()} objects=2 bytes=20" in capsys.readouterr().out
+        assert sweep.store.delete_calls == []
+        # Lockless, so a long dry run never blocks other maintenance.
+        sweep.mocks._acquire_advisory_lock.assert_not_called()
+        # read_only: a dry run must not let the pre-flight edit the deletion queue.
+        assert sweep.mocks.preflight_catalog.call_args.args[1] is True
+        assert sweep.pushed[("ducklake_landing_objects",)] == 4
+        assert sweep.pushed[("ducklake_landing_unreferenced_objects",)] == 2
+        assert sweep.pushed[("ducklake_landing_unreferenced_bytes",)] == 20
+        assert sweep.pushed[("ducklake_landing_unreferenced_oldest_age_seconds",)] == 30 * 86400
+        assert sweep.pushed[("ducklake_landing_sweep_last_success_timestamp",)] > 0
+        aborted = {k[1]: v for k, v in sweep.pushed.items() if k[0] == "ducklake_landing_sweep_aborted"}
+        assert aborted == dict.fromkeys(ducklake_maintenance._LANDING_ABORT_REASONS, 0)
+
+    def test_start_push_carries_no_landing_values(self, sweep, tmp_path):
+        """The push at the start of a run would otherwise zero the last run's values."""
+        sweep("--manifest-out", str(tmp_path / "m.json"))
+        assert not [k for k in sweep.pushes[0] if k[0].startswith("ducklake_landing_")]
+
+    def test_apply_deletes_the_candidates_after_writing_the_manifest(self, sweep):
+        sweep("--apply", "--manifest-out", "s3://audit/m.json")
+        assert sweep.store.delete_calls == [[_ROOT_KEY, _TABLE_KEY]]
+        sweep.mocks._acquire_advisory_lock.assert_called()
+        assert len(json.loads(sweep.store.puts["s3://audit/m.json"])["objects"]) == 2
+        assert sweep.mocks.preflight_catalog.call_args.args[1] is False
+        assert sweep.pushed[("ducklake_landing_objects",)] == 2
+        assert sweep.pushed[("ducklake_landing_unreferenced_objects",)] == 0
+        assert sweep.pushed[("ducklake_landing_unreferenced_oldest_age_seconds",)] == 0
+
+    def test_deletes_in_batches(self, sweep, monkeypatch):
+        monkeypatch.setattr(ducklake_maintenance, "_LANDING_DELETE_BATCH", 1)
+        sweep("--apply", "--manifest-out", "s3://audit/m.json")
+        assert sweep.store.delete_calls == [[_ROOT_KEY], [_TABLE_KEY]]
+
+    @pytest.mark.parametrize("cap", [("--max-delete-objects", "1"), ("--max-delete-bytes", "19")])
+    def test_cap_refuses_the_whole_run(self, sweep, cap):
+        self._assert_aborted(sweep, "cap", "--apply", "--manifest-out", "s3://audit/m.json", *cap)
+        # What was measured is still reported.
+        assert sweep.pushed[("ducklake_landing_unreferenced_objects",)] == 2
+
+    def test_caps_are_inclusive(self, sweep):
+        sweep(
+            *("--apply", "--manifest-out", "s3://audit/m.json", "--max-delete-objects", "2", "--max-delete-bytes", "20")
+        )
+        assert len(sweep.store.delete_calls) == 1
+
+    def test_data_path_mismatch_aborts(self, sweep):
+        sweep.catalog_data_path = "s3://bucket/other-lake/"
+        self._assert_aborted(sweep, "data_path", "--apply", "--manifest-out", "s3://audit/m.json")
+
+    def test_data_path_differing_only_in_the_trailing_slash_matches(self, sweep, tmp_path):
+        sweep.catalog_data_path = _LAKE.rstrip("/")
+        sweep("--manifest-out", str(tmp_path / "m.json"))
+
+    def test_local_data_path_is_refused(self, sweep, monkeypatch):
+        monkeypatch.setenv("DUCKLAKE_DATA_PATH", "/data/lake")
+        self._assert_aborted(sweep, "data_path")
+
+    def test_lock_held_elsewhere_aborts(self, sweep):
+        sweep.mocks._acquire_advisory_lock.side_effect = RuntimeError("Another maintenance session")
+        self._assert_aborted(sweep, "lock", "--apply", "--manifest-out", "s3://audit/m.json")
+
+    def test_empty_catalog_aborts(self, sweep):
+        sweep.oldest_snapshot = None
+        self._assert_aborted(sweep, "snapshot", "--apply", "--manifest-out", "s3://audit/m.json")
+
+    def test_self_check_aborts(self, sweep):
+        sweep.references = {f"s3://bucket/lake/_ph_imports/main/t/{_RUN}/job-7/elsewhere.parquet"}
+        self._assert_aborted(sweep, "self_check", "--apply", "--manifest-out", "s3://audit/m.json")
+        assert sweep.store.puts == {}
+
+    def test_only_recent_files_referenced_is_not_a_self_check_failure(self, sweep):
+        fresh = f"s3://bucket/lake/_ph_imports/main/t/{_RUN}/job-2/fresh.parquet"
+        sweep.references, sweep.live = {fresh}, [[fresh]]
+        sweep("--apply", "--manifest-out", "s3://audit/m.json")
+        assert len(sweep.store.delete_calls) == 1
+
+    def test_unexpected_error_is_reported_as_an_abort(self, sweep, monkeypatch):
+        monkeypatch.setattr(ducklake_maintenance, "_list_landing", MagicMock(side_effect=OSError("boom")))
+        with pytest.raises(OSError):
+            sweep()
+        assert sweep.pushed[("ducklake_landing_sweep_aborted", "error")] == 1
+        assert ("ducklake_landing_unreferenced_objects",) not in sweep.pushed
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "s3://bucket/lake/manifests/m.json",
+            "s3://bucket/x/../lake/m.json",
+            "s3://audit/",
+            "s3://audit//m.json",
+            "gs://audit/m.json",
+        ],
+    )
+    def test_manifest_target_refused(self, sweep, target):
+        self._assert_aborted(sweep, "manifest", "--apply", "--manifest-out", target)
+        assert sweep.store.puts == {}
+
+    def test_from_manifest_deletes_only_what_it_lists(self, sweep):
+        sweep(*sweep.manifest([_TABLE_KEY]))
+        assert sweep.store.delete_calls == [[_TABLE_KEY]]
+        assert sweep.pushed[("ducklake_landing_unreferenced_objects",)] == 1
+
+    def test_from_manifest_cannot_widen_the_run(self, sweep):
+        """The manifest also lists the registered and the fresh file; neither qualifies."""
+        sweep(*sweep.manifest())
+        assert sweep.store.delete_calls == [[_ROOT_KEY, _TABLE_KEY]]
+
+    def test_from_manifest_sha256_mismatch_aborts(self, sweep):
+        argv = sweep.manifest()
+        self._assert_aborted(sweep, "manifest", *argv[:-1], "0" * 64)
+
+    def test_from_manifest_skips_an_object_rewritten_since(self, sweep):
+        argv = sweep.manifest([_ROOT_KEY, _TABLE_KEY])
+        sweep.store.objects[_ROOT_KEY]["etag"] = "rewritten"
+        sweep(*argv)
+        assert sweep.store.delete_calls == [[_TABLE_KEY]]
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            {"data_path": "s3://bucket/other/"},
+            {"tool": "list-droppable-partitions"},
+            {"manifest_version": 2},
+            {"objects": [{"key": _ROOT_KEY}]},
+            {"objects": None},
+            {
+                "objects": [
+                    {
+                        "key": "lake/main/t/ducklake-1.parquet",
+                        "size": 1,
+                        "last_modified": "2026-01-01T00:00:00+00:00",
+                        "etag": "e",
+                    }
+                ]
+            },
+            {"objects": [{"key": _ROOT_KEY, "size": 1, "last_modified": "2026-01-01T00:00:00", "etag": "e"}]},
+        ],
+    )
+    def test_from_manifest_with_unexpected_content_aborts(self, sweep, header):
+        self._assert_aborted(sweep, "manifest", *sweep.manifest(**header))
+
+    def test_batch_check_skips_a_newly_referenced_key(self, sweep, caplog):
+        sweep.late_references = {"s3://bucket/" + _ROOT_KEY}
+        sweep(*sweep.manifest())
+        assert sweep.store.delete_calls == [[_TABLE_KEY]]
+        assert f"referenced since it was listed, not deleted: {_ROOT_KEY}" in caplog.text
+
+    def test_batch_check_skips_changed_and_missing_keys(self, sweep, caplog, monkeypatch):
+        third = f"lake/main/t/_imports/{_RUN}/job-1/part-0/c.parquet"
+        sweep.store.objects[third] = {"etag": "c", "at": _OLD, "size": 10}
+        argv = sweep.manifest()
+        head = sweep.store.head_object
+
+        def head_after_change(Bucket, Key):
+            if Key == _ROOT_KEY:
+                return head(Bucket=Bucket, Key=Key) | {"ETag": '"rewritten"'}
+            if Key == _TABLE_KEY:
+                return head(Bucket=Bucket, Key="gone")
+            return head(Bucket=Bucket, Key=Key)
+
+        monkeypatch.setattr(sweep.store, "head_object", head_after_change)
+        sweep(*argv)
+        assert sweep.store.delete_calls == [[third]]
+        assert f"changed since it was listed, not deleted: {_ROOT_KEY}" in caplog.text
+        assert f"missing since it was listed, not deleted: {_TABLE_KEY}" in caplog.text
+
+    def test_same_etag_with_a_newer_last_modified_is_changed(self):
+        listed = ducklake_maintenance._LandingObject("k", 1, _OLD + timedelta(milliseconds=5), "e")
+        assert listed.same_version('"e"', _OLD)
+        assert not listed.same_version('"e"', _OLD + timedelta(seconds=1))
+
+    def test_failed_delete_stops_the_run(self, sweep, monkeypatch):
+        monkeypatch.setattr(ducklake_maintenance, "_LANDING_DELETE_BATCH", 1)
+        sweep.store.delete_errors = [{"Key": _ROOT_KEY, "Code": "AccessDenied"}]
+        with pytest.raises(ducklake_maintenance._LandingAbort) as e:
+            sweep("--apply", "--manifest-out", "s3://audit/m.json")
+        assert e.value.reason == "delete"
+        assert len(sweep.store.delete_calls) == 1
+
+    def _assert_live_missing(self, sweep, *argv):
+        with pytest.raises(ducklake_maintenance._LandingAbort) as e:
+            sweep(*(argv or ("--apply", "--manifest-out", "s3://audit/m.json")))
+        assert e.value.reason == "live_missing"
+        assert sweep.pushed[("ducklake_landing_sweep_aborted", "live_missing")] == 1
+        assert ("ducklake_landing_sweep_last_success_timestamp",) not in sweep.pushed
+
+    def test_live_file_already_missing_fails_the_run_after_the_deletes(self, sweep, caplog):
+        lost = f"lake/_ph_imports/main/t/{_RUN}/job-1/lost.parquet"
+        sweep.live = [*sweep.live, ["s3://bucket/" + lost]]
+        self._assert_live_missing(sweep)
+        assert sweep.store.delete_calls == [[_ROOT_KEY, _TABLE_KEY]]
+        assert [r.getMessage() for r in caplog.records if "live data file is missing" in r.getMessage()] == [
+            "sweep-landing-orphans: live data file is missing from storage "
+            f"(selected for deletion by this run: False): {lost}"
+        ]
+
+    def test_live_file_this_run_deleted_is_named_as_such(self, sweep, caplog):
+        sweep.live = [["s3://bucket/" + _ROOT_KEY], ["s3://bucket/" + _TABLE_KEY]]
+        self._assert_live_missing(sweep)
+        assert f"(selected for deletion by this run: True): {_ROOT_KEY}" in caplog.text
+        assert f"(selected for deletion by this run: True): {_TABLE_KEY}" in caplog.text
+
+    def test_live_files_are_checked_after_a_failed_delete_too(self, sweep):
+        sweep.store.delete_errors = [{"Key": _ROOT_KEY, "Code": "AccessDenied"}]
+        sweep.live = [[f"s3://bucket/lake/_ph_imports/main/t/{_RUN}/job-1/lost.parquet"]]
+        self._assert_live_missing(sweep)
+
+    def test_live_path_that_did_not_resolve_counts_as_missing(self, sweep):
+        sweep.live = [[f"_imports/{_RUN}/job-1/part-0/b.parquet"]]
+        self._assert_live_missing(sweep)
+
+    def test_live_file_the_listing_leaves_out_is_looked_up_by_key(self, sweep):
+        native = f"lake/main/t/_imports/{_RUN}/job-1/ducklake-1.parquet"
+        sweep.store.objects[native] = {"etag": "n", "at": _OLD, "size": 10}
+        sweep.live = [["s3://bucket/" + native]]
+        sweep("--apply", "--manifest-out", "s3://audit/m.json")
+        assert sweep.pushed[("ducklake_landing_sweep_last_success_timestamp",)] > 0
+
+    def test_one_existing_candidate_path_is_enough(self, sweep):
+        """A relative path resolves once per version of its table's path."""
+        sweep.live = [[f"s3://bucket/lake/main/old/_imports/{_RUN}/job-1/x.parquet", *sweep.live[0]]]
+        sweep("--apply", "--manifest-out", "s3://audit/m.json")
+        assert sweep.pushed[("ducklake_landing_sweep_aborted", "live_missing")] == 0
+
+    def test_storage_error_during_the_live_check_fails_the_run(self, sweep, monkeypatch):
+        """Not being allowed to look is not the same as the file being there."""
+        denied = ClientError({"Error": {"Code": "403"}}, "HeadObject")
+        sweep.live = [[f"s3://bucket/lake/_ph_imports/main/t/{_RUN}/job-1/x.parquet"]]
+        monkeypatch.setattr(sweep.store, "head_object", MagicMock(side_effect=denied))
+        with pytest.raises(ClientError):
+            sweep(*sweep.manifest([]))
+        assert sweep.pushed[("ducklake_landing_sweep_aborted", "error")] == 1
+
+    def test_dry_run_does_not_check_live_files(self, sweep, tmp_path):
+        sweep.live = [[f"s3://bucket/lake/_ph_imports/main/t/{_RUN}/job-1/lost.parquet"]]
+        sweep("--manifest-out", str(tmp_path / "m.json"))
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--apply"],
+            ["--from-manifest", "m.json", "--manifest-sha256", "0"],
+            ["--apply", "--from-manifest", "m.json"],
+            ["--apply", "--manifest-out", "m.json", "--manifest-sha256", "0"],
+            ["--apply", "--from-manifest", "m.json", "--manifest-sha256", "0", "--manifest-out", "n.json"],
+            ["--min-age-hours", "0"],
+        ],
+    )
+    def test_argument_combinations_refused(self, sweep, argv):
+        with pytest.raises(SystemExit):
+            sweep(*argv)
+        sweep.mocks.connect.assert_not_called()
+
+    def test_defaults(self):
+        args = ducklake_maintenance.build_parser().parse_args(["sweep-landing-orphans"])
+        assert (args.apply, args.min_age_hours) == (False, 72)
+        assert (args.max_delete_objects, args.max_delete_bytes) == (10_000, 100 * 1024**3)

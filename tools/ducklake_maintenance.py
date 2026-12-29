@@ -30,16 +30,19 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import logging
 import os
 import random
 import re
 import sys
+import tempfile
 import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
@@ -4596,6 +4599,608 @@ def _is_retryable_inline_error(exc: BaseException) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# sweep-landing-orphans: import files no catalog row references
+# ---------------------------------------------------------------------------
+# Import jobs upload files to a landing prefix under the data path and then
+# register them with ducklake_add_data_files. A job that dies in between, or
+# that uploads again on retry, leaves files the catalog never knew about, so no
+# expiry or cleanup ever reaches them.
+#
+# `orphans` (ducklake_delete_orphaned_files) covers the whole data path. This
+# op looks at the two landing layouts only and never lists anything else as a
+# candidate:
+#
+#   <data_path>_ph_imports/<schema>/<table>/<uuid>/<job>/...
+#   <data_path><schema>/<table>/_imports/<uuid>/<job>/...
+#
+# The order is what makes it safe: storage is listed BEFORE the catalog is
+# read, so a file registered in between is seen as referenced. Every check that
+# cannot be answered aborts the run without deleting.
+#
+# S3 goes through boto3, not DuckDB: DuckDB cannot return ETags or delete by
+# key, and connect() locks its session down.
+
+_LANDING_ROOT = "_ph_imports"
+_LANDING_DIR = "_imports"
+_LANDING_TAIL = r"[0-9a-fA-F]{8}-?(?:[0-9a-fA-F]{4}-?){3}[0-9a-fA-F]{12}/[^/]+/(?:[^/]+/)*[^/]+"
+# A key relative to the data path; used with fullmatch().
+_LANDING_KEY_RE = re.compile(
+    rf"(?P<root>{_LANDING_ROOT}/[^/]+/[^/]+/{_LANDING_TAIL})|[^/]+/[^/]+/(?P<table>{_LANDING_DIR}/{_LANDING_TAIL})"
+)
+# The same shapes at the end of any catalog path, whatever comes before them.
+_LANDING_REF_RE = re.compile(rf"(?:^|/)(?:{_LANDING_ROOT}/[^/]+/[^/]+|{_LANDING_DIR})/{_LANDING_TAIL}\Z")
+# Every position where a landing suffix can start (zero-width, so the
+# `_imports/` inside `_ph_imports/` counts too).
+_LANDING_MARKER_RE = re.compile(rf"(?={_LANDING_ROOT}/|{_LANDING_DIR}/)")
+# Files DuckLake names itself (data and delete files). Never a candidate.
+_NATIVE_FILE_RE = re.compile(r"(?:^|/)ducklake-[^/]*\.parquet\Z")
+
+_LANDING_SNAPSHOT_MARGIN = timedelta(hours=24)
+_LANDING_MIN_AGE_HOURS = 72
+_LANDING_MAX_DELETE_OBJECTS = 10_000
+_LANDING_MAX_DELETE_BYTES = 100 * 1024**3
+_LANDING_DELETE_BATCH = 1000  # the DeleteObjects limit
+_LANDING_HEAD_WORKERS = 16
+_LANDING_MANIFEST_TOOL = "sweep-landing-orphans"
+_LANDING_MANIFEST_VERSION = 1
+_LANDING_ABORT_REASONS = (
+    "data_path",
+    "lock",
+    "snapshot",
+    "self_check",
+    "manifest",
+    "cap",
+    "delete",
+    "live_missing",
+    "error",
+)
+
+
+class _LandingAbort(RuntimeError):
+    """A safety check failed. `reason` is the label on ducklake_landing_sweep_aborted."""
+
+    def __init__(self, reason: str, message: str):
+        super().__init__(f"sweep-landing-orphans: {message}")
+        self.reason = reason
+
+
+@dataclass(frozen=True, slots=True)
+class _LandingObject:
+    key: str
+    size: int
+    last_modified: datetime
+    etag: str
+
+    def same_version(self, etag: str, last_modified: datetime) -> bool:
+        # Whole seconds: a listing can carry milliseconds, HeadObject never does.
+        return self.etag == etag.strip('"') and int(self.last_modified.timestamp()) == int(last_modified.timestamp())
+
+
+@dataclass
+class _LandingState:
+    """What the run knows about the lake, for the gauges. None until it has been measured."""
+
+    objects: int | None = None
+    # Unreferenced and older than the cutoff, by key. Shrinks as --apply deletes.
+    unreferenced: dict[str, _LandingObject] | None = None
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def _split_s3_uri(uri: str) -> tuple[str, str]:
+    """`s3://bucket/key` -> (bucket, key)."""
+    bucket, _, key = uri.removeprefix("s3://").partition("/")
+    if not uri.startswith("s3://") or not bucket:
+        raise ValueError(f"not an s3:// URI: {uri!r}")
+    return bucket, key
+
+
+def _landing_s3_client():
+    """An S3 client from the DUCKDB_S3_* variables connect() reads, with the same credential rule."""
+    # Imported here: no other maintenance op needs boto3.
+    import boto3
+    from botocore.config import Config
+
+    key = os.environ.get("DUCKDB_S3_ACCESS_KEY_ID") or None
+    secret = os.environ.get("DUCKDB_S3_SECRET_ACCESS_KEY") or None
+    if bool(key) != bool(secret):
+        raise RuntimeError("DUCKDB_S3_ACCESS_KEY_ID and DUCKDB_S3_SECRET_ACCESS_KEY must be set together")
+    endpoint = os.environ.get("DUCKDB_S3_ENDPOINT") or None
+    if endpoint and "://" not in endpoint:
+        scheme = "http" if os.environ.get("DUCKDB_S3_USE_SSL", "true").lower() == "false" else "https"
+        endpoint = f"{scheme}://{endpoint}"
+    return boto3.client(
+        "s3",
+        region_name=os.environ.get("DUCKDB_S3_REGION") or "us-east-1",
+        endpoint_url=endpoint,
+        # Both None = boto3's own credential chain.
+        aws_access_key_id=key,
+        aws_secret_access_key=secret,
+        config=Config(
+            retries={"mode": "standard", "max_attempts": 5},
+            max_pool_connections=_LANDING_HEAD_WORKERS,
+            s3={"addressing_style": "path" if os.environ.get("DUCKDB_S3_URL_STYLE") == "path" else "virtual"},
+        ),
+    )
+
+
+def _landing_suffix(relative_key: str) -> str | None:
+    """The part of a landing key from its landing directory on, or None if the key is not a landing file.
+
+    `relative_key` is relative to the data path.
+    """
+    m = _LANDING_KEY_RE.fullmatch(relative_key)
+    if not m or _NATIVE_FILE_RE.search(relative_key) or not {".", ".."}.isdisjoint(relative_key.split("/")):
+        return None
+    return m["root"] or m["table"]
+
+
+def _landing_suffixes(path: str) -> set[str]:
+    """Every string a landing suffix must equal for `path` to end with it."""
+    return {path[m.start() :] for m in _LANDING_MARKER_RE.finditer(path)}
+
+
+def _landing_cutoff(now: datetime, min_age_hours: int, oldest_snapshot: datetime | None) -> datetime:
+    """Only objects last modified before this may be deleted."""
+    if oldest_snapshot is None:
+        raise _LandingAbort("snapshot", "the catalog has no snapshot, so no safe cutoff exists; refusing to run")
+    return min(now - timedelta(hours=min_age_hours), oldest_snapshot - _LANDING_SNAPSHOT_MARGIN)
+
+
+def _s3_pages(s3, bucket: str, prefix: str, delimiter: str = ""):
+    """Every ListObjectsV2 page under `prefix`."""
+    request = {"Bucket": bucket, "Prefix": prefix}
+    if delimiter:
+        request["Delimiter"] = delimiter
+    while True:
+        page = s3.list_objects_v2(**request)
+        yield page
+        if not page.get("IsTruncated"):
+            return
+        request["ContinuationToken"] = page["NextContinuationToken"]
+
+
+def _s3_children(s3, bucket: str, prefix: str) -> list[str]:
+    """The "directories" directly under `prefix`, as full prefixes."""
+    return [p["Prefix"] for page in _s3_pages(s3, bucket, prefix, "/") for p in page.get("CommonPrefixes", [])]
+
+
+def _list_landing(s3, bucket: str, prefix: str) -> tuple[list[_LandingObject], int]:
+    """Landing files under the data path, any age, and how many other objects the landing prefixes hold.
+
+    `<schema>/<table>/` is walked with a delimiter, so table data is never listed.
+    """
+    root = f"{prefix}{_LANDING_ROOT}/"
+    landing_prefixes = [root]
+    for schema in _s3_children(s3, bucket, prefix):
+        if schema != root:
+            landing_prefixes += [f"{table}{_LANDING_DIR}/" for table in _s3_children(s3, bucket, schema)]
+    found: list[_LandingObject] = []
+    skipped = 0
+    for landing_prefix in landing_prefixes:
+        for page in _s3_pages(s3, bucket, landing_prefix):
+            for o in page.get("Contents", []):
+                if _landing_suffix(o["Key"].removeprefix(prefix)) is None:
+                    skipped += 1
+                else:
+                    found.append(_LandingObject(o["Key"], o["Size"], o["LastModified"], o["ETag"].strip('"')))
+    return found, skipped
+
+
+def _landing_references(pg: psycopg.Connection, data_path: str, names: list[str] | None = None) -> set[str]:
+    """Every catalog path that could name a landing file, as stored and resolved to absolute.
+
+    All rows of ducklake_data_file and ducklake_delete_file, ended ones
+    included, plus the deletion queue: ended rows are still read by time
+    travel, and queued files belong to cleanup. The stored form is kept because
+    a relative row whose table is gone does not resolve.
+
+    `names` limits the result to paths with one of these file names.
+    """
+    s = PG_CATALOG_SCHEMA
+    by_name = (
+        "AND (reverse(split_part(reverse(path), '/', 1)) = ANY(%(names)s) "
+        "  OR reverse(split_part(reverse(abs), '/', 1)) = ANY(%(names)s))"
+        if names is not None
+        else ""
+    )
+    rows = pg.execute(
+        f"WITH dp AS (SELECT %(data_path)s::text AS data_path), {_table_paths_cte()}, "
+        f"ref AS ("
+        f"  SELECT d.path, CASE WHEN d.path_is_relative THEN tp.tpath || d.path ELSE d.path END AS abs "
+        f"  FROM {s}.ducklake_data_file d LEFT JOIN tp USING (table_id) "
+        f"  UNION ALL "
+        f"  SELECT d.path, CASE WHEN d.path_is_relative THEN tp.tpath || d.path ELSE d.path END "
+        f"  FROM {s}.ducklake_delete_file d LEFT JOIN tp USING (table_id) "
+        f"  UNION ALL "
+        f"  SELECT q.path, CASE WHEN q.path_is_relative THEN dp.data_path || q.path ELSE q.path END "
+        f"  FROM {s}.ducklake_files_scheduled_for_deletion q, dp) "
+        # `_imports/` is also the end of `_ph_imports/`, so one test covers both layouts.
+        f"SELECT DISTINCT path, abs FROM ref "
+        f"WHERE (strpos(path, %(marker)s) > 0 OR strpos(abs, %(marker)s) > 0) {by_name}",
+        {"data_path": data_path, "marker": f"{_LANDING_DIR}/", "names": names},
+    ).fetchall()
+    return {path for row in rows for path in row if path}
+
+
+def _unreferenced_landing(objects: list[_LandingObject], references: set[str], prefix: str) -> list[_LandingObject]:
+    """The objects no reference names.
+
+    A key counts as referenced when a catalog path ends with its landing
+    suffix, not only when the paths are equal, so another spelling of the same
+    location (scheme, bucket alias, unresolved relative path) still protects it.
+    """
+    protected = {suffix for path in references for suffix in _landing_suffixes(path)}
+    return [o for o in objects if _landing_suffix(o.key.removeprefix(prefix)) not in protected]
+
+
+def _check_landing_overlap(objects: list[_LandingObject], references: set[str], prefix: str) -> None:
+    """Abort when the catalog names landing files and storage holds none of them.
+
+    That means the two do not describe the same lake or the paths do not
+    compare, and then every file looks unreferenced. Objects of any age count,
+    so a lake whose landing files are all recent passes.
+    """
+    named = [p for p in references if _LANDING_REF_RE.search(p) and not _NATIVE_FILE_RE.search(p)]
+    if not named:
+        return
+    listed = {_landing_suffix(o.key.removeprefix(prefix)) for o in objects}
+    if all(listed.isdisjoint(_landing_suffixes(path)) for path in named):
+        raise _LandingAbort(
+            "self_check",
+            f"the catalog references landing files ({len(named)} paths) but none of them is among the "
+            f"{len(objects)} listed; refusing to treat any file as unreferenced",
+        )
+
+
+def _check_catalog_data_path(pg: psycopg.Connection, data_path: str) -> None:
+    rows = pg.execute(
+        f"SELECT value FROM {PG_CATALOG_SCHEMA}.ducklake_metadata WHERE key = 'data_path' AND scope IS NULL"
+    ).fetchall()
+    if len(rows) != 1 or not rows[0][0] or _as_directory(rows[0][0]) != data_path:
+        raise _LandingAbort(
+            "data_path", f"the catalog data_path is {[r[0] for r in rows]}, DUCKLAKE_DATA_PATH is {data_path!r}"
+        )
+
+
+def _check_manifest_target(target: str, data_path: str) -> None:
+    """Refuse a manifest the lake itself could list, reference or clean up."""
+    if "://" not in target:
+        return  # a local file; the data path is always s3:// here
+    try:
+        _, key = _split_s3_uri(target)
+    except ValueError as e:
+        raise _LandingAbort("manifest", f"--manifest-out: {e}") from e
+    if not {"", ".", ".."}.isdisjoint(key.split("/")):
+        raise _LandingAbort("manifest", f"--manifest-out {target!r} is not a plain object key")
+    if target.startswith(data_path):
+        raise _LandingAbort("manifest", f"--manifest-out {target!r} is inside the data path {data_path!r}")
+
+
+def _write_landing_manifest(
+    s3, target: str, data_path: str, cutoff: datetime, now: datetime, objects: list[_LandingObject]
+) -> str:
+    """Write the manifest to a local path or s3:// URI; return the SHA-256 of its bytes."""
+    manifest = {
+        "tool": _LANDING_MANIFEST_TOOL,
+        "manifest_version": _LANDING_MANIFEST_VERSION,
+        "data_path": data_path,
+        "cutoff": cutoff.isoformat(),
+        "generated_at": now.isoformat(),
+        "object_count": len(objects),
+        "total_bytes": sum(o.size for o in objects),
+        "objects": [
+            {"key": o.key, "size": o.size, "last_modified": o.last_modified.isoformat(), "etag": o.etag}
+            for o in objects
+        ],
+    }
+    body = (json.dumps(manifest, indent=1) + "\n").encode()
+    if "://" in target:
+        bucket, key = _split_s3_uri(target)
+        s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType="application/json")
+    else:
+        # Atomic: a reader never sees half a manifest.
+        tmp = Path(f"{target}.tmp")
+        tmp.write_bytes(body)
+        os.replace(tmp, target)
+    return hashlib.sha256(body).hexdigest()
+
+
+def _load_landing_manifest(s3, source: str, sha256: str, data_path: str) -> list[_LandingObject]:
+    """Read a manifest this op wrote for this data path. Anything unexpected aborts.
+
+    A manifest only narrows what is deleted, but its keys are still held to
+    the landing layouts, so a hand-edited one cannot name another file.
+    """
+    if "://" in source:
+        bucket, key = _split_s3_uri(source)
+        body = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+    else:
+        body = Path(source).read_bytes()
+    actual = hashlib.sha256(body).hexdigest()
+    if actual != sha256.strip().lower():
+        raise _LandingAbort("manifest", f"{source!r} has SHA-256 {actual}, --manifest-sha256 is {sha256!r}")
+    prefix = _split_s3_uri(data_path)[1]
+    try:
+        manifest = json.loads(body)
+        header = (manifest["tool"], manifest["manifest_version"], manifest["data_path"])
+        objects = [
+            _LandingObject(str(o["key"]), int(o["size"]), datetime.fromisoformat(o["last_modified"]), str(o["etag"]))
+            for o in manifest["objects"]
+        ]
+    except (ValueError, KeyError, TypeError) as e:
+        raise _LandingAbort("manifest", f"{source!r} is not a valid manifest: {e!r}") from e
+    if header != (_LANDING_MANIFEST_TOOL, _LANDING_MANIFEST_VERSION, data_path):
+        raise _LandingAbort("manifest", f"{source!r} is for {header}, not for this tool version and {data_path!r}")
+    for o in objects:
+        if not o.key.startswith(prefix) or _landing_suffix(o.key.removeprefix(prefix)) is None:
+            raise _LandingAbort("manifest", f"{source!r} names {o.key!r}, which is not a landing file")
+        if o.last_modified.tzinfo is None:
+            raise _LandingAbort("manifest", f"{source!r} has a last_modified without a time zone for {o.key!r}")
+    return objects
+
+
+def _s3_head(s3, bucket: str, key: str) -> dict | None:
+    """HeadObject, or None if the object does not exist. Any other failure raises."""
+    from botocore.exceptions import ClientError
+
+    try:
+        return s3.head_object(Bucket=bucket, Key=key)
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+            return None
+        raise
+
+
+def _head_landing_object(s3, bucket: str, expected: _LandingObject) -> str:
+    """Compare the object with the version that was listed: "ok", "changed" or "missing"."""
+    head = _s3_head(s3, bucket, expected.key)
+    if head is None:
+        return "missing"
+    return "ok" if expected.same_version(head["ETag"], head["LastModified"]) else "changed"
+
+
+def _delete_landing_batch(
+    s3, pg: psycopg.Connection, bucket: str, prefix: str, data_path: str, batch: list[_LandingObject]
+) -> dict[str, list[str]]:
+    """Re-check one batch against storage and the catalog, then delete what still qualifies.
+
+    Returns the batch's keys by outcome. The catalog check runs last, right
+    before the delete, and on its own statement snapshot: the run's
+    repeatable-read transaction cannot see files registered after it began.
+    """
+    with ThreadPoolExecutor(max_workers=_LANDING_HEAD_WORKERS) as pool:
+        heads = list(pool.map(lambda o: _head_landing_object(s3, bucket, o), batch))
+    unchanged = [o for o, head in zip(batch, heads, strict=True) if head == "ok"]
+    names = sorted({o.key.rsplit("/", 1)[-1] for o in unchanged})
+    doomed = _unreferenced_landing(unchanged, _landing_references(pg, data_path, names), prefix)
+    keys = {o.key for o in doomed}
+    outcome = {
+        "deleted": [o.key for o in doomed],
+        "referenced": [o.key for o in unchanged if o.key not in keys],
+        "changed": [o.key for o, head in zip(batch, heads, strict=True) if head == "changed"],
+        "missing": [o.key for o, head in zip(batch, heads, strict=True) if head == "missing"],
+    }
+    for why in ("referenced", "changed", "missing"):
+        for key in outcome[why]:
+            log.warning("sweep-landing-orphans: %s since it was listed, not deleted: %s", why, key)
+    if doomed:
+        response = s3.delete_objects(
+            Bucket=bucket, Delete={"Objects": [{"Key": key} for key in outcome["deleted"]], "Quiet": True}
+        )
+        errors = response.get("Errors", [])
+        if errors:
+            raise _LandingAbort("delete", f"{len(errors)} of {len(doomed)} deletes failed; first: {errors[0]}")
+    return outcome
+
+
+def _live_landing_files(pg: psycopg.Connection, data_path: str) -> list[list[str]]:
+    """The paths of every live data file in a landing layout, one list per file.
+
+    A relative path gives one candidate per version of its table's path. An
+    unresolved one stays as stored, so it counts as missing, not as checked.
+    """
+    rows = pg.execute(
+        f"WITH dp AS (SELECT %(data_path)s::text AS data_path), {_table_paths_cte()}, "
+        f"live AS (SELECT d.data_file_id, "
+        f"  COALESCE(CASE WHEN d.path_is_relative THEN tp.tpath || d.path ELSE d.path END, d.path) AS path "
+        f"  FROM {PG_CATALOG_SCHEMA}.ducklake_data_file d LEFT JOIN tp USING (table_id) "
+        f"  WHERE d.end_snapshot IS NULL) "
+        f"SELECT array_agg(DISTINCT path) FROM live WHERE strpos(path, %(marker)s) > 0 GROUP BY data_file_id",
+        {"data_path": data_path, "marker": f"{_LANDING_DIR}/"},
+    ).fetchall()
+    return [paths for (paths,) in rows if any(_LANDING_REF_RE.search(p) for p in paths)]
+
+
+def _verify_live_landing_files(
+    s3, pg: psycopg.Connection, bucket: str, prefix: str, data_path: str, candidates: set[str]
+) -> None:
+    """Abort if storage lacks a landing file that a live catalog row needs.
+
+    Runs right after the deletes: a table nobody queries would otherwise hide a
+    lost file for as long as nobody reads it. The catalog is read before the
+    listing, because files are uploaded before they are registered.
+    """
+    live = _live_landing_files(pg, data_path)
+    present = {o.key for o in _list_landing(s3, bucket, prefix)[0]}
+    uri = f"s3://{bucket}/"
+
+    def lost(paths: list[str]) -> bool:
+        return all(not p.startswith(uri) or _s3_head(s3, bucket, p.removeprefix(uri)) is None for p in paths)
+
+    # The listing leaves out some names (ducklake-*.parquet), so what it does not show is asked for by key.
+    unlisted = [paths for paths in live if present.isdisjoint(p.removeprefix(uri) for p in paths)]
+    with ThreadPoolExecutor(max_workers=_LANDING_HEAD_WORKERS) as pool:
+        verdicts = list(pool.map(lost, unlisted))
+    missing = sorted(
+        {p.removeprefix(uri) for paths, gone in zip(unlisted, verdicts, strict=True) if gone for p in paths}
+    )
+    for key in missing:
+        log.error(
+            "sweep-landing-orphans: live data file is missing from storage (selected for deletion by this run: %s): %s",
+            key in candidates,
+            key,
+        )
+    if missing:
+        raise _LandingAbort(
+            "live_missing", f"{len(missing)} live landing file(s) are missing from storage; first: {missing[0]}"
+        )
+    log.info("sweep-landing-orphans: all %d live landing files are in storage", len(live))
+
+
+def _lock_landing_sweep(conn: duckdb.DuckDBPyConnection) -> None:
+    try:
+        _acquire_advisory_lock(conn)
+    except RuntimeError as e:
+        raise _LandingAbort("lock", str(e)) from e
+
+
+def sweep_landing_orphans(conn: duckdb.DuckDBPyConnection, args: argparse.Namespace, state: _LandingState) -> None:
+    """Report landing files no catalog row references; with --apply, delete them.
+
+    With --from-manifest the run deletes the files that are in the manifest AND
+    still qualify now, so a manifest can only narrow a run, never widen it.
+    """
+    data_path = _as_directory(_require("DUCKLAKE_DATA_PATH"))
+    try:
+        bucket, prefix = _split_s3_uri(data_path)
+    except ValueError as e:
+        raise _LandingAbort("data_path", f"DUCKLAKE_DATA_PATH: {e}") from e
+    now = _utcnow()
+    manifest_out = args.manifest_out or f"{tempfile.gettempdir()}/landing-orphans-{now:%Y%m%dT%H%M%SZ}.json"
+    _check_manifest_target(manifest_out, data_path)
+    s3 = _landing_s3_client()
+    approved = (
+        _load_landing_manifest(s3, args.from_manifest, args.manifest_sha256, data_path) if args.from_manifest else None
+    )
+
+    if args.apply:
+        _lock_landing_sweep(conn)
+    with _pg_direct_connect("millpond-sweep-landing-orphans") as pg:
+        _check_catalog_data_path(pg, data_path)
+        listed, skipped = _list_landing(s3, bucket, prefix)
+        with pg.transaction():
+            pg.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            oldest = pg.execute(
+                f"SELECT MIN(snapshot_time)::timestamptz FROM {PG_CATALOG_SCHEMA}.ducklake_snapshot"
+            ).fetchone()[0]
+            references = _landing_references(pg, data_path)
+        cutoff = _landing_cutoff(now, args.min_age_hours, oldest)
+        _check_landing_overlap(listed, references, prefix)
+        unreferenced = _unreferenced_landing(listed, references, prefix)
+        candidates = sorted((o for o in unreferenced if o.last_modified < cutoff), key=lambda o: o.key)
+        state.objects = len(listed)
+        state.unreferenced = {o.key: o for o in candidates}
+        log.info(
+            "sweep-landing-orphans: cutoff=%s oldest_snapshot=%s landing_objects=%d referenced=%d too_recent=%d "
+            "unreferenced=%d unreferenced_bytes=%d skipped_other_keys=%d (apply=%s)",
+            cutoff.isoformat(),
+            oldest.isoformat(),
+            len(listed),
+            len(listed) - len(unreferenced),
+            len(unreferenced) - len(candidates),
+            len(candidates),
+            sum(o.size for o in candidates),
+            skipped,
+            args.apply,
+        )
+
+        if approved is not None:
+            stale = [
+                o.key
+                for o in approved
+                if o.key not in state.unreferenced
+                or not o.same_version(state.unreferenced[o.key].etag, state.unreferenced[o.key].last_modified)
+            ]
+            for key in stale:
+                log.warning("sweep-landing-orphans: in the manifest but no longer qualifies, not deleted: %s", key)
+            keep = {o.key for o in approved}.difference(stale)
+            candidates = [o for o in candidates if o.key in keep]
+
+        total_bytes = sum(o.size for o in candidates)
+        over_cap = len(candidates) > args.max_delete_objects or total_bytes > args.max_delete_bytes
+        cap_message = (
+            f"{len(candidates)} objects / {total_bytes} bytes exceed --max-delete-objects {args.max_delete_objects} "
+            f"or --max-delete-bytes {args.max_delete_bytes}"
+        )
+        if args.from_manifest:
+            print(f"manifest={args.from_manifest} objects={len(candidates)} bytes={total_bytes}")
+        else:
+            digest = _write_landing_manifest(s3, manifest_out, data_path, cutoff, now, candidates)
+            print(f"manifest={manifest_out} sha256={digest} objects={len(candidates)} bytes={total_bytes}")
+        if not args.apply:
+            if over_cap:
+                log.warning("sweep-landing-orphans: --apply would refuse: %s", cap_message)
+            return
+        if over_cap:
+            raise _LandingAbort("cap", f"{cap_message}; nothing deleted")
+
+        totals = dict.fromkeys(("deleted", "referenced", "changed", "missing"), 0)
+        try:
+            for start in range(0, len(candidates), _LANDING_DELETE_BATCH):
+                # Per batch, because a dropped session loses the lock silently.
+                _lock_landing_sweep(conn)
+                batch = candidates[start : start + _LANDING_DELETE_BATCH]
+                outcome = _delete_landing_batch(s3, pg, bucket, prefix, data_path, batch)
+                for why, keys in outcome.items():
+                    totals[why] += len(keys)
+                # Whatever the outcome, none of the batch is an old unreferenced file any more.
+                for o in batch:
+                    del state.unreferenced[o.key]
+                state.objects -= len(outcome["deleted"]) + len(outcome["missing"])
+                log.info("sweep-landing-orphans: %d/%d checked, %s", start + len(batch), len(candidates), totals)
+        finally:
+            # Also after a failed batch: the ones before it are already deleted.
+            _verify_live_landing_files(s3, pg, bucket, prefix, data_path, {o.key for o in candidates})
+        log.info("sweep-landing-orphans: done, %s", " ".join(f"{why}={n}" for why, n in totals.items()))
+
+
+def _export_landing_gauges(registry: CollectorRegistry, state: _LandingState, abort_reason: str | None) -> None:
+    """Register the sweep's gauges at the end of its run, only those with a real value.
+
+    A registered gauge without labels always exports a sample. Registering
+    these up front would push zeros over the last run's values at the start of
+    every run, and from every other command.
+    """
+    aborted = Gauge(
+        "ducklake_landing_sweep_aborted",
+        "1 for the reason the last sweep-landing-orphans run aborted, else 0",
+        ["reason"],
+        registry=registry,
+    )
+    # Every reason, every run: the pushgateway keeps the last value.
+    for reason in _LANDING_ABORT_REASONS:
+        aborted.labels(reason=reason).set(1 if reason == abort_reason else 0)
+
+    def export(name: str, description: str, value: float) -> None:
+        Gauge(name, description, registry=registry).set(value)
+
+    if state.unreferenced is not None:
+        old = state.unreferenced.values()
+        now = _utcnow()
+        export("ducklake_landing_objects", "Import landing files in storage", state.objects)
+        export(
+            "ducklake_landing_unreferenced_objects",
+            "Landing files older than the sweep cutoff that no catalog row references",
+            len(old),
+        )
+        export("ducklake_landing_unreferenced_bytes", "Total size of those files", sum(o.size for o in old))
+        export(
+            "ducklake_landing_unreferenced_oldest_age_seconds",
+            "Age of the oldest of those files; 0 when there are none",
+            max(((now - o.last_modified).total_seconds() for o in old), default=0),
+        )
+    if abort_reason is None:
+        export(
+            "ducklake_landing_sweep_last_success_timestamp",
+            "Unix timestamp of the last sweep-landing-orphans run that completed, dry run or not",
+            time.time(),
+        )
+
+
+# ---------------------------------------------------------------------------
 # Catalog pre-flight
 #
 # Runs on a direct libpq connection before DuckDB attaches the catalog. DuckLake
@@ -5100,6 +5705,52 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--dry-run", action="store_true", help="Report counts and walk the batches without DDL/DML")
 
+    # sweep-landing-orphans (dry-run unless --apply)
+    p = sub.add_parser(
+        "sweep-landing-orphans",
+        help="Report import landing files no catalog row references; --apply deletes them",
+    )
+    p.add_argument(
+        "--min-age-hours",
+        type=_positive_int,
+        default=_LANDING_MIN_AGE_HOURS,
+        help=(
+            f"Only files last modified more than this many hours ago (default {_LANDING_MIN_AGE_HOURS}). Files "
+            "newer than 24h before the oldest retained snapshot are always kept, whatever this says"
+        ),
+    )
+    p.add_argument(
+        "--apply",
+        action="store_true",
+        help="Delete (default: dry-run). Needs --manifest-out or --from-manifest",
+    )
+    p.add_argument(
+        "--max-delete-objects",
+        type=_positive_int,
+        default=_LANDING_MAX_DELETE_OBJECTS,
+        help=f"--apply deletes nothing if there are more files than this (default {_LANDING_MAX_DELETE_OBJECTS})",
+    )
+    p.add_argument(
+        "--max-delete-bytes",
+        type=_positive_int,
+        default=_LANDING_MAX_DELETE_BYTES,
+        help=f"--apply deletes nothing if the files total more than this (default {_LANDING_MAX_DELETE_BYTES})",
+    )
+    p.add_argument(
+        "--manifest-out",
+        default="",
+        help=(
+            "Where to write the JSON list of files: a local path or s3:// URI outside DUCKLAKE_DATA_PATH "
+            "(dry-run default: a file in the temp directory)"
+        ),
+    )
+    p.add_argument(
+        "--from-manifest",
+        default="",
+        help="With --apply: delete only files in this manifest (local path or s3:// URI) that still qualify",
+    )
+    p.add_argument("--manifest-sha256", default="", help="Expected SHA-256 of the --from-manifest file")
+
     return parser
 
 
@@ -5258,6 +5909,17 @@ def main(argv: list[str] | None = None) -> None:
             "max_locks_per_transaction * (max_connections + max_prepared_transactions). This is the "
             "absolute ceiling only; the run derives its own, usually lower, cap from those GUCs"
         )
+    if args.command == "sweep-landing-orphans":
+        if bool(args.from_manifest) != bool(args.manifest_sha256):
+            parser.error("--from-manifest and --manifest-sha256 must be given together")
+        if args.from_manifest and not args.apply:
+            parser.error("--from-manifest needs --apply")
+        if args.from_manifest and args.manifest_out:
+            parser.error("--from-manifest and --manifest-out cannot be combined")
+        if args.apply and not (args.from_manifest or args.manifest_out):
+            parser.error("--apply needs --manifest-out or --from-manifest: the list of deleted files must be kept")
+    landing_state = _LandingState()
+    landing_abort: str | None = "error"  # until the sweep returns
 
     start_time.labels(operation=operation).set(time.time())
     if pushgateway:
@@ -5271,7 +5933,11 @@ def main(argv: list[str] | None = None) -> None:
         # run on a direct libpq connection and never touch duckdb (see the
         # section headers above them).
         if args.command not in _DIRECT_PG_COMMANDS:
-            read_only = getattr(args, "dry_run", False) or args.command == "find-orphans"
+            read_only = (
+                getattr(args, "dry_run", False)
+                or args.command == "find-orphans"
+                or not getattr(args, "apply", True)  # sweep-landing-orphans: dry-run is the default
+            )
             preflight_catalog(operation, read_only, preflight_gauges)
             settings = _compaction_settings(args.threads, args.memory_limit) if args.command == "compact" else None
             conn = connect(debug=args.debug, settings=settings)
@@ -5288,6 +5954,9 @@ def main(argv: list[str] | None = None) -> None:
                     inline_gauges,
                     run_budget_s=args.run_budget_s,
                 )
+            case "sweep-landing-orphans":
+                sweep_landing_orphans(conn, args, landing_state)
+                landing_abort = None
             case "expire":
                 expire(conn, args.days, args.dry_run)
             case "expire-snapshots":
@@ -5333,13 +6002,17 @@ def main(argv: list[str] | None = None) -> None:
                 compact_connection_rebuilds.labels(tier=str(args.tier)).set(_last_compact_rebuilds)
             case "compact-probe":
                 compact_probe(conn, args.table, args.max_compacted_files)
-    except Exception:
+    except Exception as e:
         status = "error"
+        if isinstance(e, _LandingAbort):
+            landing_abort = e.reason
         log.exception("Maintenance operation %s failed", operation)
         raise
     finally:
         elapsed = time.monotonic() - t0
         duration.labels(operation=operation, status=status).set(elapsed)
+        if args.command == "sweep-landing-orphans":
+            _export_landing_gauges(registry, landing_state, landing_abort)
         # Push BEFORE close: closing a wedged instance can block, and the
         # metrics for a completed run must not be hostage to teardown.
         if pushgateway:

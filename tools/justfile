@@ -285,6 +285,21 @@ delete-orphaned-files-dry-run:
 delete-orphaned-files: _confirm-target
     env {{ _target_env }} python {{ ducklake_maintenance }} orphans
 
+# List import landing files (_ph_imports/, <schema>/<table>/_imports/) no catalog row references
+[group('lifecycle')]
+sweep-landing-orphans-dry-run min_age_hours="72" manifest_out="":
+    env {{ _target_env }} python {{ ducklake_maintenance }} sweep-landing-orphans --min-age-hours {{ quote(min_age_hours) }} {{ if manifest_out != "" { "--manifest-out " + quote(manifest_out) } else { "" } }}
+
+# Delete import landing files no catalog row references; the list is written to manifest_out first
+[group('lifecycle')]
+sweep-landing-orphans manifest_out min_age_hours="72" max_objects="10000" max_bytes="107374182400": _confirm-target
+    env {{ _target_env }} python {{ ducklake_maintenance }} sweep-landing-orphans --apply --manifest-out {{ quote(manifest_out) }} --min-age-hours {{ quote(min_age_hours) }} --max-delete-objects {{ quote(max_objects) }} --max-delete-bytes {{ quote(max_bytes) }}
+
+# Delete only the files in a reviewed sweep-landing-orphans-dry-run manifest that still qualify
+[group('lifecycle')]
+sweep-landing-orphans-from-manifest manifest sha256 min_age_hours="72" max_objects="10000" max_bytes="107374182400": _confirm-target
+    env {{ _target_env }} python {{ ducklake_maintenance }} sweep-landing-orphans --apply --from-manifest {{ quote(manifest) }} --manifest-sha256 {{ quote(sha256) }} --min-age-hours {{ quote(min_age_hours) }} --max-delete-objects {{ quote(max_objects) }} --max-delete-bytes {{ quote(max_bytes) }}
+
 # Full maintenance: expire snapshots + cleanup files
 [group('lifecycle')]
 maintain days="7": _confirm-target
