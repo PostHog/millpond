@@ -70,7 +70,7 @@ Prefer fixup commits over amending and force-pushing.
 
 ## Maintenance Tooling
 
-`tools/ducklake_maintenance.py` is a self-contained Python script for DuckLake maintenance operations (snapshot expiry, file cleanup, orphan deletion, checkpoint, tiered compaction, deletion-queue dedup, catalog-side orphan recovery, fsck). It connects to DuckLake using the same env vars as the main app (`DUCKLAKE_RDS_*`, `DUCKDB_S3_*`, `DUCKLAKE_DATA_PATH`) but does not import from the `millpond` package. Designed to run as a K8s CronJob reusing the same Docker image.
+`tools/ducklake_maintenance.py` runs DuckLake maintenance operations (snapshot expiry, file cleanup, orphan deletion, checkpoint, tiered compaction, deletion-queue dedup, catalog-side orphan recovery, fsck). It shares Postgres credential handling with the main app and connects using the same env vars (`DUCKLAKE_RDS_*`, `DUCKDB_S3_*`, `DUCKLAKE_DATA_PATH`). It runs as a K8s CronJob using the same Docker image.
 
 `connect()` does two ATTACHes against the same upstream Postgres: the DuckLake catalog as `lake` (the `ATTACH_NAME` constant) and a direct Postgres ATTACH as `pg` (the `PG_ATTACH_NAME` constant) used by `postgres_execute` / `postgres_query` for ctid-based DML and advisory-lock acquisition. S3 access is configured via a `CREATE OR REPLACE SECRET s3` (the `S3_SECRET_NAME` constant). On DuckLake 1.5.x (millpond's pinned version) the SECRET manager covers both the catalog driver and ad-hoc httpfs ops like `glob('s3://...')` and `read_parquet('s3://...')`; the legacy `SET s3_*` block is kept alongside the SECRET only for httpfs-pre-secret compatibility, not because the catalog driver needs it. Spills are pointed at `/tmp/duckdb_spill` so they land on the writable cron-pod emptyDir, not the read-only rootfs.
 
@@ -342,14 +342,33 @@ Cost: ~50–200 ms per flush at production batch sizes (mostly `pa.Table.take()`
 
 ### DuckLake Initialization
 
-At startup, `ducklake.py` must:
+At startup, `ducklake.py` creates a temporary DuckDB secret of `TYPE postgres` and references it when attaching the catalog.
 
 ```python
-conn = duckdb.connect(config.ducklake_connection)
-conn.execute("LOAD httpfs")       # must load before ducklake — race condition with S3 access
+import duckdb
+
+from millpond._postgres import POSTGRES_SECRET_NAME, create_postgres_secret, redact_duckdb_postgres_errors
+
+conn = duckdb.connect(config.ducklake_connection, config={"allow_unsigned_extensions": "true"})
+conn.execute("LOAD httpfs")
 conn.execute("LOAD ducklake")
-pg_connstr = f"host={config.rds_host} port={config.rds_port} dbname='{config.rds_database}' user='{config.rds_username}' password='{config.rds_password}'"
-conn.execute(f"ATTACH 'ducklake:postgres:{pg_connstr}' AS lake (DATA_PATH '{config.ducklake_data_path}')")
+conn.execute("LOAD postgres")
+data_path_sql = config.ducklake_data_path.replace("'", "''")
+
+with redact_duckdb_postgres_errors(config.rds_password):
+    create_postgres_secret(
+        conn,
+        host=config.rds_host,
+        port=config.rds_port,
+        database=config.rds_database,
+        username=config.rds_username,
+        password=config.rds_password,
+    )
+    conn.execute(f"""
+        ATTACH 'ducklake:postgres:' AS lake (
+            DATA_PATH '{data_path_sql}', META_SECRET '{POSTGRES_SECRET_NAME}'
+        )
+    """)
 ```
 
 Extensions are pre-installed in the Docker image at build time (no runtime network dependency). `httpfs` must be loaded before `ducklake` to avoid a race condition where ducklake tries to access S3 before httpfs is available.
@@ -680,7 +699,7 @@ millpond/
 │   ├── structured_logging.py # JSON formatter + optional OTLP/HTTP export to PostHog Logs
 │   └── server.py             # HTTP server for /metrics, /healthz, /readyz
 ├── tools/
-│   ├── ducklake_maintenance.py     # Self-contained DuckLake maintenance script (K8s CronJob, DuckLake-only)
+│   ├── ducklake_maintenance.py     # DuckLake maintenance CLI (K8s CronJob, uses installed millpond._postgres)
 │   ├── ducklake_maintenance.sql    # Macros loaded at session start
 │   ├── ducklake_metrics.py         # DuckLake state metrics: daemon or --once push; direct-Postgres or DuckDB catalog mode (DuckLake-only)
 │   ├── justfile                    # Interactive wrapper for ducklake_maintenance.py + DuckDB CLI shell

@@ -11,12 +11,15 @@ in-process duckdb with stubbed schemas or the docker-compose stack.
 import contextlib
 import logging
 import re
+import traceback
 from unittest.mock import MagicMock, patch
 
 import duckdb
 import ducklake_maintenance
 import psycopg
 import pytest
+
+from millpond._postgres import POSTGRES_SECRET_NAME, create_postgres_secret, redact_postgres_error
 
 # ---------------------------------------------------------------------------
 # Tier A — pure helpers and log shape
@@ -1818,6 +1821,99 @@ class TestConnectS3SecretProvider:
         conn = self._connect_with_env(env)
         secret_sql = next(s for s in self._executed_sql(conn) if "CREATE OR REPLACE SECRET s3" in s)
         assert "REGION 'us-east-1'" in secret_sql
+
+
+class TestPostgresConnectionRedaction:
+    @pytest.mark.parametrize("attach_name", [ducklake_maintenance.ATTACH_NAME, ducklake_maintenance.PG_ATTACH_NAME])
+    @pytest.mark.parametrize(
+        "password", ["synthetic-password", "two words", "it's quoted", "back\\slash", "sp ace'\\="]
+    )
+    def test_failed_attach_hides_password_in_traceback(self, monkeypatch, attach_name, password):
+        monkeypatch.setenv("DUCKLAKE_RDS_HOST", "localhost")
+        monkeypatch.setenv("DUCKLAKE_RDS_PASSWORD", password)
+        monkeypatch.setenv("DUCKLAKE_DATA_PATH", "test-data")
+        monkeypatch.setenv("DUCKDB_S3_ACCESS_KEY_ID", "test-key")
+        monkeypatch.setenv("DUCKDB_S3_SECRET_ACCESS_KEY", "test-secret")
+
+        escaped = password.replace("\\", "\\\\").replace("'", "\\'")
+        conn = MagicMock()
+
+        def execute(sql):
+            if sql.lstrip().startswith("ATTACH"):
+                assert password not in sql
+                if f" AS {attach_name} (" in sql:
+                    try:
+                        raise ValueError("driver detail: " + password)
+                    except ValueError as cause:
+                        raise duckdb.IOException(
+                            f"connection refused: host=localhost password='{escaped}' dbname=test; raw: {password}"
+                        ) from cause
+
+        conn.execute.side_effect = execute
+        monkeypatch.setattr(ducklake_maintenance.duckdb, "connect", lambda **kwargs: conn)
+        try:
+            ducklake_maintenance.connect()
+        except duckdb.IOException as exc:
+            for rendered in (str(exc), repr(exc), traceback.format_exc()):
+                assert "connection refused: host=localhost password=*** dbname=test; raw: ***" in rendered
+                assert password not in rendered
+                assert escaped not in rendered
+                assert "driver detail" not in rendered
+        else:
+            pytest.fail(f"Expected the {attach_name} attach to raise")
+
+    @pytest.mark.parametrize(
+        "value",
+        [r"unquoted==", r"unquoted\ value=", r"'quoted value with spaces'", r"'quote\'slash\\ and equals='"],
+    )
+    def test_redacts_libpq_values_without_knowing_the_password(self, value):
+        message = f"failed: host=localhost password={value} dbname=test"
+        assert redact_postgres_error(message, None) == "failed: host=localhost password=*** dbname=test"
+
+    def test_redacts_sql_escaped_password(self):
+        password = "sp ace'\\="
+        libpq_sql = r"''sp ace\''\\=''"
+        assert redact_postgres_error(f"password={libpq_sql} dbname=test", password) == "password=*** dbname=test"
+        assert redact_postgres_error(r"CREATE SECRET (PASSWORD 'sp ace''\=')", password) == (
+            "CREATE SECRET (PASSWORD '***')"
+        )
+
+    def test_direct_connection_error_hides_password(self, monkeypatch):
+        password = "direct test password"
+        monkeypatch.setenv("DUCKLAKE_RDS_HOST", "localhost")
+        monkeypatch.setenv("DUCKLAKE_RDS_PASSWORD", password)
+        error = psycopg.OperationalError(f"password='{password}'")
+        with patch.object(psycopg, "connect", side_effect=error) as connect:
+            try:
+                ducklake_maintenance._pg_direct_connect()
+            except psycopg.OperationalError as exc:
+                for rendered in (str(exc), repr(exc), traceback.format_exc()):
+                    assert "password=***" in rendered
+                    assert password not in rendered
+            else:
+                pytest.fail("Expected the direct connection to raise")
+        assert connect.call_args.kwargs["password"] == password
+
+    @pytest.mark.parametrize(
+        "attach",
+        [
+            f"ATTACH 'ducklake:postgres:' AS lake (DATA_PATH 'test-data', META_SECRET '{POSTGRES_SECRET_NAME}')",
+            f"ATTACH '' AS pg (TYPE postgres, SECRET '{POSTGRES_SECRET_NAME}')",
+        ],
+    )
+    def test_both_attach_forms_resolve_named_postgres_secret(self, tmp_path, attach):
+        # A socket in a missing directory fails without requiring a Postgres server.
+        socket_dir = tmp_path / "missing"
+        password = "secret with ' \\ and ="
+        with duckdb.connect() as conn:
+            conn.execute("INSTALL postgres; LOAD postgres; INSTALL ducklake; LOAD ducklake")
+            create_postgres_secret(
+                conn, host=str(socket_dir), port="6543", database="test", username="test", password=password
+            )
+            with pytest.raises(duckdb.IOException) as error:
+                conn.execute(attach)
+            assert str(socket_dir / ".s.PGSQL.6543") in str(error.value)
+            assert password not in str(error.value)
 
 
 class TestConnectLockdown:
