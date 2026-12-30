@@ -342,14 +342,33 @@ Cost: ~50–200 ms per flush at production batch sizes (mostly `pa.Table.take()`
 
 ### DuckLake Initialization
 
-At startup, `ducklake.py` must:
+At startup, `ducklake.py` creates a temporary DuckDB secret of `TYPE postgres` and references it when attaching the catalog.
 
 ```python
-conn = duckdb.connect(config.ducklake_connection)
-conn.execute("LOAD httpfs")       # must load before ducklake — race condition with S3 access
+import duckdb
+
+from millpond._postgres import POSTGRES_SECRET_NAME, create_postgres_secret, redact_duckdb_postgres_errors
+
+conn = duckdb.connect(config.ducklake_connection, config={"allow_unsigned_extensions": "true"})
+conn.execute("LOAD httpfs")
 conn.execute("LOAD ducklake")
-pg_connstr = f"host={config.rds_host} port={config.rds_port} dbname='{config.rds_database}' user='{config.rds_username}' password='{config.rds_password}'"
-conn.execute(f"ATTACH 'ducklake:postgres:{pg_connstr}' AS lake (DATA_PATH '{config.ducklake_data_path}')")
+conn.execute("LOAD postgres")
+data_path_sql = config.ducklake_data_path.replace("'", "''")
+
+with redact_duckdb_postgres_errors(config.rds_password):
+    create_postgres_secret(
+        conn,
+        host=config.rds_host,
+        port=config.rds_port,
+        database=config.rds_database,
+        username=config.rds_username,
+        password=config.rds_password,
+    )
+    conn.execute(f"""
+        ATTACH 'ducklake:postgres:' AS lake (
+            DATA_PATH '{data_path_sql}', META_SECRET '{POSTGRES_SECRET_NAME}'
+        )
+    """)
 ```
 
 Extensions are pre-installed in the Docker image at build time (no runtime network dependency). `httpfs` must be loaded before `ducklake` to avoid a race condition where ducklake tries to access S3 before httpfs is available.
@@ -680,7 +699,7 @@ millpond/
 │   ├── structured_logging.py # JSON formatter + optional OTLP/HTTP export to PostHog Logs
 │   └── server.py             # HTTP server for /metrics, /healthz, /readyz
 ├── tools/
-│   ├── ducklake_maintenance.py     # Self-contained DuckLake maintenance script (K8s CronJob, DuckLake-only)
+│   ├── ducklake_maintenance.py     # DuckLake maintenance CLI (K8s CronJob, uses installed millpond._postgres)
 │   ├── ducklake_maintenance.sql    # Macros loaded at session start
 │   ├── ducklake_metrics.py         # DuckLake state metrics: daemon or --once push; direct-Postgres or DuckDB catalog mode (DuckLake-only)
 │   ├── justfile                    # Interactive wrapper for ducklake_maintenance.py + DuckDB CLI shell
